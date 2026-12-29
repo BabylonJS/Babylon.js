@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { Constants } from "core/Engines/constants";
-import { NullEngine } from "core/Engines/nullEngine";
 import { type IIESTextureData, LoadIESData, _LoadIESDataAtSize } from "core/Lights/IES/iesLoader";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { _IESTextureLoader } from "core/Materials/Textures/Loaders/iesTextureLoader";
@@ -288,8 +287,6 @@ describe("_IESTextureLoader", () => {
         expect(texture.format).toBe(Constants.TEXTUREFORMAT_R);
         // The upload doesn't flip the rows, but the texture keeps its invertY, which the texture cache matches it by.
         expect(invertYAtUpload).toBe(false);
-        // The engine binds the profile without anisotropic filtering, which would blur its poles on WebGL1
-        expect(texture._disableAnisotropicFiltering).toBe(true);
         expect(texture.invertY).toBe(true);
         expect(upload).toHaveBeenCalledTimes(1);
         const [, data, , , , useTextureWidthAndHeight] = upload.mock.calls[0] as [InternalTexture, Uint16Array, number, number, number | undefined, boolean];
@@ -402,31 +399,5 @@ describe("LoadIESData validation", () => {
         const source = new TextDecoder().decode(createTypeCIesData([0, 90], [0], [[4, 2]])).replace(/4 2$/, "+4.0E0 .2e+1");
 
         expect(Array.from(LoadIESData(new TextEncoder().encode(source)).data.subarray(0, 1))).toEqual([1]);
-    });
-});
-
-describe("Anisotropic filtering of textures that disable it", () => {
-    it("binds them with an anisotropic filtering level of 1, whatever the level of the texture that wraps them", () => {
-        const engine = new NullEngine();
-        const maxAnisotropy = { TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe };
-        Object.assign(engine.getCaps(), { textureAnisotropicFilterExtension: maxAnisotropy, maxAnisotropy: 16 });
-        const setParameter = vi.spyOn(engine as unknown as { _setTextureParameterFloat: () => void }, "_setTextureParameterFloat").mockImplementation(() => {});
-        const bind = (disable: boolean) => {
-            const texture = {
-                samplingMode: Constants.TEXTURE_TRILINEAR_SAMPLINGMODE,
-                _cachedAnisotropicFilteringLevel: null,
-                _disableAnisotropicFiltering: disable,
-            } as unknown as InternalTexture;
-            // Twice, as each draw that uses the texture binds it
-            engine._setAnisotropicLevel(0x0de1, texture, 4);
-            engine._setAnisotropicLevel(0x0de1, texture, 4);
-            return texture._cachedAnisotropicFilteringLevel;
-        };
-
-        expect(bind(false)).toBe(4);
-        expect(bind(true)).toBe(1);
-        // Once for each texture: the cached level skips the second binding's call
-        expect(setParameter.mock.calls.map((call) => (call as unknown[])[2])).toEqual([4, 1]);
-        engine.dispose();
     });
 });

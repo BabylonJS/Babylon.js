@@ -6,7 +6,7 @@
 #extension GL_OES_standard_derivatives : enable
 #endif
 
-#ifdef LODBASEDMICROSFURACE
+#if defined(LODBASEDMICROSFURACE) || defined(IESLIGHTTEXTURELOD)
 #extension GL_EXT_shader_texture_lod : enable
 #endif
 

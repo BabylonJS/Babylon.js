@@ -4,9 +4,11 @@ import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type Effect } from "core/Materials/effect";
 import { SpotLight } from "core/Lights/spotLight";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Scene } from "core/scene";
 
@@ -97,7 +99,7 @@ describe("SpotLight IES profile frame", () => {
         const texture = new Texture(null, scene);
         vi.spyOn(texture, "isReady").mockReturnValue(true);
         light.iesProfileTexture = texture;
-        const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0", "iesLightTexture2"] };
+        const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
 
         light.transferTexturesToEffect(effect as unknown as Effect, "2");
 
@@ -119,7 +121,7 @@ describe("SpotLight IES profile frame", () => {
         const getSize = vi.spyOn(texture, "getSize").mockReturnValue({ width: 184, height: 360 } as ReturnType<Texture["getSize"]>);
         light.iesProfileTexture = texture;
         const bind = () => {
-            const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0", "iesLightTexture2"] };
+            const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
             light.transferTexturesToEffect(effect as unknown as Effect, "0");
             const matrix = effect.setMatrix.mock.calls[0][1] as Matrix;
             return { matrix, updateFlag: matrix.updateFlag };
@@ -161,7 +163,7 @@ describe("SpotLight IES profile frame", () => {
         material.diffuseTexture = texture;
         const setAnisotropicLevel = vi.spyOn(engine as unknown as { _setAnisotropicLevel: () => void }, "_setAnisotropicLevel");
         const version = vi.spyOn(engine, "version", "get");
-        const bind = () => light.transferTexturesToEffect({ setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] } as unknown as Effect, "0");
+        const bind = () => light.transferTexturesToEffect({ setMatrix: vi.fn(), setTexture: vi.fn() } as unknown as Effect, "0");
 
         light.iesProfileTexture = texture;
         expect(texture.anisotropicFilteringLevel, "after the assignment").toBe(8);
@@ -176,5 +178,35 @@ describe("SpotLight IES profile frame", () => {
         light.iesProfileTexture = null;
         expect(texture.anisotropicFilteringLevel, "after the profile is cleared").toBe(8);
         expect(material.diffuseTexture.anisotropicFilteringLevel).toBe(8);
+    });
+
+    it("reads the profile with texture2DLodEXT on WebGL1 when EXT_shader_texture_lod is there, and only with a profile", () => {
+        const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, 0, 1), Math.PI, 1, scene);
+        const mesh = CreateBox("box", {}, scene);
+        const version = vi.spyOn(engine, "version", "get");
+        const caps = engine.getCaps();
+        const profile = new Texture(null, scene);
+        vi.spyOn(profile, "isReady").mockReturnValue(true);
+        vi.spyOn(profile, "isReadyOrNotBlocking").mockReturnValue(true);
+        const defines = (material: StandardMaterial | PBRMaterial) => {
+            mesh.material = material;
+            scene.incrementRenderId();
+            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            return (mesh.subMeshes[0].materialDefines as unknown as Record<string, unknown>).IESLIGHTTEXTURELOD;
+        };
+
+        for (const createMaterial of [() => new StandardMaterial("standard", scene), () => new PBRMaterial("pbr", scene)]) {
+            light.iesProfileTexture = null;
+            version.mockReturnValue(1);
+            caps.textureLOD = true;
+            expect(defines(createMaterial()), "without a profile").toBe(false);
+            light.iesProfileTexture = profile;
+            expect(defines(createMaterial()), "WebGL1 with the extension").toBe(true);
+            caps.textureLOD = false;
+            expect(defines(createMaterial()), "WebGL1 without the extension").toBe(false);
+            version.mockReturnValue(2);
+            caps.textureLOD = true;
+            expect(defines(createMaterial()), "WebGL2 reads it at an explicit level of detail anyway").toBe(false);
+        }
     });
 });

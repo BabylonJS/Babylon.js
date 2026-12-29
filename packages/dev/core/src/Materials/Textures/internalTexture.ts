@@ -202,12 +202,6 @@ export class InternalTexture extends TextureSampler {
     // Private
     /** @internal */
     public _invertVScale = false;
-    /**
-     * @internal
-     * Set by a loader whose data anisotropic filtering would blur, such as an IES profile: the engine then binds the texture
-     * with an anisotropic filtering level of 1, whatever the level of the texture that wraps it.
-     */
-    public _disableAnisotropicFiltering = false;
     /** @internal */
     public _associatedChannel = -1;
     /** @internal */

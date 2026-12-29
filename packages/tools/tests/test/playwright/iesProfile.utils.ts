@@ -13,7 +13,18 @@ const TargetSize = 41;
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
 /** The engines the tests run on: WebGL1 runs in the WebGL2 project, with WebGL2 disabled. */
-export type IESEngineName = "webgl1" | "webgl2" | "webgpu";
+export type IESEngineName = "webgl1" | "webgl1-without-texture-lod" | "webgl2" | "webgpu";
+
+/** Whether an engine of the tests is WebGL1, with or without EXT_shader_texture_lod. */
+const IsWebGL1 = (engineName: IESEngineName) => engineName === "webgl1" || engineName === "webgl1-without-texture-lod";
+
+/**
+ * The anisotropic filtering level of the profile texture. Explicit-LOD lookups ignore it, so the profile is set to the maximum.
+ * Without EXT_shader_texture_lod, WebGL1 filters the lookup anisotropically, and the documentation asks for a level of 1.
+ * @param engineName the engine of the test
+ * @returns the anisotropic filtering level
+ */
+const ProfileAnisotropy = (engineName: IESEngineName) => (engineName === "webgl1-without-texture-lod" ? 1 : 16);
 
 /** The materials that support IES profiles. */
 export type IESMaterialKind = "standard" | "pbr" | "openpbr" | "node";
@@ -55,12 +66,16 @@ interface IIESCase {
     profile: "asymmetric" | "poles" | "none";
     /** Whether the light points away from the wall, along -Z, instead of at it. */
     away?: boolean;
+    /** The anisotropic filtering level of the profile texture. */
+    anisotropy: number;
 }
 
 /** What a case rendered. */
 interface IIESResult {
     /** The defines of the effect that drew the wall. */
     defines: string;
+    /** The fragment shader the effect compiled. */
+    fragmentSource: string;
     /** The red channel of the wall at x = -1, in the space the material lights in. */
     left: number;
     /** The red channel of the wall at x = 1, in the space the material lights in. */
@@ -76,12 +91,21 @@ interface IIESResult {
  */
 async function preparePageAsync(page: Page, engineName: IESEngineName): Promise<void> {
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+    if (engineName === "webgl1-without-texture-lod") {
+        // A WebGL1 device without EXT_shader_texture_lod
+        await page.addInitScript(() => {
+            const getExtension = WebGLRenderingContext.prototype.getExtension as (this: WebGLRenderingContext, name: string) => unknown;
+            (WebGLRenderingContext.prototype as unknown as { getExtension(name: string): unknown }).getExtension = function (this: WebGLRenderingContext, name: string) {
+                return name === "EXT_shader_texture_lod" ? null : getExtension.call(this, name);
+            };
+        });
+    }
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
     await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
-    await page.evaluate(evaluateInitEngine, { engineName });
+    await page.evaluate(evaluateInitEngine, { engineName: IsWebGL1(engineName) ? "webgl1" : engineName });
     const floatRender = await page.evaluate(() => window.engine!.getCaps().textureFloatRender);
     test.skip(!floatRender, "These tests read linear values from a float render target");
 }
@@ -147,6 +171,9 @@ async function renderCaseAsync(page: Page, iesCase: IIESCase): Promise<IIESResul
                           undefined,
                           ".ies"
                       );
+            if (profileTexture) {
+                profileTexture.anisotropicFilteringLevel = iesCase.anisotropy;
+            }
             light.iesProfileTexture = profileTexture;
 
             switch (iesCase.material) {
@@ -231,11 +258,14 @@ async function renderCaseAsync(page: Page, iesCase: IIESCase): Promise<IIESResul
             if (!pixels) {
                 throw new Error("The render target could not be read");
             }
-            const defines = wall.subMeshes[0]._getDrawWrapper(target.renderPassId)?.effect?.defines ?? "";
+            const effect = wall.subMeshes[0]._getDrawWrapper(target.renderPassId)?.effect;
+            const defines = effect?.defines ?? "";
+            const fragmentSource = effect?.fragmentSourceCode ?? "";
             // StandardMaterial lights in gamma space and converts its output to linear space for the post process: undo it.
             const toLightingSpace = (value: number) => (iesCase.material === "standard" ? Math.pow(value, 1 / 2.2) : value);
             const result = {
                 defines,
+                fragmentSource,
                 left: toLightingSpace(pixels[(row - 10) * 4]),
                 right: toLightingSpace(pixels[(row + 10) * 4]),
                 center: toLightingSpace(pixels[row * 4]),
@@ -257,7 +287,8 @@ export function evaluateIESProfileTests(engineName: IESEngineName) {
     });
 
     // OpenPBRMaterial needs WebGL2
-    const materials: IESMaterialKind[] = engineName === "webgl1" ? ["standard", "pbr", "node"] : ["standard", "pbr", "openpbr", "node"];
+    const materials: IESMaterialKind[] = IsWebGL1(engineName) ? ["standard", "pbr", "node"] : ["standard", "pbr", "openpbr", "node"];
+    const anisotropy = ProfileAnisotropy(engineName);
     for (const material of materials) {
         test(`An IES spot light lights a wall by the horizontal angles of its profile (${material}, ${engineName})`, async ({ page }) => {
             await preparePageAsync(page, engineName);
@@ -265,8 +296,8 @@ export function evaluateIESProfileTests(engineName: IESEngineName) {
             // the intensity of the horizontal angle 0 and the wall at x = -1 that of 180, ten times less. A quarter turn of the
             // parent around Z takes the horizontal angle 0 to +Y and 90, counterclockwise seen from behind the light, to -X: the
             // wall at x = -1 then gets the intensity of 90 and the wall at x = 1 that of 270, half as much.
-            const unrolled = await renderCaseAsync(page, { material, roll: 0, profile: "asymmetric" });
-            const rolled = await renderCaseAsync(page, { material, roll: Math.PI / 2, profile: "asymmetric" });
+            const unrolled = await renderCaseAsync(page, { material, roll: 0, profile: "asymmetric", anisotropy });
+            const rolled = await renderCaseAsync(page, { material, roll: Math.PI / 2, profile: "asymmetric", anisotropy });
             const message = JSON.stringify({ unrolled: { left: unrolled.left, right: unrolled.right }, rolled: { left: rolled.left, right: rolled.right } });
 
             // The profile must be in use, and the wall lit, so that the ratios below measure the profile.
@@ -286,12 +317,31 @@ export function evaluateIESProfileTests(engineName: IESEngineName) {
             // The profile is 1 at the vertical angle 0 and 0.25 at 180. The wall on the light's axis is at the vertical angle 0
             // when the light points at it and at 180 when it points away, at the same distance and angle as for a spot light
             // without a profile pointing at it, which lights it fully.
-            const withoutProfile = await renderCaseAsync(page, { material, roll: 0, profile: "none" });
-            const towards = await renderCaseAsync(page, { material, roll: 0, profile: "poles" });
-            const away = await renderCaseAsync(page, { material, roll: 0, profile: "poles", away: true });
+            // The profile texture has the maximum anisotropic filtering, which the explicit-LOD lookups ignore.
+            const withoutProfile = await renderCaseAsync(page, { material, roll: 0, profile: "none", anisotropy });
+            const towards = await renderCaseAsync(page, { material, roll: 0, profile: "poles", anisotropy });
+            const away = await renderCaseAsync(page, { material, roll: 0, profile: "poles", away: true, anisotropy });
             const message = JSON.stringify({ withoutProfile: withoutProfile.center, towards: towards.center, away: away.center });
 
             expect(towards.defines, message).toContain("#define IESLIGHTTEXTURE0");
+            if (IsWebGL1(engineName)) {
+                // The shader reads the profile with texture2DLodEXT, enabled from EXT_shader_texture_lod, where the device has it
+                const hasTextureLod = await page.evaluate(() => {
+                    const gl = (window.engine as unknown as { _gl: WebGLRenderingContext })._gl;
+                    return { extension: !!gl.getExtension("EXT_shader_texture_lod"), caps: !!window.engine!.getCaps().textureLOD };
+                });
+                const lookup = /texture2DLodEXT\s*\(\s*iesLightSampler/;
+                if (engineName === "webgl1") {
+                    expect(hasTextureLod, "the WebGL1 device has EXT_shader_texture_lod").toEqual({ extension: true, caps: true });
+                    expect(towards.defines).toContain("#define IESLIGHTTEXTURELOD");
+                    expect(towards.fragmentSource).toMatch(/#extension\s+GL_EXT_shader_texture_lod\s*:\s*enable/);
+                    expect(towards.fragmentSource).toMatch(lookup);
+                } else {
+                    expect(hasTextureLod).toEqual({ extension: false, caps: false });
+                    expect(towards.defines).not.toContain("IESLIGHTTEXTURELOD");
+                    expect(towards.fragmentSource).not.toMatch(lookup);
+                }
+            }
             expect(withoutProfile.center, message).toBeGreaterThan(0.001);
             // A texture that wraps blends the two poles there, giving about 0.63 for both.
             expect(towards.center / withoutProfile.center, `the vertical angle 0 reads 1: ${message}`).toBeCloseTo(1, 2);
@@ -299,9 +349,9 @@ export function evaluateIESProfileTests(engineName: IESEngineName) {
         });
     }
 
-    test(`A profile loaded from an .ies file binds at an anisotropic level of 1, which isn't set again (${engineName})`, async ({ page }) => {
+    test(`A profile loaded from an .ies file leaves the anisotropic filtering of a material that shares its texture (${engineName})`, async ({ page }) => {
         test.skip(engineName === "webgpu", "WebGL texture parameters");
-        await page.route("**/anisotropy-profile.ies", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: PolesProfile }));
+        await page.route("**/shared-material-profile.ies", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: PolesProfile }));
         await preparePageAsync(page, engineName);
         const result = await page.evaluate(
             async ({ url, readyTimeoutMs }) => {
@@ -314,56 +364,65 @@ export function evaluateIESProfileTests(engineName: IESEngineName) {
                 }
                 const scene = new BABYLON.Scene(engine);
                 const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -10), scene);
+                // A wall lit by the profile, and a mesh whose material uses the same loaded texture as its diffuse texture
                 const wall = BABYLON.MeshBuilder.CreatePlane("wall", { size: 10 }, scene);
                 wall.position.z = 1;
-                wall.material = new BABYLON.StandardMaterial("standard", scene);
+                wall.material = new BABYLON.StandardMaterial("wall", scene);
+                const texturedMesh = BABYLON.MeshBuilder.CreatePlane("textured", { size: 1 }, scene);
+                const texturedMaterial = new BABYLON.StandardMaterial("textured", scene);
+                const texture = new BABYLON.Texture(url, scene);
+                texture.anisotropicFilteringLevel = 8;
+                texturedMaterial.diffuseTexture = texture;
+                texturedMesh.material = texturedMaterial;
                 const light = new BABYLON.SpotLight("spot", BABYLON.Vector3.Zero(), new BABYLON.Vector3(0, 0, 1), Math.PI, 1, scene);
-                const profile = new BABYLON.Texture(url, scene);
-                light.iesProfileTexture = profile;
+                light.iesProfileTexture = texture;
                 const target = new BABYLON.RenderTargetTexture("target", 8, scene);
                 target.activeCamera = camera;
-                target.renderList = [wall];
+                target.renderList = [wall, texturedMesh];
                 wall.computeWorldMatrix(true);
-                const deadline = performance.now() + readyTimeoutMs;
-                while (!profile.isReady() || !target.isReadyForRendering()) {
-                    if (performance.now() > deadline) {
-                        throw new Error(`The profile did not become ready within ${readyTimeoutMs} ms`);
-                    }
-                    scene.incrementRenderId();
-                    await new Promise((resolve) => setTimeout(resolve, 16));
-                }
-                target.render();
+                texturedMesh.computeWorldMatrix(true);
 
-                // Count the anisotropy settings of the next draws, which bind the profile again
-                let anisotropySettings = 0;
-                const texParameterf = gl.texParameterf.bind(gl);
-                gl.texParameterf = (textureTarget: number, parameter: number, value: number) => {
-                    if (parameter === extension.TEXTURE_MAX_ANISOTROPY_EXT) {
-                        anisotropySettings++;
+                const renderAsync = async () => {
+                    const deadline = performance.now() + readyTimeoutMs;
+                    while (!texture.isReady() || !target.isReadyForRendering()) {
+                        if (performance.now() > deadline) {
+                            throw new Error(`The scene did not become ready within ${readyTimeoutMs} ms`);
+                        }
+                        scene.incrementRenderId();
+                        await new Promise((resolve) => setTimeout(resolve, 16));
                     }
-                    texParameterf(textureTarget, parameter, value);
-                };
-                for (let draw = 0; draw < 3; draw++) {
                     scene.incrementRenderId();
                     target.render();
-                }
-                gl.texParameterf = texParameterf;
+                };
+                // The anisotropic filtering of the texture object, which the material's binding samples with
+                const level = () => {
+                    // Bound through the engine, which keeps track of its bindings
+                    (engine as unknown as { _bindTextureDirectly(target: number, texture: unknown, forTextureDataUpdate: boolean): void })._bindTextureDirectly(
+                        gl.TEXTURE_2D,
+                        texture.getInternalTexture(),
+                        true
+                    );
+                    return gl.getTexParameter(gl.TEXTURE_2D, extension.TEXTURE_MAX_ANISOTROPY_EXT) as number;
+                };
 
-                const internalTexture = profile.getInternalTexture()!;
-                gl.bindTexture(gl.TEXTURE_2D, internalTexture._hardwareTexture!.underlyingResource as WebGLTexture);
-                const level = gl.getTexParameter(gl.TEXTURE_2D, extension.TEXTURE_MAX_ANISOTROPY_EXT) as number;
-                const result = { level, anisotropySettings, textureLevel: profile.anisotropicFilteringLevel };
+                await renderAsync();
+                const withProfile = level();
+                const lightUsesProfile = (wall.subMeshes[0]._getDrawWrapper(target.renderPassId)?.effect?.defines ?? "").includes("#define IESLIGHTTEXTURE0");
+                light.iesProfileTexture = null;
+                await renderAsync();
+                const afterClearing = level();
+                const result = { withProfile, afterClearing, lightUsesProfile, expected: Math.min(8, engine.getCaps().maxAnisotropy) };
+                texture.dispose();
                 scene.dispose();
                 return result;
             },
-            { url: getGlobalConfig().baseUrl + "/anisotropy-profile.ies", readyTimeoutMs: ReadyTimeoutMs }
+            { url: getGlobalConfig().baseUrl + "/shared-material-profile.ies", readyTimeoutMs: ReadyTimeoutMs }
         );
         test.skip(!result, "No anisotropic filtering extension");
 
-        // The texture keeps its own, default, level; the engine binds the profile at 1 and keeps it there
-        expect(result!.textureLevel).toBe(4);
-        expect(result!.level, JSON.stringify(result)).toBe(1);
-        expect(result!.anisotropySettings, JSON.stringify(result)).toBe(0);
+        expect(result!.lightUsesProfile, JSON.stringify(result)).toBe(true);
+        expect(result!.withProfile, `while the light uses the texture as its profile: ${JSON.stringify(result)}`).toBe(result!.expected);
+        expect(result!.afterClearing, `after the profile is cleared: ${JSON.stringify(result)}`).toBe(result!.expected);
     });
 
     test(`Two default loads of the same IES file share one texture (${engineName})`, async ({ page }) => {
