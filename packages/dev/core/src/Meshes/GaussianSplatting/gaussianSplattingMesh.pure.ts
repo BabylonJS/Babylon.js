@@ -593,8 +593,9 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
     /**
      * Disposes proxy meshes and clears part data in addition to the base class GPU resources.
      * @param doNotRecurse Set to true to not recurse into each children
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
      */
-    public override dispose(doNotRecurse?: boolean): void {
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
         if (this._budgetObserver) {
             this.getScene().onBeforeRenderObservable.remove(this._budgetObserver);
             this._budgetObserver = null;
@@ -612,7 +613,7 @@ export class GaussianSplattingMesh extends GaussianSplattingMeshBase {
         this._part0LocalMax = null;
         this._pointController?.dispose();
         this._pointController = null;
-        super.dispose(doNotRecurse);
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
     }
 
     // ---------------------------------------------------------------------------

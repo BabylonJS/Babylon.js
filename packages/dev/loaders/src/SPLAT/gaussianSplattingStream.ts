@@ -1205,7 +1205,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         }
     }
 
-    public override dispose(doNotRecurse?: boolean): void {
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
         if (this._disposed) {
             // Idempotent: a failed load disposes from its own _streamAllAsync handler, and the awaiter's catch may
             // dispose again — don't re-fire cleanup/observables (and super.dispose) a second time.
@@ -1246,7 +1246,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         this._residency = null;
         this._workBuffer?.dispose();
         this._workBuffer = null;
-        super.dispose(doNotRecurse);
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
     }
 
     /**

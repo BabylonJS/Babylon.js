@@ -3,6 +3,7 @@
 import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { type AbstractMesh } from "../../Meshes/abstractMesh.pure";
 import { type Mesh } from "../../Meshes/mesh.pure";
+import { type Node } from "../../node";
 import { type Effect, type IEffectCreationOptions } from "../../Materials/effect.pure";
 import { type Scene } from "../../scene.pure";
 import { Matrix } from "../../Maths/math.vector.pure";
@@ -187,6 +188,13 @@ export class GaussianSplattingMaterial extends PushMaterial {
     // The wrapper created by this material: shadowDepthWrapper can be replaced by one this material does not own
     private _ownShadowDepthWrapper: ShadowDepthWrapper;
     private _isDisposed = false;
+    // The splat meshes that have used this material and are not disposed
+    private _splatMeshes = new Map<GaussianSplattingMesh, Observer<Node>>();
+    /**
+     * True for the material that a splat mesh creates for itself: it is disposed with the last splat mesh that has used it
+     * @internal
+     */
+    public _disposeWithSplatMeshes = false;
 
     /**
      * Instantiates a Gaussian Splatting Material in the given scene
@@ -558,6 +566,44 @@ export class GaussianSplattingMaterial extends PushMaterial {
         return this._sourceMesh;
     }
 
+    /** @internal */
+    public _addSplatMesh(mesh: GaussianSplattingMesh): void {
+        if (mesh.isDisposed()) {
+            return;
+        }
+        const source = this._sourceMesh;
+        // A material that is moved from one mesh to another draws the new one. The material that a mesh created for itself
+        // keeps its source: the mesh can use it again later.
+        if (!source || (!this._disposeWithSplatMeshes && source.material !== this && this._splatMeshes.has(source))) {
+            this.setSourceMesh(mesh);
+        }
+        if (!this._splatMeshes.has(mesh)) {
+            this._splatMeshes.set(
+                mesh,
+                mesh.onDisposeObservable.add(() => this._removeSplatMesh(mesh))
+            );
+        }
+    }
+
+    private _removeSplatMesh(mesh: GaussianSplattingMesh): void {
+        this._splatMeshes.delete(mesh);
+        if (this._sourceMesh === mesh) {
+            // Another splat mesh that uses this material provides the data from now on
+            this._sourceMesh = null;
+            this._partMotionHistory.clear();
+            for (const other of this._splatMeshes.keys()) {
+                if (other.material === this) {
+                    this._sourceMesh = other;
+                    break;
+                }
+            }
+        }
+        if (this._disposeWithSplatMeshes && !this._splatMeshes.size) {
+            // Without a mesh map, the material would search all the meshes of the scene
+            this.dispose(false, true, !this.meshMap);
+        }
+    }
+
     /**
      * Bind material effect for a specific Gaussian Splatting mesh
      * @param mesh Gaussian splatting mesh
@@ -701,6 +747,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         this.getScene().getEngine()._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
         this._renderPassObserver = null;
         this._partMotionHistory.clear();
+        this._splatMeshes.forEach((observer) => observer.remove());
+        this._splatMeshes.clear();
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
         this._ownShadowDepthWrapper._removeUser(this._ownShadowDepthWrapper.baseMaterial);
     }
@@ -865,7 +913,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         gsMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
 
         const textureSize = gsMesh.rotationsATexture.getSize();
-        effect.setFloat("alpha", gsMaterial.alpha * gsMesh.opacityScale);
+        // The material can be disposed while the voxelization is spread over several frames
+        effect.setFloat("alpha", (gsMaterial?.alpha ?? 1) * gsMesh.opacityScale);
         effect.setFloat2("dataTextureSize", textureSize.width, textureSize.height);
         effect.setTexture("rotationsATexture", gsMesh.rotationsATexture);
         effect.setTexture("rotationsBTexture", gsMesh.rotationsBTexture);

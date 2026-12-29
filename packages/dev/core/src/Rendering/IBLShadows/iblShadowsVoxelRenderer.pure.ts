@@ -921,12 +921,12 @@ export class _IblShadowsVoxelRenderer {
     }
 
     private _addGsMeshToVoxelRT(mrt: RenderTargetTexture, mesh: GaussianSplattingMesh): void {
+        const gsMaterial = mesh.material as GaussianSplattingMaterial;
+        if (!gsMaterial) {
+            return;
+        }
         let gsVoxelMaterial = this._gsVoxelMaterialCache.get(mesh.uniqueId);
         if (!gsVoxelMaterial) {
-            const gsMaterial = mesh.material as GaussianSplattingMaterial;
-            if (!gsMaterial) {
-                return;
-            }
             const shaderLanguage = this._engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL;
             gsVoxelMaterial = gsMaterial.makeVoxelRenderingMaterial(this._scene, shaderLanguage, this._maxDrawBuffers, mesh.isCompound);
             this._gsVoxelMaterialCache.set(mesh.uniqueId, gsVoxelMaterial);

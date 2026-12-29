@@ -646,7 +646,6 @@ export class GaussianSplattingMeshBase extends Mesh {
     // Type of the MRT atlas colors attachment: half float or float hold full-range opacity, 8-bit cannot
     protected _colorsRenderType: number = Constants.TEXTURETYPE_UNSIGNED_BYTE;
     protected _sogParams: Nullable<ISogPackInternal> = null;
-    private _material: Nullable<Material> = null;
 
     private _tmpCovariances = [0, 0, 0, 0, 0, 0];
     private _splatSizeMin: number = Infinity;
@@ -1214,7 +1213,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         this._shTextures = shTextures.length ? shTextures : null;
 
         // Force pipeline rebuild so the USE_SOG define and extra samplers are picked up.
-        this._material?.resetDrawCache();
+        this.material?.resetDrawCache();
 
         const size = pack.meansTextureL.getSize();
         this._textureSize.x = size.width;
@@ -1262,14 +1261,14 @@ export class GaussianSplattingMeshBase extends Mesh {
      * https://github.com/autonomousvision/mip-splatting/issues/18#issuecomment-1929388931
      */
     public get kernelSize() {
-        return this._material instanceof GaussianSplattingMaterial ? this._material.kernelSize : 0;
+        return this.material instanceof GaussianSplattingMaterial ? this.material.kernelSize : 0;
     }
 
     /**
      * Get the compensation state
      */
     public get compensation() {
-        return this._material instanceof GaussianSplattingMaterial ? this._material.compensation : false;
+        return this.material instanceof GaussianSplattingMaterial ? this.material.compensation : false;
     }
 
     /**
@@ -1277,12 +1276,12 @@ export class GaussianSplattingMeshBase extends Mesh {
      * Applied in real time; no rebuild required.
      */
     public get minPixelSize(): number {
-        return this._material instanceof GaussianSplattingMaterial ? this._material.minPixelSize : 0;
+        return this.material instanceof GaussianSplattingMaterial ? this.material.minPixelSize : 0;
     }
 
     public set minPixelSize(value: number) {
-        if (this._material instanceof GaussianSplattingMaterial) {
-            this._material.minPixelSize = Math.max(0, value);
+        if (this.material instanceof GaussianSplattingMaterial) {
+            this.material.minPixelSize = Math.max(0, value);
         }
     }
 
@@ -1292,26 +1291,26 @@ export class GaussianSplattingMeshBase extends Mesh {
      * Sets the rendering material and updates camera views. Notifies material-change observers when the material changes.
      */
     public override set material(value: Nullable<Material>) {
-        const previous = this._material;
-        this._material = value;
         if (value) {
             value.backFaceCulling = false;
             value.cullBackFaces = false;
             value.resetDrawCache();
+            if (value instanceof GaussianSplattingMaterial) {
+                // Cast is safe: see constructor comment below.
+                value._addSplatMesh(this as any);
+            }
         }
         this._cameraViewInfos?.forEach((cameraViewInfo) => {
             cameraViewInfo.mesh.material = value;
         });
-        if (previous !== value && this.onMaterialChangedObservable.hasObservers()) {
-            this.onMaterialChangedObservable.notifyObservers(this);
-        }
+        this._setMaterial(value);
     }
 
     /**
      * get rendering material
      */
     public override get material(): Nullable<Material> {
-        return this._material;
+        return this._internalAbstractMeshDataInfo._material;
     }
 
     private static _MakeSplatGeometryForMesh(mesh: Mesh): void {
@@ -1360,10 +1359,11 @@ export class GaussianSplattingMeshBase extends Mesh {
             this._loadingPromise = this.loadFileAsync(url);
         }
         const gaussianSplattingMaterial = new GaussianSplattingMaterial(this.name + "_material", this._scene);
+        gaussianSplattingMaterial._disposeWithSplatMeshes = true;
         // Cast is safe: GaussianSplattingMeshBase is @internal; all concrete instances are GaussianSplattingMesh.
-        gaussianSplattingMaterial.setSourceMesh(this as any);
+        gaussianSplattingMaterial._addSplatMesh(this as any);
         gaussianSplattingMaterial.doNotSerialize = true;
-        this._material = gaussianSplattingMaterial;
+        this._setMaterial(gaussianSplattingMaterial);
 
         // delete meshes created for cameras on camera removal
         this._cameraRemovedObserver = this._scene.onCameraRemovedObservable.add((camera: Camera) => {
@@ -1812,16 +1812,6 @@ export class GaussianSplattingMeshBase extends Mesh {
         cameraMesh.reservedDataStore = { hidden: true, _gaussianSplattingSourceMesh: this };
         cameraMesh.setEnabled(false);
         cameraMesh.material = this.material;
-        if (cameraMesh.material && cameraMesh.material instanceof GaussianSplattingMaterial) {
-            const gsMaterial = cameraMesh.material as GaussianSplattingMaterial;
-            // GaussianSplattingMaterial source mesh may not have been set yet.
-            // This happens for cloned resources from asset containers for instance,
-            // where material is cloned before mesh.
-            if (!gsMaterial.getSourceMesh()) {
-                // Cast is safe: see constructor comment above.
-                gsMaterial.setSourceMesh(this as any);
-            }
-        }
         GaussianSplattingMeshBase._MakeSplatGeometryForMesh(cameraMesh);
 
         const newViewInfos: ICameraViewInfo = {
@@ -3252,9 +3242,11 @@ export class GaussianSplattingMeshBase extends Mesh {
 
     /**
      * Releases resources associated with this mesh.
+     * The material that the mesh created for itself is disposed too, once no other splat mesh that has used it is left.
      * @param doNotRecurse Set to true to not recurse into each children (recurse into each children by default)
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
      */
-    public override dispose(doNotRecurse?: boolean): void {
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
         if (this._mrtAtlas) {
             // The four data textures are attachments of this MRT — dispose the MRT, not each attachment.
             this._mrtAtlas.dispose();
@@ -3343,7 +3335,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         this._gpuSorter = null;
         this._gpuMode = false;
 
-        super.dispose(doNotRecurse, true);
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
     }
 
     protected _copyTextures(source: GaussianSplattingMeshBase): void {
