@@ -184,6 +184,100 @@ describe("Babylon RuntimeAnimation", function () {
         });
     });
 
+    describe("goToFrame", () => {
+        const startAnimation = (from: number, to: number, speedRatio: number, loop: boolean) => {
+            const scene = new Scene(engine);
+            const node = new TransformNode("node", scene);
+            const animation = new Animation("animation", "position.x", 10, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys([
+                { frame: 0, value: 0 },
+                { frame: 100, value: 100 },
+            ]);
+            const group = new AnimationGroup("group", scene);
+            group.addTargetedAnimation(animation, node);
+            group.start(loop, speedRatio, from, to);
+
+            // One frame of the animation at speed 1
+            const step = () => {
+                scene._animate(100);
+                return node.position.x;
+            };
+            return { group, step };
+        };
+
+        it.each([
+            { from: 0, to: 100, speedRatio: 1, expected: [71, 72] },
+            { from: 100, to: 0, speedRatio: 1, expected: [69, 68] },
+            { from: 0, to: 100, speedRatio: -1, expected: [69, 68] },
+            { from: 90, to: 10, speedRatio: 2, expected: [68, 66] },
+        ])("plays on from the new frame, range $from to $to at speed $speedRatio", ({ from, to, speedRatio, expected }) => {
+            for (const loop of [false, true]) {
+                const { group, step } = startAnimation(from, to, speedRatio, loop);
+                step();
+                step();
+
+                group.goToFrame(70);
+
+                expect(step()).toBeCloseTo(expected[0]);
+                expect(step()).toBeCloseTo(expected[1]);
+            }
+        });
+
+        it.each([
+            { from: 20, to: 80 },
+            { from: 80, to: 20 },
+        ])("starts from the new frame when it is set before the first step, range $from to $to", ({ from, to }) => {
+            const { group, step } = startAnimation(from, to, 1, true);
+
+            group.goToFrame(60);
+
+            expect(step()).toBeCloseTo(60);
+            expect(step()).toBeCloseTo(from < to ? 61 : 59);
+        });
+
+        it.each([
+            { from: 50, to: 90, speedRatio: 1, frame: 20, expected: [70, 71] },
+            { from: 50, to: 90, speedRatio: 1, frame: 95, expected: [65, 66] },
+            { from: 50, to: 90, speedRatio: -1, frame: 20, expected: [70, 69] },
+            { from: 90, to: 50, speedRatio: 1, frame: 20, expected: [70, 69] },
+            { from: 90, to: 50, speedRatio: 2, frame: 95, expected: [75, 73] },
+        ])(
+            "plays $frame frames from the start when the frame is out of the range and set before the first step, range $from to $to at speed $speedRatio",
+            ({ from, to, speedRatio, frame, expected }) => {
+                const { group, step } = startAnimation(from, to, speedRatio, true);
+
+                group.goToFrame(frame);
+
+                expect(step()).toBeCloseTo(expected[0]);
+                expect(step()).toBeCloseTo(expected[1]);
+            }
+        );
+
+        it("measures every jump made before the first step from the start of the range", () => {
+            const { group, step } = startAnimation(50, 90, 1, true);
+
+            group.goToFrame(20);
+            group.goToFrame(70);
+
+            expect(step()).toBeCloseTo(70);
+            expect(step()).toBeCloseTo(71);
+        });
+
+        it.each([
+            { from: -20, direction: 1 },
+            { from: 150, direction: -1 },
+        ])("starts from the new frame when the range starts out of the keys, at $from", ({ from, direction }) => {
+            const { group, step } = startAnimation(from, 80, 1, true);
+
+            group.goToFrame(60);
+
+            // animate replaces the start with the first key: the range that is played is 0 to 80, also after the loop
+            for (let i = 0; i < 70; i++) {
+                expect(step()).toBeCloseTo((140 + direction * i) % 80);
+            }
+        });
+    });
+
     describe("loop mode inheritance for morph targets", () => {
         // Builds an influence animation whose own loop mode is CYCLE and whose last keyframe does not return
         // to the first value, so the RELATIVE offset (last - first) is non-zero and would accumulate if applied.

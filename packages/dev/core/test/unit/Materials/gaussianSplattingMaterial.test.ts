@@ -2,7 +2,8 @@ import { AssetContainer } from "core/assetContainer";
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
-import { Vector3 } from "core/Maths/math.vector";
+import { Plane } from "core/Maths/math.plane";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { type Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
@@ -316,9 +317,83 @@ describe("GaussianSplattingMaterial shared attributes", () => {
         }
 
         expect(sharedUniforms).toEqual(sharedUniformsSnapshot);
-        expect(depthMaterial.options.uniforms).toBe(sharedUniforms);
+        expect(depthMaterial.options.uniforms).not.toContain("vp_position_info");
         const options = createEffect.mock.calls[0][1] as IEffectCreationOptions;
         expect(options.uniformsNames).toContain("vp_position_info");
+    });
+});
+
+describe("GaussianSplattingMaterial depth clip planes", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let mesh: GaussianSplattingMesh;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+        mesh = new GaussianSplattingMesh("gs", null, scene);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const makeDepthMaterial = (shaderLanguage: ShaderLanguage) => (mesh.material as GaussianSplattingMaterial).makeDepthRenderingMaterial(scene, shaderLanguage);
+    const makeShadowDepthMaterial = (shaderLanguage: ShaderLanguage) =>
+        GaussianSplattingMaterial["_MakeGaussianSplattingShadowDepthWrapper"](scene, shaderLanguage).baseMaterial as ShaderMaterial;
+
+    it.each([
+        ["depth material in GLSL", makeDepthMaterial, ShaderLanguage.GLSL],
+        ["depth material in WGSL", makeDepthMaterial, ShaderLanguage.WGSL],
+        ["shadow depth material in GLSL", makeShadowDepthMaterial, ShaderLanguage.GLSL],
+        ["shadow depth material in WGSL", makeShadowDepthMaterial, ShaderLanguage.WGSL],
+    ])("clips the %s with the planes of the scene", async (_name, makeMaterial, shaderLanguage) => {
+        const material = makeMaterial(shaderLanguage);
+        material.isReady(mesh);
+        expect(material._getDrawWrapper().effect!.defines).not.toContain("CLIPPLANE");
+
+        scene.clipPlane = new Plane(1, 0, 0, 0);
+        scene.clipPlane3 = new Plane(0, 1, 0, 0);
+        material.isReady(mesh);
+        const effect = material._getDrawWrapper().effect!;
+        await effect.whenCompiledAsync();
+
+        const defines = effect.defines.split("\n");
+        expect(defines).toContain("#define CLIPPLANE");
+        expect(defines).not.toContain("#define CLIPPLANE2");
+        expect(defines).toContain("#define CLIPPLANE3");
+        expect(effect.getUniformNames()).toEqual(expect.arrayContaining(["vClipPlane", "vClipPlane3"]));
+        // The null engine resolves the includes of the shaders, not their conditions
+        expect(effect.vertexSourceCode).toMatch(/fClipDistance3\s*=\s*dot\(worldPos,\s*(uniforms\.)?vClipPlane3\)/);
+        expect(effect.fragmentSourceCode).toMatch(/fClipDistance3\s*>\s*0\.0\)\s*{\s*discard;/);
+    });
+
+    it.each([
+        ["depth material", makeDepthMaterial],
+        ["shadow depth material", makeShadowDepthMaterial],
+    ])("clips the %s with the planes of the splat material before those of the scene", (_name, makeMaterial) => {
+        const material = makeMaterial(ShaderLanguage.GLSL);
+        scene.clipPlane = new Plane(1, 0, 0, 1);
+        scene.clipPlane2 = new Plane(1, 0, 0, 2);
+        mesh.material!.clipPlane = new Plane(0, 1, 0, 3);
+        mesh.material!.clipPlane3 = new Plane(0, 1, 0, 4);
+        material.isReady(mesh);
+        const effect = material._getDrawWrapper().effect!;
+        const setFloat4 = vi.spyOn(effect, "setFloat4");
+        scene.setTransformMatrix(Matrix.Identity(), Matrix.Identity());
+        material.bind(Matrix.Identity(), mesh, effect);
+
+        expect(setFloat4.mock.calls.filter(([name]) => name.startsWith("vClipPlane"))).toEqual([
+            ["vClipPlane", 0, 1, 0, 3],
+            ["vClipPlane2", 1, 0, 0, 2],
+            ["vClipPlane3", 0, 1, 0, 4],
+        ]);
+
+        mesh.material!.clipPlane = null;
+        mesh.material!.clipPlane3 = null;
+        material.isReady(mesh);
+        expect(material._getDrawWrapper().effect!.defines).not.toContain("CLIPPLANE3");
     });
 });
 

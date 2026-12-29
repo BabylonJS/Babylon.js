@@ -313,6 +313,30 @@ describe("ThinSSAO2PostProcess", () => {
         });
     });
 
+    it.each([0, 2])("disposes each shared SSAO2 pass once with %i cameras", (count) => {
+        engine._features.supportSSAO2 = true;
+        const cameras = Array.from({ length: count }, (_, i) => new FreeCamera("camera" + i, Vector3.Zero(), scene));
+        const geometryBufferRenderer = Object.create(GeometryBufferRenderer.prototype) as GeometryBufferRenderer;
+        const before = engine.postProcesses.length;
+        const pipeline = new SSAO2RenderingPipeline("ssao", scene, 1, cameras, geometryBufferRenderer);
+        const passes = engine.postProcesses.slice(before);
+        expect(passes).toHaveLength(5);
+        const disposed = passes.map((pass) => {
+            const observer = vi.fn();
+            pass.onDisposeObservable.add(observer);
+            return observer;
+        });
+
+        pipeline.dispose();
+
+        expect(engine.postProcesses.length).toBe(before);
+        disposed.forEach((observer) => expect(observer).toHaveBeenCalledTimes(1));
+        expect(pipeline.cameras).toHaveLength(0);
+        for (const camera of cameras) {
+            expect(camera._getFirstPostProcess()).toBeNull();
+        }
+    });
+
     it("should sync late geometry-buffer normal-space changes", () => {
         engine._features.supportSSAO2 = true;
         const geometryBufferRenderer = Object.create(GeometryBufferRenderer.prototype) as GeometryBufferRenderer;

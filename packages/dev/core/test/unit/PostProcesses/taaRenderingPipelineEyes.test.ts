@@ -169,6 +169,13 @@ describe("TAA of the eyes of a stereo camera", () => {
             pipeline.removeCamera(camera);
             expectOriginal();
 
+            scene.postProcessRenderPipelineManager.attachCamerasToRenderPipeline("taa", camera);
+            jitter();
+            expectJittered();
+            // removing a camera attached by the pipeline manager only detaches it
+            pipeline.removeCamera(camera);
+            expectOriginal();
+
             pipeline.addCamera(camera);
             jitter();
             expectJittered();

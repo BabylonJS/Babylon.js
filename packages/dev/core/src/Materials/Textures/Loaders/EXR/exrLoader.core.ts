@@ -80,6 +80,10 @@ export enum CompressionCodes {
     ZIP_COMPRESSION,
     PIZ_COMPRESSION,
     PXR24_COMPRESSION,
+    B44_COMPRESSION,
+    B44A_COMPRESSION,
+    DWAA_COMPRESSION,
+    DWAB_COMPRESSION,
 }
 
 enum LineOrders {
@@ -106,7 +110,8 @@ export function ParseNullTerminatedString(buffer: ArrayBufferLike, offset: DataC
     const uintBuffer = new Uint8Array(buffer);
     let endOffset = 0;
 
-    while (uintBuffer[offset.value + endOffset] != 0) {
+    // The end of the data also ends the string
+    while (uintBuffer[offset.value + endOffset]) {
         endOffset += 1;
     }
 

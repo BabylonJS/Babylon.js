@@ -143,6 +143,24 @@ class GaussianSplattingMaterialDefines extends GaussianSplattingMaterialDefinesB
     }
 }
 
+/**
+ * Material of the depth and shadow passes. It clips like the main pass: with the planes of the splat material, or else with those of the scene
+ */
+class GaussianSplattingDepthMaterial extends ShaderMaterial {
+    public override isReady(mesh?: AbstractMesh, useInstances?: boolean, subMesh?: SubMesh): boolean {
+        const material = mesh?.material;
+        if (material) {
+            this.clipPlane = material.clipPlane;
+            this.clipPlane2 = material.clipPlane2;
+            this.clipPlane3 = material.clipPlane3;
+            this.clipPlane4 = material.clipPlane4;
+            this.clipPlane5 = material.clipPlane5;
+            this.clipPlane6 = material.clipPlane6;
+        }
+        return super.isReady(mesh, useInstances, subMesh);
+    }
+}
+
 interface IGaussianSplattingPartMotionHistory {
     configuration: GeometryRenderingConfiguration;
     currentPartWorldMatrices: Matrix[];
@@ -936,7 +954,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
             defines.push(`#define MAX_PART_COUNT ${GetGaussianSplattingMaxPartCount(scene.getEngine())}`);
         }
 
-        const shaderMaterial = new ShaderMaterial(
+        const shaderMaterial = new GaussianSplattingDepthMaterial(
             "gaussianSplattingDepthRender",
             scene,
             {
@@ -945,12 +963,13 @@ export class GaussianSplattingMaterial extends PushMaterial {
             },
             {
                 attributes: GaussianSplattingMaterial._Attribs.slice(),
-                uniforms: GaussianSplattingMaterial._Uniforms,
+                uniforms: GaussianSplattingMaterial._Uniforms.slice(),
                 samplers: GaussianSplattingMaterial._Samplers,
                 uniformBuffers: GaussianSplattingMaterial._UniformBuffers,
                 shaderLanguage: shaderLanguage,
                 defines: defines,
                 needAlphaBlending: alphaBlendedDepth,
+                useClipPlane: null,
             }
         );
         shaderMaterial.doNotSerialize = true;
@@ -966,7 +985,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
     }
 
     protected static _MakeGaussianSplattingShadowDepthWrapper(scene: Scene, shaderLanguage: ShaderLanguage): ShadowDepthWrapper {
-        const shaderMaterial = new ShaderMaterial(
+        const shaderMaterial = new GaussianSplattingDepthMaterial(
             "gaussianSplattingDepth",
             scene,
             {
@@ -975,10 +994,11 @@ export class GaussianSplattingMaterial extends PushMaterial {
             },
             {
                 attributes: GaussianSplattingMaterial._Attribs.slice(),
-                uniforms: GaussianSplattingMaterial._Uniforms,
+                uniforms: GaussianSplattingMaterial._Uniforms.slice(),
                 samplers: GaussianSplattingMaterial._Samplers,
                 uniformBuffers: GaussianSplattingMaterial._UniformBuffers,
                 shaderLanguage: shaderLanguage,
+                useClipPlane: null,
             }
         );
         shaderMaterial.doNotSerialize = true;

@@ -105,7 +105,7 @@ export abstract class WebXRAbstractFeature implements IWebXRFeature {
         const enabledFeatures = this._xrSessionManager.enabledFeatures;
         if (!enabledFeatures) {
             Logger.Warn("session.enabledFeatures is not available on this device. It is possible that this feature is not supported.");
-        } else if (this.xrNativeFeatureName && enabledFeatures.indexOf(this.xrNativeFeatureName) === -1) {
+        } else if (this.xrNativeFeatureName && enabledFeatures.indexOf(this.xrNativeFeatureName) === -1 && !this._canAttachWithoutNativeFeatureGrant()) {
             return false;
         }
 
@@ -113,6 +113,15 @@ export abstract class WebXRAbstractFeature implements IWebXRFeature {
         this._addNewAttachObserver(this._xrSessionManager.onXRFrameObservable, (frame) => this._onXRFrame(frame));
         this.onFeatureAttachObservable.notifyObservers(this);
         return true;
+    }
+
+    /**
+     * Whether this feature can attach when `session.enabledFeatures` omits {@link xrNativeFeatureName}
+     * (for example, WebGPU runtimes that expose `XRGPUBinding` projection layers without recognizing `"layers"`).
+     * @returns true if attachment may proceed without an explicit `enabledFeatures` entry
+     */
+    protected _canAttachWithoutNativeFeatureGrant(): boolean {
+        return false;
     }
 
     /**

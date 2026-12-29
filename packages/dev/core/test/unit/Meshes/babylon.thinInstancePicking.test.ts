@@ -272,6 +272,36 @@ describe("ThinInstance picking", () => {
             expect(normal!.z).toBeCloseTo(0);
         });
 
+        it.each([
+            ["a rotation", new Vector3(1, 1, 1), Matrix.Identity()],
+            ["a uniform scaling", new Vector3(3, 3, 3), Matrix.Identity()],
+            ["a non-uniform scaling", new Vector3(4, 1, 0.5), Matrix.Identity()],
+            ["a mirrored non-uniform scaling", new Vector3(4, -1, 0.5), Matrix.Identity()],
+            ["a shear", new Vector3(4, 1, 0.5), Matrix.Scaling(1, 2, 3)],
+        ])("returns a world-space normal orthogonal to the picked face of a thin instance with %s", (_name, scaling, parent) => {
+            // The faces are not aligned with the axes of the scaling
+            box.bakeTransformIntoVertices(Matrix.RotationYawPitchRoll(0.5, 0.6, 0.7));
+            const transform = Matrix.Compose(scaling, Quaternion.FromEulerAngles(0.2, 0.3, 0.4), Vector3.Zero()).multiply(parent);
+            box.thinInstanceAdd(transform, true);
+            box.thinInstanceEnablePicking = true;
+
+            const info = scene.pickWithRay(new Ray(new Vector3(0, 10, 0), new Vector3(0, -1, 0)))!;
+            expect(info.thinInstanceIndex).toBe(0);
+            // The normals of the box point outwards, also when they are not turned towards the ray
+            info.ray = null;
+
+            const positions = box.getVerticesData(VertexBuffer.PositionKind)!;
+            const indices = box.getIndices()!;
+            const [p0, p1, p2] = [0, 1, 2].map((i) => Vector3.TransformCoordinates(Vector3.FromArray(positions, indices[info.faceId * 3 + i] * 3), transform));
+            for (const useVerticesNormals of [true, false]) {
+                const normal = info.getNormal(true, useVerticesNormals)!;
+                expect(normal.length()).toBeCloseTo(1);
+                expect(Vector3.Dot(normal, p1.subtract(p0))).toBeCloseTo(0, 5);
+                expect(Vector3.Dot(normal, p2.subtract(p0))).toBeCloseTo(0, 5);
+                expect(normal.y).toBeGreaterThan(0);
+            }
+        });
+
         it("picks thin instances with mirrored non-uniform transforms", () => {
             const transform = Matrix.Compose(new Vector3(-2, 0.5, 1.5), Quaternion.FromEulerAngles(0, 0, Math.PI / 4), new Vector3(3, 1, 0));
             box.thinInstanceAdd(transform, true);

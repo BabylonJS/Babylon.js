@@ -65,22 +65,35 @@ describe("OpenPBR opacity composition", () => {
     }
 
     // Each case lists the material defines and every assignment to alpha they must leave, in order. Vertex and instance color
-    // alpha, and base color alpha next to an opacity texture, only apply to blending, after the alpha test.
+    // alpha, and base color alpha next to an opacity texture, only apply to blending, after the alpha test. Unless the
+    // transparency mode blends and the material blends, the surface is opaque, so its alpha ends at one.
+    const opaque = "alpha=1.0";
     const cases: [string, string[], string[]][] = [
-        ["geometry opacity alone", [], ["alpha*=vBaseColor.a"]],
-        ["vertex alpha on an opaque material", ["VERTEXALPHA"], ["alpha*=vBaseColor.a"]],
-        ["vertex alpha on a material whose blending geometry opacity forces", ["VERTEXALPHA", "ALPHABLEND"], ["alpha*=vBaseColor.a"]],
+        ["geometry opacity alone", [], ["alpha*=vBaseColor.a", opaque]],
+        ["geometry opacity with blending", ["ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a"]],
+        ["vertex alpha on an opaque material", ["VERTEXALPHA"], ["alpha*=vBaseColor.a", opaque]],
+        ["vertex alpha on a material blended only to fade with the mesh visibility", ["VERTEXALPHA", "ALPHABLEND"], ["alpha*=vBaseColor.a", opaque]],
         ["vertex alpha with a blending transparency mode", ["VERTEXALPHA", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
-        ["vertex alpha with a blending transparency mode but no blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a"]],
-        ["instance color alpha on an opaque material", ["INSTANCESCOLOR", "INSTANCES"], ["alpha*=vBaseColor.a"]],
+        ["vertex alpha with a blending transparency mode but no blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a", opaque]],
+        ["instance color alpha on an opaque material", ["INSTANCESCOLOR", "INSTANCES"], ["alpha*=vBaseColor.a", opaque]],
         ["instance color alpha with blending", ["INSTANCESCOLOR", "INSTANCES", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
         ["instance color without instances", ["INSTANCESCOLOR", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a"]],
-        ["base color texture alpha", ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE"], ["alpha*=vBaseColor.a", "alpha*=baseColorFromTexture.a"]],
-        ["a geometry opacity texture", ["GEOMETRY_OPACITY"], ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"]],
+        ["base color texture alpha without blending", ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE"], ["alpha*=vBaseColor.a", "alpha*=baseColorFromTexture.a", opaque]],
+        [
+            "base color texture alpha",
+            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"],
+            ["alpha*=vBaseColor.a", "alpha*=baseColorFromTexture.a"],
+        ],
+        ["a geometry opacity texture without blending", ["GEOMETRY_OPACITY"], ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", opaque]],
+        [
+            "a geometry opacity texture",
+            ["GEOMETRY_OPACITY", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"],
+            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"],
+        ],
         [
             "base color texture alpha and a geometry opacity texture without blending",
             ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY"],
-            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"],
+            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", opaque],
         ],
         [
             "base color texture alpha and a geometry opacity texture",
@@ -88,9 +101,9 @@ describe("OpenPBR opacity composition", () => {
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "alpha*=baseColorFromTexture.a"],
         ],
         [
-            "base color texture alpha and a geometry opacity texture when only geometry opacity blends",
+            "base color texture alpha and a geometry opacity texture on a material blended only to fade with the mesh visibility",
             ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND"],
-            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"],
+            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", opaque],
         ],
         [
             "every opacity source",
@@ -99,10 +112,10 @@ describe("OpenPBR opacity composition", () => {
         ],
         [
             "the base color alpha flag without a base color texture",
-            ["ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND"],
+            ["ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"],
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"],
         ],
-        ["alpha testing without blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS", "ALPHATEST"], ["alpha*=vBaseColor.a", "discard", "alpha=1.0"]],
+        ["alpha testing without blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS", "ALPHATEST"], ["alpha*=vBaseColor.a", "discard", opaque]],
         ["alpha testing with blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS", "ALPHATEST", "ALPHABLEND"], ["alpha*=vBaseColor.a", "discard", "alpha*=vColor.a"]],
         [
             "alpha testing both textures with a blending transparency mode",
@@ -110,9 +123,9 @@ describe("OpenPBR opacity composition", () => {
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "discard", "alpha*=baseColorFromTexture.a"],
         ],
         [
-            "alpha testing both textures when only geometry opacity blends",
+            "alpha testing both textures on a material blended only to fade with the mesh visibility",
             ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHATEST", "ALPHABLEND"],
-            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "discard"],
+            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "discard", opaque],
         ],
     ];
 
@@ -145,7 +158,7 @@ describe("OpenPBR opacity composition", () => {
 
     it.each([
         ["from opaque to blended", Material.MATERIAL_OPAQUE, Material.MATERIAL_ALPHABLEND, ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
-        ["from blended to opaque", Material.MATERIAL_ALPHABLEND, Material.MATERIAL_OPAQUE, ["alpha*=vBaseColor.a"]],
+        ["from blended to opaque", Material.MATERIAL_ALPHABLEND, Material.MATERIAL_OPAQUE, ["alpha*=vBaseColor.a", "alpha=1.0"]],
     ])("follows the transparency mode for vertex alpha when it changes %s", (_name, before, after, expected) => {
         const material = new OpenPBRMaterial("mat", scene);
         material.transparencyMode = before;
@@ -171,7 +184,8 @@ describe("OpenPBR opacity composition", () => {
         ["an opaque", Material.MATERIAL_OPAQUE, false],
         ["an alpha-tested", Material.MATERIAL_ALPHATEST, false],
         ["an alpha-blended", Material.MATERIAL_ALPHABLEND, true],
-    ])("with a geometry opacity texture, blends vertex alpha on %s material only if its transparency mode blends", (_name, transparencyMode, expected) => {
+        ["an alpha-tested and blended", Material.MATERIAL_ALPHATESTANDBLEND, true],
+    ])("with a geometry opacity texture, blends %s material, with its vertex alpha, only if its transparency mode blends", (_name, transparencyMode, expected) => {
         const material = new OpenPBRMaterial("mat", scene);
         material.geometryOpacityTexture = createReadyTexture(false);
         material.transparencyMode = transparencyMode;
@@ -179,21 +193,25 @@ describe("OpenPBR opacity composition", () => {
 
         const defines = prepareDefines(material, mesh);
 
-        // The geometry opacity texture makes every mode blend.
-        expect(defines["ALPHABLEND"]).toBe(true);
+        // An explicit transparency mode wins over the geometry opacity texture.
+        expect(defines["ALPHABLEND"]).toBe(expected);
         expect(defines["TRANSPARENCY_MODE_BLENDS"]).toBe(expected);
         const shaderDefines = defines
             .toString()
             .split("\n")
             .map((line) => line.replace(/^#define /, ""));
         for (const [, source, platformName] of Languages) {
-            expect(alphaStatements(source, shaderDefines, platformName).includes("alpha*=vColor.a")).toBe(expected);
+            const statements = alphaStatements(source, shaderDefines, platformName);
+            expect(statements.includes("alpha*=vColor.a")).toBe(expected);
+            expect(statements.at(-1) === "alpha=1.0").toBe(!expected);
         }
 
         // Changing the mode on the prepared material refreshes the choice.
         scene.incrementRenderId();
         material.transparencyMode = expected ? Material.MATERIAL_OPAQUE : Material.MATERIAL_ALPHABLEND;
-        expect(prepareDefines(material, mesh)["TRANSPARENCY_MODE_BLENDS"]).toBe(!expected);
+        const changed = prepareDefines(material, mesh);
+        expect(changed["ALPHABLEND"]).toBe(!expected);
+        expect(changed["TRANSPARENCY_MODE_BLENDS"]).toBe(!expected);
     });
 
     it("uses base color texture alpha together with a geometry opacity texture", () => {

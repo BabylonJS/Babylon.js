@@ -202,16 +202,8 @@ export class PhysicsAggregate {
         extents.y = Math.abs(extents.y);
         extents.z = Math.abs(extents.z);
 
-        const min = TmpVectors.Vector3[1];
-        min.copyFrom(bb.minimum);
-        min.multiplyInPlace(this.transformNode.absoluteScaling);
-
-        if (!this._options.center) {
-            const center = new Vector3();
-            center.copyFrom(bb.center);
-            center.multiplyInPlace(this.transformNode.absoluteScaling);
-            this._options.center = center;
-        }
+        const center = bb.center.multiply(this.transformNode.absoluteScaling);
+        this._options.center = this._options.center ?? center;
 
         switch (this.type) {
             case PhysicsShapeType.SPHERE:
@@ -226,16 +218,16 @@ export class PhysicsAggregate {
                 {
                     const capRadius = extents.x / 2;
                     this._options.radius = this._options.radius ?? capRadius;
-                    this._options.pointA = this._options.pointA ?? new Vector3(0, min.y + capRadius, 0);
-                    this._options.pointB = this._options.pointB ?? new Vector3(0, min.y + extents.y - capRadius, 0);
+                    this._options.pointA = this._options.pointA ?? new Vector3(center.x, center.y - extents.y / 2 + capRadius, center.z);
+                    this._options.pointB = this._options.pointB ?? new Vector3(center.x, center.y + extents.y / 2 - capRadius, center.z);
                 }
                 break;
             case PhysicsShapeType.CYLINDER:
                 {
                     const capRadius = extents.x / 2;
                     this._options.radius = this._options.radius ?? capRadius;
-                    this._options.pointA = this._options.pointA ?? new Vector3(0, min.y, 0);
-                    this._options.pointB = this._options.pointB ?? new Vector3(0, min.y + extents.y, 0);
+                    this._options.pointA = this._options.pointA ?? new Vector3(center.x, center.y - extents.y / 2, center.z);
+                    this._options.pointB = this._options.pointB ?? new Vector3(center.x, center.y + extents.y / 2, center.z);
                 }
                 break;
             case PhysicsShapeType.MESH:

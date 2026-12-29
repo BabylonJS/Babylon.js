@@ -117,7 +117,13 @@ describe("WebXRDefaultExperience", () => {
         const error = onError.mock.calls[0][0];
         expect(error).toBeInstanceOf(Error);
         expect(error).toMatchObject({ message: WebGPUXRSessionNotSupportedErrorMessage, cause: rejection });
-        expect(requestSession).toHaveBeenCalledWith("immersive-vr", expect.objectContaining({ requiredFeatures: expect.arrayContaining(["layers", "webgpu"]) }));
+        expect(requestSession).toHaveBeenCalledWith(
+            "immersive-vr",
+            expect.objectContaining({
+                requiredFeatures: expect.arrayContaining(["webgpu"]),
+                optionalFeatures: expect.arrayContaining(["layers"]),
+            })
+        );
         expect(experience.baseExperience.state).toBe(WebXRState.NOT_IN_XR);
         expect(experience.baseExperience.sessionManager.inXRSession).toBe(false);
         expect(button!.classList.contains("xr-error")).toBe(true);

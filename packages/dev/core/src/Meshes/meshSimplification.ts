@@ -741,6 +741,9 @@ export class QuadraticErrorSimplification implements ISimplifier {
     }
 
     private _identifyBorder() {
+        for (const vertex of this._vertices) {
+            vertex.isBorder = false;
+        }
         for (let i = 0; i < this._vertices.length; ++i) {
             const vCount: Array<number> = [];
             const vId: Array<number> = [];
@@ -767,10 +770,9 @@ export class QuadraticErrorSimplification implements ISimplifier {
             }
 
             for (j = 0; j < vCount.length; ++j) {
+                // A vertex of the border also has inner edges, which two triangles share, so the flag must not be cleared here
                 if (vCount[j] === 1) {
                     this._vertices[vId[j]].isBorder = true;
-                } else {
-                    this._vertices[vId[j]].isBorder = false;
                 }
             }
         }

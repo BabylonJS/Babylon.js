@@ -729,6 +729,7 @@ export class AnimationGroup implements IDisposable {
 
         this._isStarted = true;
         this._isPaused = false;
+        this._isStopping = false;
 
         if (this._usesVirtualSampling) {
             this._virtualSamplingObserver = this._scene.onAfterAnimationsObservable.add(() => {
@@ -872,9 +873,12 @@ export class AnimationGroup implements IDisposable {
         }
         this._scene._activeAnimatables.length = curIndex;
 
-        this._isStarted = false;
-        this._isStopping = false;
-        this._usesVirtualSampling = false;
+        // The flag is already cleared when an observer of the end event has started the group again
+        if (this._isStopping) {
+            this._isStarted = false;
+            this._isStopping = false;
+            this._usesVirtualSampling = false;
+        }
 
         return this;
     }
@@ -1058,9 +1062,9 @@ export class AnimationGroup implements IDisposable {
      * Dispose all associated resources
      */
     public dispose(): void {
-        if (this.isStarted) {
-            this.stop();
-        }
+        this.stop();
+        // An observer of the end event can have started the group again
+        this.stop(true);
         this._targetedAnimations.length = 0;
         this._animatables.length = 0;
 
@@ -1083,6 +1087,18 @@ export class AnimationGroup implements IDisposable {
         this.onAnimationGroupLoopObservable.clear();
     }
 
+    // The animatables excluded by the mask are paused and never end by themselves.
+    // They are emptied and not removed, because the scene is looping over its animatables when the last animation ends. It drops them in its next step.
+    private _releasePausedAnimatables(): void {
+        for (const animatable of this._animatables) {
+            if (animatable.paused) {
+                animatable.stop(undefined, undefined, true, true);
+                animatable.onAnimationEnd = null;
+                animatable.restart();
+            }
+        }
+    }
+
     private _checkAnimationGroupEnded(animatable: Animatable, skipOnAnimationEnd = false) {
         this._updateVirtualFrame();
         if (!skipOnAnimationEnd && !this._isStopping) {
@@ -1101,10 +1117,14 @@ export class AnimationGroup implements IDisposable {
                 this._retainedCurrentFrame = this._mapVirtualFrame(this._virtualFrameEnd);
             }
             this._isStarted = false;
+            if (!this._isStopping) {
+                this._releasePausedAnimatables();
+            }
+            // Before the notification: an observer that starts the group again adds the new animatables to this list
+            this._animatables.length = 0;
             if (!skipOnAnimationEnd) {
                 this.onAnimationGroupEndObservable.notifyObservers(this);
             }
-            this._animatables.length = 0;
         }
     }
 

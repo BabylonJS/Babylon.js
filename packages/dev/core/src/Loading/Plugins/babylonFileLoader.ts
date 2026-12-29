@@ -17,6 +17,7 @@ RegisterBabylonFileLoader();
 // types their scenes actually use.
 import "../../Cameras/universalCamera";
 import "../../Cameras/arcRotateCamera";
+import "../../Cameras/flyCamera";
 import "../../Lights/hemisphericLight";
 import "../../Lights/pointLight";
 import "../../Lights/directionalLight";
