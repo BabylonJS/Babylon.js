@@ -21,7 +21,6 @@ import { BindBonesParameters, BindMorphTargetParameters, PrepareDefinesAndAttrib
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { type IEffectCreationOptions } from "core/Materials/effect.pure";
-import { type GaussianSplattingMaterial } from "../Materials/GaussianSplatting/gaussianSplattingMaterial.pure";
 import { type GaussianSplattingMesh } from "../Meshes/GaussianSplatting/gaussianSplattingMesh.pure";
 import { _IsGaussianSplattingMesh } from "../Meshes/GaussianSplatting/gaussianSplatting.functions";
 import { RegisterDepthRendererSceneComponent } from "./depthRendererSceneComponent.pure";
@@ -127,12 +126,10 @@ export class DepthRenderer {
         const cachedAlphaBlendedDepth = this._alphaBlendedDepthMaterialCache.get(mesh.uniqueId);
 
         if (renderingMaterial === undefined || cachedAlphaBlendedDepth !== this.alphaBlendedDepth) {
-            const gsMaterial = mesh.material as GaussianSplattingMaterial;
-            if (!gsMaterial) {
+            if (!mesh.material) {
                 return null;
             }
-            const compoundMesh = (mesh as unknown as GaussianSplattingMesh).isCompound;
-            renderingMaterial = gsMaterial.makeDepthRenderingMaterial(this._scene, this._shaderLanguage, this.alphaBlendedDepth, compoundMesh);
+            renderingMaterial = (mesh as unknown as GaussianSplattingMesh)._makeDepthRenderingMaterial(this._shaderLanguage, this.alphaBlendedDepth);
             this._gaussianSplattingDepthMaterials.add(renderingMaterial);
             this.setMaterialForRendering(mesh, renderingMaterial);
             this._alphaBlendedDepthMaterialCache.set(mesh.uniqueId, this.alphaBlendedDepth);

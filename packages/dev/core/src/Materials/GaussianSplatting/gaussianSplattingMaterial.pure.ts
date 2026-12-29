@@ -809,7 +809,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         this._afterBind(mesh, this._activeEffect, subMesh);
     }
 
-    protected static _BindEffectUniforms(gsMesh: GaussianSplattingMesh, gsMaterial: GaussianSplattingMaterial, shaderMaterial: ShaderMaterial, scene: Scene): void {
+    protected static _BindEffectUniforms(gsMesh: GaussianSplattingMesh, material: Nullable<Material>, shaderMaterial: ShaderMaterial, scene: Scene): void {
         const engine = scene.getEngine();
         const effect = shaderMaterial.getEffect()!;
         const camera = scene.activeCamera;
@@ -824,9 +824,10 @@ export class GaussianSplattingMaterial extends PushMaterial {
         const renderWidth = engine.getRenderWidth() * camera.viewport.width;
         const renderHeight = engine.getRenderHeight() * camera.viewport.height;
         GaussianSplattingMaterial._BindViewportAndFocal(effect, camera, renderWidth, renderHeight);
+        const gsMaterial = material instanceof GaussianSplattingMaterial ? material : null;
         effect.setFloat("kernelSize", gsMaterial && gsMaterial.kernelSize ? gsMaterial.kernelSize : GaussianSplattingMaterial.KernelSize);
         effect.setFloat("minPixelSize", gsMaterial ? gsMaterial.minPixelSize : GaussianSplattingMaterial.MinPixelSize);
-        effect.setFloat("alpha", gsMaterial.alpha * gsMesh.opacityScale);
+        effect.setFloat("alpha", (material?.alpha ?? 1) * gsMesh.opacityScale);
 
         let minZ: number, maxZ: number;
 
@@ -979,6 +980,19 @@ export class GaussianSplattingMaterial extends PushMaterial {
      * @returns depth rendering shader material
      */
     public makeDepthRenderingMaterial(scene: Scene, shaderLanguage: ShaderLanguage, alphaBlendedDepth: boolean = false, compoundMesh: boolean = false): ShaderMaterial {
+        return GaussianSplattingMaterial._MakeDepthRenderingMaterial(scene, shaderLanguage, alphaBlendedDepth, compoundMesh);
+    }
+
+    /**
+     * Same as makeDepthRenderingMaterial, for a Gaussian Splatting mesh with any material
+     * @param scene scene it belongs to
+     * @param shaderLanguage GLSL or WGSL
+     * @param alphaBlendedDepth whether to enable alpha blended depth rendering
+     * @param compoundMesh whether the mesh is a compound mesh
+     * @returns depth rendering shader material
+     * @internal
+     */
+    public static _MakeDepthRenderingMaterial(scene: Scene, shaderLanguage: ShaderLanguage, alphaBlendedDepth: boolean, compoundMesh: boolean): ShaderMaterial {
         const defines = ["#define DEPTH_RENDER"];
 
         if (alphaBlendedDepth) {
@@ -1011,11 +1025,9 @@ export class GaussianSplattingMaterial extends PushMaterial {
         shaderMaterial.doNotSerialize = true;
         shaderMaterial.backFaceCulling = false;
         shaderMaterial.onBindObservable.add((mesh: AbstractMesh) => {
-            const gsMaterial = mesh.material as GaussianSplattingMaterial;
-            // Use the source mesh from the material for GS-specific properties (textures, etc.),
+            // Use the source mesh for GS-specific properties (textures, etc.),
             // since the bound mesh may be a camera mesh proxy without those properties.
-            const gsMesh = (gsMaterial?.getSourceMesh() ?? mesh) as GaussianSplattingMesh;
-            GaussianSplattingMaterial._BindEffectUniforms(gsMesh, gsMaterial, shaderMaterial, scene);
+            GaussianSplattingMaterial._BindEffectUniforms(GetSourceMesh(mesh), mesh.material, shaderMaterial, scene);
         });
         return shaderMaterial;
     }

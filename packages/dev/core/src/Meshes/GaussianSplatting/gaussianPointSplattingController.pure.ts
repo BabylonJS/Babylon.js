@@ -925,7 +925,7 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
         }
         const material = this._mesh.material as Nullable<GaussianSplattingMaterial>;
         const kernelSize = material?.kernelSize || GaussianSplattingMaterial.KernelSize;
-        const minPixelSize = material ? material.minPixelSize : GaussianSplattingMaterial.MinPixelSize;
+        const minPixelSize = material?.minPixelSize ?? GaussianSplattingMaterial.MinPixelSize;
         const compensation = material?.compensation ?? GaussianSplattingMaterial.Compensation;
         const renderer = this._renderer!;
         if (renderer.kernelSize !== kernelSize || renderer.minPixelSize !== minPixelSize || renderer.compensation !== compensation) {
