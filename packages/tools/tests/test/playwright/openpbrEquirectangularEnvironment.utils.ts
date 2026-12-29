@@ -29,14 +29,14 @@ const Cases: ICase[] = [
     { name: "transmission with dispersion", properties: { transmissionWeight: 1, transmissionDispersionScale: 1 }, defines: ["REFRACTED_ENVIRONMENT", "DISPERSION"] },
     { name: "thin-walled transmission", properties: { transmissionWeight: 1, geometryThinWalled: 1 }, defines: ["REFRACTED_ENVIRONMENT", "GEOMETRY_THIN_WALLED"] },
     { name: "anisotropic transmission", properties: { transmissionWeight: 1, specularRoughnessAnisotropy: 0.5 }, defines: ["REFRACTED_ENVIRONMENT", "ANISOTROPIC_BASE"] },
-    { name: "fuzz", properties: { fuzzWeight: 1 }, defines: ["FUZZ", "FUZZENVIRONMENTBRDF"] },
+    { name: "fuzz", properties: { fuzzWeight: 1 }, defines: ["FUZZ"] },
 ];
 
 /**
  * Renders OpenPBR planes with transmission and fuzz under a 2D equirectangular environment, which is green toward +Z and
  * red toward -Z. Each case must compile and draw, and smooth transmission seen head-on must show the side of the
- * environment behind the plane. A 2D environment without an irradiance texture gives no diffuse light, which caps the
- * fuzz's environment light, so the fuzz case only checks that it compiles and draws.
+ * environment behind the plane. The fuzz reflects the environment's irradiance, which a 2D environment without an
+ * irradiance texture doesn't provide, so the fuzz case only checks that it compiles and draws.
  * @param engineName the engine to run the test with ("webgl2" or "webgpu")
  */
 export function evaluateOpenPBREquirectangularEnvironmentTests(engineName: "webgl2" | "webgpu") {
