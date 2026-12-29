@@ -939,7 +939,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      * @internal
      */
     public _changeCursor(cursor: string) {
-        if (this._rootElement) {
+        // An OffscreenCanvas has no style
+        if (this._rootElement?.style) {
             this._rootElement.style.cursor = cursor;
             this._cursorChanged = true;
         }

@@ -297,10 +297,17 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      */
     public removeCamera(camera: Camera): void {
         const index = this._camerasToBeAttached.indexOf(camera);
-        this._camerasToBeAttached.splice(index, 1);
-        // a disabled pipeline does not rebuild before it is enabled again: the history is released now
-        this._disposeUnlistedHistories();
-        this._buildPipeline();
+        if (index !== -1) {
+            this._camerasToBeAttached.splice(index, 1);
+            // a disabled pipeline does not rebuild before it is enabled again: the history is released now
+            this._disposeUnlistedHistories();
+            this._buildPipeline();
+        } else if (this._cameras.indexOf(camera) !== -1) {
+            // the camera is no longer jittered: a frozen projection (the eyes of an XR camera) would keep the jitter
+            this._restoreProjections();
+            // Attached by the pipeline manager only: a build would also detach the other cameras it attached
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, camera);
+        }
     }
 
     /** @internal */

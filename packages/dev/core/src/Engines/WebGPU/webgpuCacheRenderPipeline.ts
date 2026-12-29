@@ -5,7 +5,7 @@ import { Constants } from "../constants";
 import * as WebGPUConstants from "./webgpuConstants";
 import { type Effect } from "../../Materials/effect";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
-import { VertexBuffer } from "../../Buffers/buffer.pure";
+import { type Buffer, type IWebGPUGeometryVertexStateCache, type IWebGPUVertexStateCacheHolder, VertexBuffer } from "../../Buffers/buffer.pure";
 import { type DataBuffer } from "../../Buffers/dataBuffer";
 import { type Nullable } from "../../types";
 import { type WebGPUHardwareTexture } from "./webgpuHardwareTexture";
@@ -17,23 +17,19 @@ import { Logger } from "core/Misc/logger";
 import { _CanMergeVertexBuffer, _HasValidVertexBufferOffsetRange } from "./webgpuVertexBufferLayout.functions";
 
 enum StatePosition {
-    StencilReadMask = 0,
-    StencilWriteMask = 1,
-    //DepthBiasClamp = 1, // not used, so remove it to improve perf
-    DepthBias = 2,
-    DepthBiasSlopeScale = 3,
-    DepthStencilState = 4,
-    MRTAttachments = 5,
+    StencilState = 0,
+    DepthBias = 1,
+    DepthBiasSlopeScale = 2,
+    DepthStencilState = 3,
+    MRTAttachments1 = 4,
+    MRTAttachments2 = 5,
     RasterizationState = 6,
-    ColorStates1 = 7,
-    ColorStates2 = 8,
-    ColorStates3 = 9,
-    ColorStates4 = 10,
-    ShaderStage = 11,
-    TextureStage = 12,
-    VertexState = 13, // vertex state will consume positions 13, 14, ... depending on the number of vertex inputs
+    ColorState = 7,
+    ShaderStage = 8,
+    TextureStage = 9,
+    VertexState = 10, // vertex state (+ optional secondary MRT blend states) consumes positions 10, 11, ...
 
-    NumStates = 14,
+    NumStates = 11,
 }
 
 const alphaBlendFactorToIndex: { [name: number]: number } = {
@@ -77,9 +73,21 @@ const stencilOpToIndex: { [name: number]: number } = {
     0x8508: 7, // DECR_WRAP
 };
 
-const colorStates = [0, 0, 0, 0];
+const float32Scratch = new Float32Array(1);
+const uint32Scratch = new Uint32Array(float32Scratch.buffer);
+
+function Float32ToUint32(value: number): number {
+    if (value === 0 && 1 / value > 0) {
+        return 0;
+    }
+    float32Scratch[0] = value;
+    return uint32Scratch[0];
+}
+
 // VertexBuffer.hashCode uses at most bit 23 for WebGPU's maximum 2048-byte stride.
 const vertexBufferLayoutContinuation = 1 << 26;
+// Secondary MRT blend words sit above bit 27 so they remain 30-bit Smis without colliding with vertex attribute or negative offset words.
+const secondaryMrtBlendMarker = 1 << 28;
 
 /** @internal */
 export abstract class WebGPUCacheRenderPipeline {
@@ -168,11 +176,17 @@ export abstract class WebGPUCacheRenderPipeline {
     private _clampDepth: boolean;
     private _rasterizationState: number;
     private _depthBias: number;
+    private _depthBiasHi2 = 0;
     private _depthBiasClamp: number = 0;
     private _depthBiasSlopeScale: number;
+    private _slopeScaleHi2 = 0;
     private _colorFormat: number;
+    private _colorState: number;
+    private _secondaryBlendStates = [0, 0, 0, 0, 0, 0, 0];
+    private _secondaryBlendStateCount = 0;
     private _webgpuColorFormat: (GPUTextureFormat | null)[];
-    private _mrtAttachments: number;
+    private _mrtAttachments1: number;
+    private _mrtAttachments2: number;
     private _mrtFormats: (GPUTextureFormat | null)[];
     private _mrtEnabledMask: number;
     private _alphaBlendEnabled: boolean[];
@@ -196,17 +210,21 @@ export abstract class WebGPUCacheRenderPipeline {
     private _stencilBackFailOp: number;
     private _stencilReadMask: number;
     private _stencilWriteMask: number;
+    private _stencilState: number;
     private _depthStencilState: number;
     private _vertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }>;
     private _overrideVertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }>;
+    private _vertexStateCache: Nullable<IWebGPUVertexStateCacheHolder> = null;
     private _textureState: number;
+    private _textureStateLow = -1;
+    private _textureStateHi2 = 0;
     private _useTextureStage: boolean;
 
     constructor(device: GPUDevice, emptyVertexBuffer: VertexBuffer) {
         this._device = device;
         this._useTextureStage = true; // we force usage because we must handle depth textures with "float" filtering, which can't be fixed by a caps (like "textureFloatLinearFiltering" can for float textures)
-        // Each attribute can add a format state and a non-zero descriptor offset state.
-        this._states = new Array(StatePosition.VertexState + 2 * (device.limits.maxVertexAttributes || 16));
+        // Pre-fill with 0 so V8 keeps _states in PACKED_SMI_ELEMENTS across all lookups.
+        this._states = new Array(StatePosition.VertexState + 2 * (device.limits.maxVertexAttributes || 16) + 7).fill(0);
         this._statesLength = 0;
         this._stateDirtyLowestIndex = 0;
         this._emptyVertexBuffer = emptyVertexBuffer;
@@ -220,6 +238,21 @@ export abstract class WebGPUCacheRenderPipeline {
 
     public reset(): void {
         this._isDirty = true;
+        this._shaderId = -1;
+        this._rasterizationState = -1;
+        this._colorState = -1;
+        this._secondaryBlendStateCount = 0;
+        this._stencilState = -1;
+        this._depthStencilState = -1;
+        this._mrtAttachments1 = -1;
+        this._mrtAttachments2 = -1;
+        this._textureState = -1;
+        this._textureStateLow = -1;
+        this._textureStateHi2 = 0;
+        this._depthBias = NaN;
+        this._depthBiasHi2 = 0;
+        this._depthBiasSlopeScale = NaN;
+        this._slopeScaleHi2 = 0;
         this.vertexBuffers.length = 0;
         this.setAlphaToCoverage(false);
         this.resetDepthCullingState();
@@ -246,7 +279,7 @@ export abstract class WebGPUCacheRenderPipeline {
     public readonly indexBuffer: Nullable<DataBuffer>;
 
     public get colorFormats(): (GPUTextureFormat | null)[] {
-        return this._mrtAttachments > 0 ? this._mrtFormats : this._webgpuColorFormat;
+        return (this._mrtAttachments1 | this._mrtAttachments2) !== 0 ? this._mrtFormats : this._webgpuColorFormat;
     }
 
     public readonly mrtAttachments: number[];
@@ -263,11 +296,11 @@ export abstract class WebGPUCacheRenderPipeline {
      */
     private _lookupRenderPipeline(fillMode: number, effect: Effect, sampleCount: number, textureState: number): Nullable<GPURenderPipeline> {
         this._setShaderStage(effect.uniqueId);
+        this._setTextureState(textureState);
         this._setRasterizationState(fillMode, sampleCount);
         this._setColorStates();
         this._setDepthStencilState();
         this._setVertexState(effect);
-        this._setTextureState(textureState);
 
         this.lastStateDirtyLowestIndex = this._stateDirtyLowestIndex;
 
@@ -404,7 +437,9 @@ export abstract class WebGPUCacheRenderPipeline {
     public setDepthBias(depthBias: number): void {
         if (this._depthBias !== depthBias) {
             this._depthBias = depthBias;
-            this._states[StatePosition.DepthBias] = depthBias;
+            const u = (Math.trunc(depthBias) | 0) >>> 0;
+            this._depthBiasHi2 = u >>> 30;
+            this._states[StatePosition.DepthBias] = u & 0x3fffffff;
             this._isDirty = true;
             this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.DepthBias);
         }
@@ -421,7 +456,9 @@ export abstract class WebGPUCacheRenderPipeline {
     public setDepthBiasSlopeScale(depthBiasSlopeScale: number): void {
         if (this._depthBiasSlopeScale !== depthBiasSlopeScale) {
             this._depthBiasSlopeScale = depthBiasSlopeScale;
-            this._states[StatePosition.DepthBiasSlopeScale] = depthBiasSlopeScale;
+            const u = Float32ToUint32(depthBiasSlopeScale);
+            this._slopeScaleHi2 = u >>> 30;
+            this._states[StatePosition.DepthBiasSlopeScale] = u & 0x3fffffff;
             this._isDirty = true;
             this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.DepthBiasSlopeScale);
         }
@@ -457,13 +494,11 @@ export abstract class WebGPUCacheRenderPipeline {
         (this.mrtTextureArray as any) = textureArray;
         (this.mrtTextureCount as any) = textureCount;
 
-        // Since we need approximately 45 different values per texture format (see WebGPUTextureManager.renderableTextureFormatToIndex), we use 6 bits to encode a texture format,
-        // which means we can encode 8 texture formats in 48 bits (a double can represent integers exactly up until 2^53, so 48 bits is ok).
-
+        // Encode up to 8 6-bit MRT format indices across two 24-bit Smi words (targets 0..3 and 4..7).
         this._mrtEnabledMask = 0xffff; // all textures are enabled at start (meaning we can write to them). Calls to setMRTAttachments may disable some
 
-        let mrtAttachments = 0;
-        let mask = 0;
+        let mrtAttachments1 = 0;
+        let mrtAttachments2 = 0;
 
         for (let i = 0; i < textureCount; ++i) {
             const texture = textureArray[i];
@@ -471,15 +506,25 @@ export abstract class WebGPUCacheRenderPipeline {
 
             this._mrtFormats[i] = gpuWrapper?.format ?? this._webgpuColorFormat[0];
 
-            mrtAttachments += renderableTextureFormatToIndex[this._mrtFormats[i] ?? ""] * 2 ** mask;
-            mask += 6;
+            const formatIndex = renderableTextureFormatToIndex[this._mrtFormats[i] ?? ""] & 0x3f;
+            if (i < 4) {
+                mrtAttachments1 |= formatIndex << (i * 6);
+            } else {
+                mrtAttachments2 |= formatIndex << ((i - 4) * 6);
+            }
         }
         this._mrtFormats.length = textureCount;
-        if (this._mrtAttachments !== mrtAttachments) {
-            this._mrtAttachments = mrtAttachments;
-            this._states[StatePosition.MRTAttachments] = mrtAttachments;
+        if (this._mrtAttachments1 !== mrtAttachments1) {
+            this._mrtAttachments1 = mrtAttachments1;
+            this._states[StatePosition.MRTAttachments1] = mrtAttachments1;
             this._isDirty = true;
-            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.MRTAttachments);
+            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.MRTAttachments1);
+        }
+        if (this._mrtAttachments2 !== mrtAttachments2) {
+            this._mrtAttachments2 = mrtAttachments2;
+            this._states[StatePosition.MRTAttachments2] = mrtAttachments2;
+            this._isDirty = true;
+            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.MRTAttachments2);
         }
     }
 
@@ -551,21 +596,11 @@ export abstract class WebGPUCacheRenderPipeline {
     }
 
     public setStencilReadMask(mask: number): void {
-        if (this._stencilReadMask !== mask) {
-            this._stencilReadMask = mask;
-            this._states[StatePosition.StencilReadMask] = mask;
-            this._isDirty = true;
-            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.StencilReadMask);
-        }
+        this._stencilReadMask = mask;
     }
 
     public setStencilWriteMask(mask: number): void {
-        if (this._stencilWriteMask !== mask) {
-            this._stencilWriteMask = mask;
-            this._states[StatePosition.StencilWriteMask] = mask;
-            this._isDirty = true;
-            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.StencilWriteMask);
-        }
+        this._stencilWriteMask = mask;
     }
 
     public resetStencilState(): void {
@@ -601,11 +636,24 @@ export abstract class WebGPUCacheRenderPipeline {
     public setBuffers(
         vertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }>,
         indexBuffer: Nullable<DataBuffer>,
-        overrideVertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }>
+        overrideVertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }>,
+        vertexStateCache: Nullable<IWebGPUVertexStateCacheHolder> = null
     ): void {
         this._vertexBuffers = vertexBuffers;
         this._overrideVertexBuffers = overrideVertexBuffers;
+        this._vertexStateCache = overrideVertexBuffers ? null : vertexStateCache;
         (this.indexBuffer as Nullable<DataBuffer>) = indexBuffer;
+    }
+
+    /** @internal */
+    public releaseVertexStateCache(vertexStateCache: IWebGPUVertexStateCacheHolder, vertexBuffers?: Nullable<{ [key: string]: Nullable<VertexBuffer> }>): void {
+        if (this._vertexStateCache === vertexStateCache || (vertexBuffers && this._vertexBuffers === vertexBuffers)) {
+            this._vertexStateCache = null;
+            this._vertexBuffers = null;
+            this._overrideVertexBuffers = null;
+            (this.indexBuffer as Nullable<DataBuffer>) = null;
+            this.vertexBuffers.length = 0;
+        }
     }
 
     private static _GetTopology(fillMode: number): GPUPrimitiveTopology {
@@ -881,9 +929,18 @@ export abstract class WebGPUCacheRenderPipeline {
         const clampDepth = this._clampDepth ? 1 : 0;
         const alphaToCoverage = this._alphaToCoverageEnabled && sampleCount > 1 ? 1 : 0;
         const writeMask = this._writeMask & 0xf;
-        const mrtEnabledMask = this._mrtAttachments > 0 ? this._mrtEnabledMask & ((1 << this._mrtFormats.length) - 1) : 0;
+        const mrtEnabledMask = (this._mrtAttachments1 | this._mrtAttachments2) !== 0 ? this._mrtEnabledMask & ((1 << this._mrtFormats.length) - 1) : 0;
         const rasterizationState =
-            frontFace - 1 + (cullMode << 1) + (clampDepth << 3) + (alphaToCoverage << 4) + (topology << 5) + (sampleCount << 8) + (writeMask << 13) + (mrtEnabledMask << 17);
+            frontFace -
+            1 +
+            (cullMode << 1) +
+            (clampDepth << 3) +
+            (alphaToCoverage << 4) +
+            (topology << 5) +
+            (sampleCount << 8) +
+            (writeMask << 13) +
+            (mrtEnabledMask << 17) +
+            (this._textureStateHi2 << 25);
 
         if (this._rasterizationState !== rasterizationState) {
             this._rasterizationState = rasterizationState;
@@ -893,107 +950,217 @@ export abstract class WebGPUCacheRenderPipeline {
         }
     }
 
+    private _encodeBlendTarget(targetIndex: number): number {
+        if (!this._alphaBlendEnabled[targetIndex]) {
+            return 0;
+        }
+        const index0 = targetIndex * 4;
+        const indexEq0 = targetIndex * 2;
+        const rawEq0 = this._alphaBlendEqParams[indexEq0];
+        const rawEq1 = this._alphaBlendEqParams[indexEq0 + 1];
+        const f0 = this._alphaBlendFuncParams[index0];
+        const f1 = this._alphaBlendFuncParams[index0 + 1];
+        const f2 = this._alphaBlendFuncParams[index0 + 2];
+        const f3 = this._alphaBlendFuncParams[index0 + 3];
+        const eq0 = rawEq0 === null ? 0 : alphaBlendEquationToIndex[rawEq0];
+        const eq1 = rawEq1 === null ? 0 : alphaBlendEquationToIndex[rawEq1];
+        return (
+            ((f0 === null ? 1 : alphaBlendFactorToIndex[f0]) << 0) |
+            ((f1 === null ? 1 : alphaBlendFactorToIndex[f1]) << 5) |
+            ((f2 === null ? 1 : alphaBlendFactorToIndex[f2]) << 10) |
+            ((f3 === null ? 1 : alphaBlendFactorToIndex[f3]) << 15) |
+            ((eq0 + eq1 * 5) << 20)
+        );
+    }
+
     private _setColorStates(): void {
-        // Note that _depthWriteEnabled state has been moved from depthStencilState here because alpha and depth are related (generally when alpha is on, depth write is off and the other way around)
+        const target0Blend = this._encodeBlendTarget(0);
+        let secondaryCount = 0;
+        let secondaryChanged = false;
 
-        // We need 4 color states because we will be grouping 2 blend targets in each state (and WebGPU supports up to 8 targets).
-        // Integers can only be represented exactly in 53 bits with a double, so we can only use 53 bits for each state.
-        // We use 25 bits for each blend target (5 bits for the 2 (color/alpha) equations and 4*5 bits for the 4 factors (src/dst color and src/dst alpha)).
-        // This means that we need 25*2=50 bits to pack 2 blend targets, and we can use the remaining 3 bits for other states (depth write, color format).
-        // The color format is encoded on 6 bits, so we dispatch it over 3 bits to the last two color states.
-
-        colorStates[0] = 0;
-        colorStates[1] = (this._depthWriteEnabled ? 1 : 0) * 2 ** 50;
-        colorStates[2] = (this._colorFormat & 0x07) * 2 ** 50;
-        colorStates[3] = (this._colorFormat & 0x38) * 2 ** 47;
-
-        let colorStateIndex = 0;
-        let isDirty = false;
-
-        for (let i = 0; i < 8; i++) {
-            if (this._alphaBlendEnabled[i]) {
-                const index0 = i * 4 + 0;
-                const index1 = i * 4 + 1;
-                const index2 = i * 4 + 2;
-                const index3 = i * 4 + 3;
-                const indexEq0 = i * 2 + 0;
-                const indexEq1 = i * 2 + 1;
-                const eq0 = this._alphaBlendEqParams[indexEq0] === null ? 0 : alphaBlendEquationToIndex[this._alphaBlendEqParams[indexEq0]];
-                const eq1 = this._alphaBlendEqParams[indexEq1] === null ? 0 : alphaBlendEquationToIndex[this._alphaBlendEqParams[indexEq1]];
-                const blendState =
-                    ((this._alphaBlendFuncParams[index0] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index0]]) << 0) +
-                    ((this._alphaBlendFuncParams[index1] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index1]]) << 5) +
-                    ((this._alphaBlendFuncParams[index2] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index2]]) << 10) +
-                    ((this._alphaBlendFuncParams[index3] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index3]]) << 15) +
-                    (eq0 + eq1 * 5) * (1 << 20);
-
-                colorStates[colorStateIndex] += i & 1 ? blendState * 2 ** 25 : blendState;
-            }
-
-            if (i & 1) {
-                isDirty = isDirty || this._states[StatePosition.ColorStates1 + colorStateIndex] !== colorStates[colorStateIndex];
-                this._states[StatePosition.ColorStates1 + colorStateIndex] = colorStates[colorStateIndex];
-                colorStateIndex++;
+        if ((this._mrtAttachments1 | this._mrtAttachments2) !== 0 && this._mrtFormats.length > 1) {
+            const mrtCount = this._mrtFormats.length;
+            for (let i = 1; i < mrtCount; i++) {
+                const blendTargetIndex = i < this._numAlphaBlendTargetsEnabled || this._alphaBlendEnabled[i] ? i : 0;
+                const targetBlend = blendTargetIndex === 0 ? target0Blend : this._encodeBlendTarget(i);
+                if (targetBlend !== target0Blend) {
+                    const word = secondaryMrtBlendMarker | (i << 25) | targetBlend;
+                    if (this._secondaryBlendStates[secondaryCount] !== word) {
+                        this._secondaryBlendStates[secondaryCount] = word;
+                        secondaryChanged = true;
+                    }
+                    secondaryCount++;
+                }
             }
         }
 
-        if (isDirty) {
+        if (secondaryCount !== this._secondaryBlendStateCount) {
+            this._secondaryBlendStateCount = secondaryCount;
+            secondaryChanged = true;
+        }
+
+        const colorState = secondaryCount > 0 ? target0Blend | (1 << 25) : target0Blend;
+        if (this._colorState !== colorState || secondaryChanged) {
+            this._colorState = colorState;
+            this._states[StatePosition.ColorState] = colorState;
             this._isDirty = true;
-            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.ColorStates1);
+            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.ColorState);
         }
     }
 
     private _setDepthStencilState(): void {
-        const stencilState = !this._stencilEnabled
-            ? 7 /* ALWAYS */ +
-              (1 /* KEEP */ << 3) +
-              (1 /* KEEP */ << 6) +
-              (1 /* KEEP */ << 9) + // front
-              (7 /* ALWAYS */ << 12) +
-              (1 /* KEEP */ << 15) +
-              (1 /* KEEP */ << 18) +
-              (1 /* KEEP */ << 21) // back
-            : this._stencilFrontCompare +
-              (this._stencilFrontDepthFailOp << 3) +
-              (this._stencilFrontPassOp << 6) +
-              (this._stencilFrontFailOp << 9) + // front
-              (this._stencilBackCompare << 12) +
-              (this._stencilBackDepthFailOp << 15) +
-              (this._stencilBackPassOp << 18) +
-              (this._stencilBackFailOp << 21); // back
+        const defaultStencilFace = 7 /* ALWAYS */ | (1 /* KEEP */ << 3) | (1 /* KEEP */ << 6) | (1 /* KEEP */ << 9);
+        const frontState = !this._stencilEnabled
+            ? defaultStencilFace
+            : (this._stencilFrontCompare & 0x7) | ((this._stencilFrontDepthFailOp & 0x7) << 3) | ((this._stencilFrontPassOp & 0x7) << 6) | ((this._stencilFrontFailOp & 0x7) << 9);
+        const backState = !this._stencilEnabled
+            ? defaultStencilFace
+            : (this._stencilBackCompare & 0x7) | ((this._stencilBackDepthFailOp & 0x7) << 3) | ((this._stencilBackPassOp & 0x7) << 6) | ((this._stencilBackFailOp & 0x7) << 9);
 
-        const depthStencilState = this._depthStencilFormat + ((this._depthTestEnabled ? this._depthCompare : 7) /* ALWAYS */ << 6) + stencilState * (1 << 10); // stencil front + back
+        const readMask = this._stencilEnabled ? this._stencilReadMask & 0xff : 0xff;
+        const writeMask = this._stencilEnabled ? this._stencilWriteMask & 0xff : 0xff;
+        const stencilState = readMask | (writeMask << 8) | (backState << 16) | (this._depthBiasHi2 << 28);
+        if (this._stencilState !== stencilState) {
+            this._stencilState = stencilState;
+            this._states[StatePosition.StencilState] = stencilState;
+            this._isDirty = true;
+            this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.StencilState);
+        }
+
+        const depthStencilState =
+            (this._depthStencilFormat & 0x3f) |
+            (((this._depthTestEnabled ? this._depthCompare : 7) & 0x7) << 6) |
+            ((this._depthWriteEnabled ? 1 : 0) << 9) |
+            (frontState << 10) |
+            ((this._colorFormat & 0x3f) << 22) |
+            (this._slopeScaleHi2 << 28);
 
         if (this._depthStencilState !== depthStencilState) {
             this._depthStencilState = depthStencilState;
-            this._states[StatePosition.DepthStencilState] = this._depthStencilState;
+            this._states[StatePosition.DepthStencilState] = depthStencilState;
             this._isDirty = true;
             this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.DepthStencilState);
         }
+    }
+
+    private static _AddWatchedBuffer(watchedBuffers: Buffer[], watchedVersions: Int32Array, watchedCount: number, buffer: Nullable<Buffer> | undefined): number {
+        if (!buffer) {
+            return watchedCount;
+        }
+        for (let w = 0; w < watchedCount; w++) {
+            if (watchedBuffers[w] === buffer) {
+                return watchedCount;
+            }
+        }
+        watchedBuffers[watchedCount] = buffer;
+        watchedVersions[watchedCount] = buffer._stateVersion;
+        return watchedCount + 1;
+    }
+
+    private static _MatchesGeometryVertexStateSlot(
+        slot: Nullable<IWebGPUGeometryVertexStateCache>,
+        effectId: number,
+        geometryVersion: number,
+        maxStride: number,
+        emptyVB: VertexBuffer,
+        logMissing: boolean
+    ): slot is IWebGPUGeometryVertexStateCache {
+        if (
+            !slot ||
+            slot.effectId !== effectId ||
+            slot.geometryVersion !== geometryVersion ||
+            slot.maxStride !== maxStride ||
+            slot.emptyVertexBuffer !== emptyVB ||
+            (slot.hasMissingBuffer && logMissing)
+        ) {
+            return false;
+        }
+        const watchedBuffers = slot.watchedBuffers;
+        const watchedVersions = slot.watchedBufferVersions;
+        const watchedCount = slot.watchedBufferCount;
+        for (let i = 0; i < watchedCount; i++) {
+            if (watchedBuffers[i]._stateVersion !== watchedVersions[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private _setVertexState(effect: Effect): void {
         const currStateLen = this._statesLength;
         let newNumStates = StatePosition.VertexState;
 
+        const vertexStateCache = this._vertexStateCache;
+        const overrideVertexBuffers = this._overrideVertexBuffers;
+        if (vertexStateCache && !overrideVertexBuffers) {
+            const effectId = effect.uniqueId;
+            const geometryVersion = vertexStateCache.version;
+            const maxStride = this._kMaxVertexBufferStride;
+            const emptyVB = this._emptyVertexBuffer;
+            const logMissing = WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer;
+            let hit: Nullable<IWebGPUGeometryVertexStateCache> = null;
+            if (WebGPUCacheRenderPipeline._MatchesGeometryVertexStateSlot(vertexStateCache.slot0, effectId, geometryVersion, maxStride, emptyVB, logMissing)) {
+                hit = vertexStateCache.slot0;
+            } else if (WebGPUCacheRenderPipeline._MatchesGeometryVertexStateSlot(vertexStateCache.slot1, effectId, geometryVersion, maxStride, emptyVB, logMissing)) {
+                hit = vertexStateCache.slot1;
+            }
+
+            if (hit) {
+                const merged = hit.mergedBuffers;
+                const mergedLen = merged.length;
+                for (let i = 0; i < mergedLen; i++) {
+                    this.vertexBuffers[i] = merged[i];
+                }
+                this.vertexBuffers.length = mergedLen;
+
+                const words = hit.stateWords;
+                const wordCount = hit.stateWordCount;
+                let isDirty = this._isDirty;
+                for (let i = 0; i < wordCount; i++) {
+                    const word = words[i];
+                    isDirty = isDirty || this._states[newNumStates] !== word;
+                    this._states[newNumStates++] = word;
+                }
+                for (let i = 0; i < this._secondaryBlendStateCount; i++) {
+                    const word = this._secondaryBlendStates[i];
+                    isDirty = isDirty || this._states[newNumStates] !== word;
+                    this._states[newNumStates++] = word;
+                }
+
+                this._statesLength = newNumStates;
+                this._isDirty = isDirty || newNumStates !== currStateLen;
+                if (this._isDirty) {
+                    this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.VertexState);
+                }
+                return;
+            }
+        }
+
         const webgpuPipelineContext = effect._pipelineContext as WebGPUPipelineContext;
         const attributes = webgpuPipelineContext.shaderProcessingContext.attributeNamesFromEffect;
         const locations = webgpuPipelineContext.shaderProcessingContext.attributeLocationsFromEffect;
+        const vertexBuffers = this._vertexBuffers!;
 
         let currentGPUBuffer;
         let numVertexBuffers = 0;
+        let hasMissingBuffer = false;
+        let canCacheGeometry = vertexStateCache !== null && !overrideVertexBuffers;
         for (let index = 0; index < attributes.length; index++) {
             const location = locations[index];
-            let vertexBuffer = (this._overrideVertexBuffers && this._overrideVertexBuffers[attributes[index]]) ?? this._vertexBuffers![attributes[index]];
+            const attributeName = attributes[index];
+            let vertexBuffer = (overrideVertexBuffers && overrideVertexBuffers[attributeName]) ?? vertexBuffers[attributeName];
             if (!vertexBuffer) {
                 // In WebGL it's valid to not bind a vertex buffer to an attribute, but it's not valid in WebGPU
                 // So we must bind a dummy buffer when we are not given one for a specific attribute
                 vertexBuffer = this._emptyVertexBuffer;
+                hasMissingBuffer = true;
                 if (WebGPUCacheRenderPipeline.LogErrorIfNoVertexBuffer) {
                     Logger.Error(
-                        `No vertex buffer is provided for the "${attributes[index]}" attribute. A default empty vertex buffer will be used, but this may generate errors in some browsers.`
+                        `No vertex buffer is provided for the "${attributeName}" attribute. A default empty vertex buffer will be used, but this may generate errors in some browsers.`
                     );
                 }
+            } else if (canCacheGeometry && !vertexBuffer._buffer) {
+                canCacheGeometry = false;
             }
 
             const buffer = vertexBuffer.effectiveBuffer?.underlyingResource;
@@ -1025,6 +1192,91 @@ export abstract class WebGPUCacheRenderPipeline {
 
         this.vertexBuffers.length = numVertexBuffers;
 
+        if (vertexStateCache && canCacheGeometry) {
+            const stateWordCount = newNumStates - StatePosition.VertexState;
+            const effectId = effect.uniqueId;
+            let targetSlot: Nullable<IWebGPUGeometryVertexStateCache>;
+            let useSlot1: boolean;
+            if (!vertexStateCache.slot0 || vertexStateCache.slot0.effectId === effectId) {
+                targetSlot = vertexStateCache.slot0;
+                useSlot1 = false;
+            } else if (!vertexStateCache.slot1 || vertexStateCache.slot1.effectId === effectId) {
+                targetSlot = vertexStateCache.slot1;
+                useSlot1 = true;
+            } else {
+                useSlot1 = vertexStateCache.nextSlot === 1;
+                vertexStateCache.nextSlot ^= 1;
+                targetSlot = useSlot1 ? vertexStateCache.slot1 : vertexStateCache.slot0;
+            }
+
+            const maxWatched = Math.max(attributes.length * 2, 1);
+            if (!targetSlot) {
+                const stateWords = new Int32Array(stateWordCount);
+                for (let i = 0; i < stateWordCount; i++) {
+                    stateWords[i] = this._states[StatePosition.VertexState + i];
+                }
+                const mergedBuffers = new Array<VertexBuffer>(numVertexBuffers);
+                for (let i = 0; i < numVertexBuffers; i++) {
+                    mergedBuffers[i] = this.vertexBuffers[i];
+                }
+                targetSlot = {
+                    effectId,
+                    geometryVersion: vertexStateCache.version,
+                    maxStride: this._kMaxVertexBufferStride,
+                    emptyVertexBuffer: this._emptyVertexBuffer,
+                    hasMissingBuffer,
+                    watchedBuffers: [],
+                    watchedBufferVersions: new Int32Array(maxWatched),
+                    watchedBufferCount: 0,
+                    mergedBuffers,
+                    stateWords,
+                    stateWordCount,
+                };
+                if (useSlot1) {
+                    vertexStateCache.slot1 = targetSlot;
+                } else {
+                    vertexStateCache.slot0 = targetSlot;
+                }
+            } else {
+                if (targetSlot.stateWords.length < stateWordCount) {
+                    targetSlot.stateWords = new Int32Array(stateWordCount);
+                }
+                for (let i = 0; i < stateWordCount; i++) {
+                    targetSlot.stateWords[i] = this._states[StatePosition.VertexState + i];
+                }
+                targetSlot.stateWordCount = stateWordCount;
+                if (targetSlot.watchedBufferVersions.length < maxWatched) {
+                    targetSlot.watchedBufferVersions = new Int32Array(maxWatched);
+                }
+                for (let i = 0; i < numVertexBuffers; i++) {
+                    targetSlot.mergedBuffers[i] = this.vertexBuffers[i];
+                }
+                targetSlot.mergedBuffers.length = numVertexBuffers;
+                targetSlot.effectId = effectId;
+                targetSlot.geometryVersion = vertexStateCache.version;
+                targetSlot.maxStride = this._kMaxVertexBufferStride;
+                targetSlot.emptyVertexBuffer = this._emptyVertexBuffer;
+                targetSlot.hasMissingBuffer = hasMissingBuffer;
+            }
+
+            const watchedBuffers = targetSlot.watchedBuffers;
+            const watchedVersions = targetSlot.watchedBufferVersions;
+            let watchedCount = 0;
+            for (let i = 0; i < attributes.length; i++) {
+                const vb = vertexBuffers[attributes[i]] ?? this._emptyVertexBuffer;
+                watchedCount = WebGPUCacheRenderPipeline._AddWatchedBuffer(watchedBuffers, watchedVersions, watchedCount, vb._buffer);
+                watchedCount = WebGPUCacheRenderPipeline._AddWatchedBuffer(watchedBuffers, watchedVersions, watchedCount, vb._alignedBuffer);
+            }
+            watchedBuffers.length = watchedCount;
+            targetSlot.watchedBufferCount = watchedCount;
+        }
+
+        for (let i = 0; i < this._secondaryBlendStateCount; i++) {
+            const word = this._secondaryBlendStates[i];
+            this._isDirty = this._isDirty || this._states[newNumStates] !== word;
+            this._states[newNumStates++] = word;
+        }
+
         this._statesLength = newNumStates;
         this._isDirty = this._isDirty || newNumStates !== currStateLen;
         if (this._isDirty) {
@@ -1033,9 +1285,13 @@ export abstract class WebGPUCacheRenderPipeline {
     }
 
     private _setTextureState(textureState: number): void {
-        if (this._textureState !== textureState) {
-            this._textureState = textureState;
-            this._states[StatePosition.TextureStage] = this._textureState;
+        this._textureState = textureState;
+        const u = textureState >>> 0;
+        const lo30 = u & 0x3fffffff;
+        this._textureStateHi2 = u >>> 30;
+        if (this._textureStateLow !== lo30) {
+            this._textureStateLow = lo30;
+            this._states[StatePosition.TextureStage] = lo30;
             this._isDirty = true;
             this._stateDirtyLowestIndex = Math.min(this._stateDirtyLowestIndex, StatePosition.TextureStage);
         }
@@ -1175,7 +1431,7 @@ export abstract class WebGPUCacheRenderPipeline {
             checkNonFloatVertexBuffers(this._vertexBuffers, effect);
         }
 
-        if (this._mrtAttachments > 0) {
+        if ((this._mrtAttachments1 | this._mrtAttachments2) !== 0) {
             for (let i = 0; i < this._mrtFormats.length; ++i) {
                 const format = this._mrtFormats[i];
                 if (format) {

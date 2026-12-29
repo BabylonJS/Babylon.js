@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { Constants } from "core/Engines/constants";
 import { Matrix, Quaternion, Vector3 } from "core/Maths/math.vector";
 import { Mesh } from "core/Meshes/mesh";
@@ -271,6 +272,36 @@ describe("ThinInstance picking", () => {
             expect(normal!.z).toBeCloseTo(0);
         });
 
+        it.each([
+            ["a rotation", new Vector3(1, 1, 1), Matrix.Identity()],
+            ["a uniform scaling", new Vector3(3, 3, 3), Matrix.Identity()],
+            ["a non-uniform scaling", new Vector3(4, 1, 0.5), Matrix.Identity()],
+            ["a mirrored non-uniform scaling", new Vector3(4, -1, 0.5), Matrix.Identity()],
+            ["a shear", new Vector3(4, 1, 0.5), Matrix.Scaling(1, 2, 3)],
+        ])("returns a world-space normal orthogonal to the picked face of a thin instance with %s", (_name, scaling, parent) => {
+            // The faces are not aligned with the axes of the scaling
+            box.bakeTransformIntoVertices(Matrix.RotationYawPitchRoll(0.5, 0.6, 0.7));
+            const transform = Matrix.Compose(scaling, Quaternion.FromEulerAngles(0.2, 0.3, 0.4), Vector3.Zero()).multiply(parent);
+            box.thinInstanceAdd(transform, true);
+            box.thinInstanceEnablePicking = true;
+
+            const info = scene.pickWithRay(new Ray(new Vector3(0, 10, 0), new Vector3(0, -1, 0)))!;
+            expect(info.thinInstanceIndex).toBe(0);
+            // The normals of the box point outwards, also when they are not turned towards the ray
+            info.ray = null;
+
+            const positions = box.getVerticesData(VertexBuffer.PositionKind)!;
+            const indices = box.getIndices()!;
+            const [p0, p1, p2] = [0, 1, 2].map((i) => Vector3.TransformCoordinates(Vector3.FromArray(positions, indices[info.faceId * 3 + i] * 3), transform));
+            for (const useVerticesNormals of [true, false]) {
+                const normal = info.getNormal(true, useVerticesNormals)!;
+                expect(normal.length()).toBeCloseTo(1);
+                expect(Vector3.Dot(normal, p1.subtract(p0))).toBeCloseTo(0, 5);
+                expect(Vector3.Dot(normal, p2.subtract(p0))).toBeCloseTo(0, 5);
+                expect(normal.y).toBeGreaterThan(0);
+            }
+        });
+
         it("picks thin instances with mirrored non-uniform transforms", () => {
             const transform = Matrix.Compose(new Vector3(-2, 0.5, 1.5), Quaternion.FromEulerAngles(0, 0, Math.PI / 4), new Vector3(3, 1, 0));
             box.thinInstanceAdd(transform, true);
@@ -436,6 +467,185 @@ describe("ThinInstance picking", () => {
 
             expect(infos).toEqual([]);
             expect(thinInstancePickerCalls).toBe(2);
+        });
+
+        it("prefilters distant affine thin instances in mesh-local space without inverting every instance world matrix", () => {
+            // 20x25 = 500 thin instances spaced 4 units apart under a rotated/scaled/translated parent mesh
+            box.position.set(3, -2, 7);
+            box.rotation.set(0.25, -0.4, 0.15);
+            box.scaling.set(1.5, -1.25, 0.8);
+            const count = 500;
+            const buf = new Float32Array(count * 16);
+            let targetWorldCenter = Vector3.Zero();
+            const targetIdx = 317;
+            box.computeWorldMatrix(true);
+            for (let i = 0; i < count; i++) {
+                const gx = (i % 20) * 4;
+                const gz = Math.floor(i / 20) * 4;
+                // Include non-uniform / negative scale and a mild shear on targetIdx
+                const m = Matrix.Scaling(i % 2 === 0 ? 0.8 : -0.9, 1.1, 0.7)
+                    .multiply(Matrix.RotationYawPitchRoll(i * 0.1, i * 0.05, 0))
+                    .multiply(Matrix.Translation(gx, (i % 3) * 2, gz));
+                if (i === targetIdx) {
+                    m.setRowFromFloats(1, 0.25, 1.1, -0.15, 0);
+                }
+                m.copyToArray(buf, i * 16);
+                if (i === targetIdx) {
+                    const combined = m.multiply(box.getWorldMatrix());
+                    targetWorldCenter = Vector3.TransformCoordinates(Vector3.Zero(), combined);
+                }
+            }
+            box.thinInstanceSetBuffer("matrix", buf, 16, false);
+            box.thinInstanceRefreshBoundingInfo(true);
+            box.thinInstanceEnablePicking = true;
+
+            const rayOrigin = targetWorldCenter.add(new Vector3(0.1, 25, -0.05));
+            const rayDir = targetWorldCenter.subtract(rayOrigin).normalize();
+            const hitRay = new Ray(rayOrigin, rayDir, 100);
+
+            const invertSpy = vi.spyOn(Matrix.prototype, "invertToRef");
+            try {
+                const hit = scene.pickWithRay(hitRay);
+                expect(hit?.hit).toBe(true);
+                expect(hit?.thinInstanceIndex).toBe(targetIdx);
+                // Without the mesh-local sphere prefilter, invertToRef is called 501+ times per pick;
+                // with the prefilter, only the mesh world matrix + the ~1-3 candidate instances near the ray are inverted.
+                expect(invertSpy.mock.calls.length).toBeLessThan(15);
+
+                invertSpy.mockClear();
+                const multiHits = scene.multiPickWithRay(hitRay);
+                expect(multiHits?.map((h) => h.thinInstanceIndex)).toContain(targetIdx);
+                expect(invertSpy.mock.calls.length).toBeLessThan(15);
+            } finally {
+                invertSpy.mockRestore();
+            }
+        });
+
+        it("falls back to full matrix picking for non-affine thin-instance matrices and grazing scaled LinesMesh instances", () => {
+            // Non-affine homogeneous w != 1 matrix (uniform 2x effective homogeneous scale via m[15] = 0.5)
+            const nonAffine = Matrix.Translation(4, 0, 0);
+            nonAffine.setRowFromFloats(3, 4, 0, 0, 0.5);
+            box.thinInstanceAdd(Matrix.Translation(0, 0, 0), false);
+            box.thinInstanceAdd(nonAffine, true);
+            box.thinInstanceEnablePicking = true;
+
+            const nonAffineRay = new Ray(new Vector3(8, 5, 0), new Vector3(0, -1, 0));
+            const nonAffineHit = scene.pickWithRay(nonAffineRay);
+            expect(nonAffineHit?.hit).toBe(true);
+            expect(nonAffineHit?.thinInstanceIndex).toBe(1);
+
+            const line = MeshBuilder.CreateLines(
+                "scaledLine",
+                {
+                    points: [new Vector3(0, -1, 0), new Vector3(0, 1, 0)],
+                },
+                scene
+            );
+            line.position.set(2, 1, -3);
+            line.rotation.set(0.1, -0.2, 0.05);
+            line.intersectionThreshold = 0.25;
+            line.computeWorldMatrix(true);
+            const lineInst = Matrix.Scaling(2, 1.5, 2).multiply(Matrix.Translation(6, 0, 0));
+            line.thinInstanceAdd(Matrix.Translation(-6, 0, 0), false);
+            line.thinInstanceAdd(lineInst, true);
+            line.thinInstanceEnablePicking = true;
+
+            // At instance-local (0.11, 1.0, z), distance to rawSphere.center (0,0,0) is sqrt(1.0121) > rawSphere.radius (1.0),
+            // while distance to segment endpoint (0, 1, 0) is 0.11 < intersectionThreshold (0.25), exercising the threshold term in the prefilter.
+            const combined = lineInst.multiply(line.getWorldMatrix());
+            const grazingOrigin = Vector3.TransformCoordinates(new Vector3(0.11, 1.0, 5), combined);
+            const grazingTarget = Vector3.TransformCoordinates(new Vector3(0.11, 1.0, -5), combined);
+            const grazingRay = new Ray(grazingOrigin, grazingTarget.subtract(grazingOrigin).normalize(), 50);
+            const lineHit = scene.pickWithRay(grazingRay);
+            expect(lineHit?.hit).toBe(true);
+            expect(lineHit?.pickedMesh).toBe(line);
+            expect(lineHit?.thinInstanceIndex).toBe(1);
+        });
+
+        it("skips distant 16-instance blocks and predicate calls and stays synchronized across partial and direct buffer updates", () => {
+            const count = 512;
+            const buf = new Float32Array(count * 16);
+            // Arrange 32 spatially separated 16-instance clusters along X (cluster c centered near x = c * 30)
+            for (let i = 0; i < count; i++) {
+                const cluster = i >> 4;
+                const local = i & 15;
+                const x = cluster * 30 + (local % 4) * 2;
+                const z = Math.floor(local / 4) * 2;
+                Matrix.Translation(x, 0, z).copyToArray(buf, i * 16);
+            }
+            // Stack instance 291 behind instance 290 along -Y at (18 * 30 + 4, -3, 0) so predicate rejection can fall through
+            const cluster18X = 18 * 30 + 4;
+            Matrix.Translation(cluster18X, 0, 0).copyToArray(buf, 290 * 16);
+            Matrix.Translation(cluster18X, -3, 0).copyToArray(buf, 291 * 16);
+
+            box.thinInstanceSetBuffer("matrix", buf, 16, false);
+            box.thinInstanceEnablePicking = true;
+
+            const ray = new Ray(new Vector3(cluster18X, 10, 0), new Vector3(0, -1, 0), 100);
+            let predicateCalls = 0;
+            const hit = scene.pickWithRay(ray, (_m, idx) => {
+                predicateCalls++;
+                return idx !== 290;
+            });
+            expect(hit?.hit).toBe(true);
+            expect(hit?.thinInstanceIndex).toBe(291);
+            // Mesh-level (-1) + only the hit candidate spheres in cluster 18, not all 512 instances
+            expect(predicateCalls).toBeLessThan(20);
+
+            // 1) thinInstanceSetMatrixAt(..., false) without GPU upload must still update CPU picking spheres
+            box.thinInstanceSetMatrixAt(290, Matrix.Translation(cluster18X + 9, 0, 0), false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 9, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 2) In-place Float32Array slice mutation uploaded directly via engine.updateDynamicVertexBuffer
+            Matrix.Translation(cluster18X + 12, 0, 0).copyToArray(buf, 290 * 16);
+            const gpuBuffer = box.getVertexBuffer("world0")!.getBuffer()!;
+            engine.updateDynamicVertexBuffer(gpuBuffer, buf.subarray(290 * 16, 291 * 16), 290 * 64);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 9, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 12, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 3) thinInstancePartialBufferUpdate on a single slot
+            const singlePatch = new Float32Array(16);
+            Matrix.Translation(cluster18X + 15, 0, 0).copyToArray(singlePatch, 0);
+            buf.set(singlePatch, 290 * 16);
+            box.thinInstancePartialBufferUpdate("matrix", singlePatch, 290 * 16);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 12, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 15, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 4) Non-affine instance inside a >= 64 block falls back cleanly without false rejection
+            const nonAffine = Matrix.Translation(cluster18X + 9, 0, 0);
+            nonAffine.setRowFromFloats(3, cluster18X + 9, 0, 0, 0.5);
+            box.thinInstanceSetMatrixAt(99, nonAffine, true);
+            expect(scene.pickWithRay(new Ray(new Vector3((cluster18X + 9) * 2, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(99);
+
+            // 5) Shrinking and regrowing thinInstanceCount respects active bounds
+            box.thinInstanceCount = 80;
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 15, 10, 0), new Vector3(0, -1, 0), 100))?.hit).toBe(false);
+            box.thinInstanceCount = count;
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 15, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            // 6) Consecutive rendered-frame bulk updates bypass redundant cache writes during active streaming, then re-sync on the first steady frame
+            new FreeCamera("cam", Vector3.Zero(), scene);
+            const advanceFrame = () => {
+                box.setEnabled(false);
+                scene.render();
+                box.setEnabled(true);
+            };
+            advanceFrame();
+            Matrix.Translation(cluster18X + 18, 0, 0).copyToArray(buf, 290 * 16);
+            box.thinInstanceBufferUpdated("matrix");
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 18, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+
+            advanceFrame();
+            Matrix.Translation(cluster18X + 21, 0, 0).copyToArray(buf, 290 * 16);
+            box.thinInstanceBufferUpdated("matrix");
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+            // Cache stayed bypassed during consecutive bulk-churn frames
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.matrixDataVersion);
+
+            // Next steady rendered frame with no matrix write re-synchronizes the 2-level cache
+            advanceFrame();
+            expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.matrixDataVersion);
         });
     });
 });

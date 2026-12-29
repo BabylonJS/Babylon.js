@@ -128,29 +128,34 @@ export class _ExrTextureLoader implements IInternalTextureLoader {
 
         const offset = { value: 0 };
         const header = GetExrHeader(dataView, offset);
-        CreateDecoderAsync(header, dataView, offset, ExrLoaderGlobalConfiguration.DefaultOutputType)
-            // eslint-disable-next-line github/no-then
-            .then((decoder) => {
-                ScanData(decoder, header, dataView, offset);
+        const decodeAsync = async () => {
+            const decoder = await CreateDecoderAsync(header, dataView, offset, ExrLoaderGlobalConfiguration.DefaultOutputType);
+            ScanData(decoder, header, dataView, offset);
+            return decoder;
+        };
 
+        // eslint-disable-next-line github/no-then
+        decodeAsync().then(
+            (decoder) => {
                 // Updating texture
                 const width = header.dataWindow.xMax - header.dataWindow.xMin + 1;
                 const height = header.dataWindow.yMax - header.dataWindow.yMin + 1;
                 callback(width, height, texture.generateMipMaps, false, () => {
                     const engine = texture.getEngine();
-                    texture.format = header.format;
+                    texture.format = decoder.format;
                     texture.type = decoder.textureType;
                     texture.invertY = false;
-                    texture._gammaSpace = !header.linearSpace;
+                    texture._gammaSpace = !decoder.linearSpace;
                     if (decoder.byteArray) {
                         engine._uploadDataToTextureDirectly(texture, decoder.byteArray, 0, 0, undefined, true);
                     }
                 });
-            })
-            // eslint-disable-next-line github/no-then
-            .catch((error) => {
-                Logger.Error("Failed to load EXR texture: ", error);
-            });
+            },
+            (error) => {
+                Logger.Error(["Failed to load EXR texture:", error]);
+                callback(0, 0, false, false, () => {}, true);
+            }
+        );
     }
 }
 
@@ -179,7 +184,7 @@ export async function ReadExrDataAsync(data: ArrayBuffer): Promise<{ width: numb
             data: new Float32Array(decoder.byteArray),
         };
     } catch (error) {
-        Logger.Error("Failed to load EXR data: ", error);
+        Logger.Error(["Failed to load EXR data:", error]);
     }
 
     return { width: 0, height: 0, data: null };

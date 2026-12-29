@@ -1,7 +1,7 @@
 /** This file must only contain pure code and pure imports */
 
 import { ThinEngine } from "../../Engines/thinEngine.pure";
-import { type DataBuffer } from "../../Buffers/dataBuffer";
+import { RecordDataBufferDynamicUpdate, type DataBuffer } from "../../Buffers/dataBuffer";
 import { type IndicesArray, type DataArray } from "../../types";
 
 let _Registered = false;
@@ -36,6 +36,7 @@ export function RegisterEngineDynamicBuffer(): void {
     };
 
     ThinEngine.prototype.updateDynamicVertexBuffer = function (this: ThinEngine, vertexBuffer: DataBuffer, data: DataArray, byteOffset?: number, byteLength?: number): void {
+        RecordDataBufferDynamicUpdate(vertexBuffer, data, byteOffset, byteLength);
         this.bindArrayBuffer(vertexBuffer);
 
         if (byteOffset === undefined) {

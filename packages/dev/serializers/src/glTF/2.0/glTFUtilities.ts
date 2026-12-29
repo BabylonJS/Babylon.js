@@ -12,6 +12,7 @@ import { Logger } from "core/Misc/logger";
 import { TargetCamera } from "core/Cameras/targetCamera";
 import { type ShadowLight } from "core/Lights/shadowLight";
 import { Epsilon } from "core/Maths/math.constants";
+import { Constants } from "core/Engines/constants";
 import { ConvertHandednessMatrix } from "../../exportUtils";
 import { type AreaLight } from "core/Lights/areaLight";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
@@ -84,6 +85,23 @@ export function IsStandardVertexAttribute(type: string): boolean {
             return true;
     }
     return false;
+}
+
+/**
+ * Checks if glTF only allows the format of a vertex buffer with KHR_mesh_quantization.
+ * @param kind the kind of the vertex buffer
+ * @param type the type of the components
+ * @param normalized whether integer components are normalized
+ * @returns true if the extension is needed
+ */
+export function NeedsMeshQuantization(kind: string, type: number, normalized: boolean): boolean {
+    if (type === VertexBuffer.FLOAT) {
+        return false;
+    }
+    if (kind === VertexBuffer.PositionKind || kind === VertexBuffer.NormalKind || kind === VertexBuffer.TangentKind) {
+        return true;
+    }
+    return kind.startsWith("uv") && !(normalized && (type === VertexBuffer.UNSIGNED_BYTE || type === VertexBuffer.UNSIGNED_SHORT));
 }
 
 export function GetAccessorType(kind: string, hasVertexColorAlpha: boolean): AccessorType {
@@ -364,12 +382,11 @@ export function DataArrayToUint8Array(data: DataArray): Uint8Array {
     return ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
 }
 
-export function GetMinMax(data: DataArray, vertexBuffer: VertexBuffer, start: number, count: number): { min: number[]; max: number[] } {
-    const { byteOffset, byteStride, type, normalized } = vertexBuffer;
-    const size = vertexBuffer.getSize();
+export function GetMinMax(data: DataArray, byteOffset: number, byteStride: number, size: number, type: number, count: number): { min: number[]; max: number[] } {
     const min = new Array<number>(size).fill(Infinity);
     const max = new Array<number>(size).fill(-Infinity);
-    EnumerateFloatValues(data, byteOffset + start * byteStride, byteStride, size, type, count * size, normalized, (values) => {
+    // The bounds of a glTF accessor are the values in the buffer, even if the accessor is normalized.
+    EnumerateFloatValues(data, byteOffset, byteStride, size, type, count * size, false, (values) => {
         for (let i = 0; i < size; i++) {
             min[i] = Math.min(min[i], values[i]);
             max[i] = Math.max(max[i], values[i]);
@@ -445,6 +462,29 @@ export function GetTextureImageSource(texture: ITexture | undefined): number | u
         }
     }
     return texture.source;
+}
+
+/** The sampling modes with a mipmap filter, and the mode a texture without mipmaps is sampled with instead. */
+const SamplingModesWithoutMipmaps: { [samplingMode: number]: number } = {
+    [Constants.TEXTURE_NEAREST_NEAREST_MIPNEAREST]: Constants.TEXTURE_NEAREST_NEAREST,
+    [Constants.TEXTURE_NEAREST_NEAREST_MIPLINEAR]: Constants.TEXTURE_NEAREST_NEAREST,
+    [Constants.TEXTURE_NEAREST_LINEAR_MIPNEAREST]: Constants.TEXTURE_NEAREST_LINEAR,
+    [Constants.TEXTURE_NEAREST_LINEAR_MIPLINEAR]: Constants.TEXTURE_NEAREST_LINEAR,
+    [Constants.TEXTURE_LINEAR_NEAREST_MIPNEAREST]: Constants.TEXTURE_LINEAR_NEAREST,
+    [Constants.TEXTURE_LINEAR_NEAREST_MIPLINEAR]: Constants.TEXTURE_LINEAR_NEAREST,
+    [Constants.TEXTURE_LINEAR_LINEAR_MIPNEAREST]: Constants.TEXTURE_LINEAR_LINEAR,
+    [Constants.TEXTURE_LINEAR_LINEAR_MIPLINEAR]: Constants.TEXTURE_LINEAR_LINEAR,
+};
+
+/**
+ * Gets the sampling mode a texture is sampled with, which a texture baked from it is exported with: the engine
+ * ignores the mipmap filter of the sampling mode of a texture without mipmaps.
+ * @param texture The texture
+ * @returns The sampling mode
+ */
+export function GetEffectiveSamplingMode(texture: BaseTexture): number {
+    const samplingMode = texture.samplingMode;
+    return texture.getInternalTexture()?.useMipMaps ? samplingMode : (SamplingModesWithoutMipmaps[samplingMode] ?? samplingMode);
 }
 
 /**

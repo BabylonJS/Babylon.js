@@ -519,7 +519,9 @@ vec4 gaussianSplatting(vec2 meshPos, vec3 worldPos, vec2 scale, vec3 covA, vec3 
         }
     }
 
-    vec2 diagonalVector = normalize(vec2(cov2d[0][1], lambda1 - cov2d[0][0]));
+    // Major axis direction, in the form of the eigenvector that does not cancel out. A circle has no major axis: any direction works.
+    vec2 majorDirection = cov2d[0][0] < cov2d[1][1] ? vec2(cov2d[0][1], lambda1 - cov2d[0][0]) : vec2(lambda1 - cov2d[1][1], cov2d[0][1]);
+    vec2 diagonalVector = normalize(dot(majorDirection, majorDirection) > 0.0 ? majorDirection : vec2(1.0, 0.0));
     vec2 majorAxis = min(sqrt(2.0 * lambda1), 1024.0) * diagonalVector;
     vec2 minorAxis = min(sqrt(2.0 * lambda2), 1024.0) * vec2(diagonalVector.y, -diagonalVector.x);
 

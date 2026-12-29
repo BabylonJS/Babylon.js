@@ -9,6 +9,52 @@ import { VertexBuffer } from "../../Buffers/buffer.pure";
 import { VertexData } from "../mesh.vertexData";
 import { useOpenGLOrientationForUV } from "../../Compat/compatibilityOptions";
 import { type Scene } from "../../scene.pure";
+import { Epsilon } from "../../Maths/math.constants";
+
+/**
+ * Gives two vertices at the same position the average of their normals
+ * @param normals the normals to update
+ * @param index1 the first index of the normal of the first vertex
+ * @param index2 the first index of the normal of the second vertex
+ */
+function AverageNormals(normals: FloatArray, index1: number, index2: number): void {
+    const x = normals[index1] + normals[index2];
+    const y = normals[index1 + 1] + normals[index2 + 1];
+    const z = normals[index1 + 2] + normals[index2 + 2];
+    const length = Math.sqrt(x * x + y * y + z * z);
+    if (length < Epsilon) {
+        // The normals are opposite, so they have no average: each vertex keeps its own
+        return;
+    }
+    normals[index1] = normals[index2] = x / length;
+    normals[index1 + 1] = normals[index2 + 1] = y / length;
+    normals[index1 + 2] = normals[index2 + 2] = z / length;
+}
+
+/**
+ * Smooths the normals of one side of a ribbon along the seams of its closed paths and of its closed array
+ * @param normals the normals to update
+ * @param idx the index of the first vertex of each path, including the extra one of a closed array
+ * @param offset the first vertex of the side
+ * @param vertexCount the number of vertices of the side
+ * @param closePath defines if the paths are closed
+ * @param closeArray defines if the array is closed
+ */
+function SmoothSeams(normals: FloatArray, idx: number[], offset: number, vertexCount: number, closePath?: boolean, closeArray?: boolean): void {
+    const pathCount = idx.length;
+    if (closePath) {
+        for (let p = 0; p < pathCount; p++) {
+            const end = p + 1 < pathCount ? idx[p + 1] : vertexCount;
+            AverageNormals(normals, (offset + idx[p]) * 3, (offset + end - 1) * 3);
+        }
+    }
+    if (closeArray) {
+        const lastPath = idx[pathCount - 1];
+        for (let i = lastPath; i < vertexCount; i++) {
+            AverageNormals(normals, (offset + i - lastPath) * 3, (offset + i) * 3);
+        }
+    }
+}
 
 /**
  * Creates the VertexData for a Ribbon
@@ -195,48 +241,7 @@ export function CreateRibbonVertexData(options: {
     // normals
     VertexData.ComputeNormals(positions, indices, normals);
 
-    if (closePath) {
-        // update both the first and last vertex normals to their average value
-        let indexFirst: number;
-        let indexLast: number;
-        for (p = 0; p < pathArray.length; p++) {
-            indexFirst = idx[p] * 3;
-            if (p + 1 < pathArray.length) {
-                indexLast = (idx[p + 1] - 1) * 3;
-            } else {
-                indexLast = normals.length - 3;
-            }
-            normals[indexFirst] = (normals[indexFirst] + normals[indexLast]) * 0.5;
-            normals[indexFirst + 1] = (normals[indexFirst + 1] + normals[indexLast + 1]) * 0.5;
-            normals[indexFirst + 2] = (normals[indexFirst + 2] + normals[indexLast + 2]) * 0.5;
-            const l = Math.sqrt(normals[indexFirst] * normals[indexFirst] + normals[indexFirst + 1] * normals[indexFirst + 1] + normals[indexFirst + 2] * normals[indexFirst + 2]);
-            normals[indexFirst] /= l;
-            normals[indexFirst + 1] /= l;
-            normals[indexFirst + 2] /= l;
-            normals[indexLast] = normals[indexFirst];
-            normals[indexLast + 1] = normals[indexFirst + 1];
-            normals[indexLast + 2] = normals[indexFirst + 2];
-        }
-    }
-
-    if (closeArray) {
-        let indexFirst = idx[0] * 3;
-        let indexLast = idx[pathArray.length] * 3;
-        for (i = 0; i < minlg + closePathCorr; i++) {
-            normals[indexFirst] = (normals[indexFirst] + normals[indexLast]) * 0.5;
-            normals[indexFirst + 1] = (normals[indexFirst + 1] + normals[indexLast + 1]) * 0.5;
-            normals[indexFirst + 2] = (normals[indexFirst + 2] + normals[indexLast + 2]) * 0.5;
-            const l = Math.sqrt(normals[indexFirst] * normals[indexFirst] + normals[indexFirst + 1] * normals[indexFirst + 1] + normals[indexFirst + 2] * normals[indexFirst + 2]);
-            normals[indexFirst] /= l;
-            normals[indexFirst + 1] /= l;
-            normals[indexFirst + 2] /= l;
-            normals[indexLast] = normals[indexFirst];
-            normals[indexLast + 1] = normals[indexFirst + 1];
-            normals[indexLast + 2] = normals[indexFirst + 2];
-            indexFirst += 3;
-            indexLast += 3;
-        }
-    }
+    SmoothSeams(normals, idx, 0, idc, closePath, closeArray);
 
     // sides
     VertexData._ComputeSides(sideOrientation, positions, indices, normals, uvs, options.frontUVs, options.backUVs);
@@ -267,7 +272,7 @@ export function CreateRibbonVertexData(options: {
         vertexData.set(colors, VertexBuffer.ColorKind);
     }
 
-    if (closePath) {
+    if (closePath || closeArray) {
         (<any>vertexData)._idx = idx;
     }
 
@@ -328,14 +333,16 @@ export function CreateRibbon(
         // only pathArray and sideOrientation parameters are taken into account for positions update
         const minimum = TmpVectors.Vector3[0].setAll(Number.MAX_VALUE);
         const maximum = TmpVectors.Vector3[1].setAll(-Number.MAX_VALUE);
+        const storage = instance._creationDataStorage;
+        const ns = instance._originalBuilderSideOrientation === Mesh.DOUBLESIDE ? 2 : 1;
         const positionFunction = (positions: FloatArray) => {
             let minlg = pathArray[0].length;
-            const mesh = instance;
             let i = 0;
-            const ns = mesh._originalBuilderSideOrientation === Mesh.DOUBLESIDE ? 2 : 1;
+            // a closed array has an extra path: the first one again
+            const pathCount = pathArray.length + (storage?.closeArray ? 1 : 0);
             for (let si = 1; si <= ns; ++si) {
-                for (let p = 0; p < pathArray.length; ++p) {
-                    const path = pathArray[p];
+                for (let p = 0; p < pathCount; ++p) {
+                    const path = p === pathArray.length ? pathArray[0] : pathArray[p];
                     const l = path.length;
                     minlg = minlg < l ? minlg : l;
                     for (let j = 0; j < minlg; ++j) {
@@ -347,7 +354,7 @@ export function CreateRibbon(
                         maximum.maximizeInPlaceFromFloats(pathPoint.x, pathPoint.y, pathPoint.z);
                         i += 3;
                     }
-                    if (mesh._creationDataStorage && mesh._creationDataStorage.closePath) {
+                    if (storage?.closePath) {
                         const pathPoint = path[0];
                         positions[i] = pathPoint.x;
                         positions[i + 1] = pathPoint.y;
@@ -390,22 +397,10 @@ export function CreateRibbon(
             const params = instance.isFacetDataEnabled ? instance.getFacetDataParameters() : null;
             VertexData.ComputeNormals(positions, indices, normals, params);
 
-            if (instance._creationDataStorage && instance._creationDataStorage.closePath) {
-                let indexFirst: number;
-                let indexLast: number;
-                for (let p = 0; p < pathArray.length; p++) {
-                    indexFirst = instance._creationDataStorage.idx[p] * 3;
-                    if (p + 1 < pathArray.length) {
-                        indexLast = (instance._creationDataStorage.idx[p + 1] - 1) * 3;
-                    } else {
-                        indexLast = normals.length - 3;
-                    }
-                    normals[indexFirst] = (normals[indexFirst] + normals[indexLast]) * 0.5;
-                    normals[indexFirst + 1] = (normals[indexFirst + 1] + normals[indexLast + 1]) * 0.5;
-                    normals[indexFirst + 2] = (normals[indexFirst + 2] + normals[indexLast + 2]) * 0.5;
-                    normals[indexLast] = normals[indexFirst];
-                    normals[indexLast + 1] = normals[indexFirst + 1];
-                    normals[indexLast + 2] = normals[indexFirst + 2];
+            if (storage && (storage.closePath || storage.closeArray)) {
+                const vertexCount = normals.length / 3 / ns; // per side
+                for (let side = 0; side < ns; ++side) {
+                    SmoothSeams(normals, storage.idx, side * vertexCount, vertexCount, storage.closePath, storage.closeArray);
                 }
             }
             if (!instance.areNormalsFrozen) {
@@ -422,7 +417,7 @@ export function CreateRibbon(
         ribbon._creationDataStorage = new _CreationDataStorage();
 
         const vertexData = CreateRibbonVertexData(options);
-        if (closePath) {
+        if (closePath || closeArray) {
             ribbon._creationDataStorage.idx = (<any>vertexData)._idx;
         }
         ribbon._creationDataStorage.closePath = closePath;

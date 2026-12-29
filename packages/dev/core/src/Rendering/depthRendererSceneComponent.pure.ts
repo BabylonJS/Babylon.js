@@ -81,6 +81,12 @@ export class DepthRendererSceneComponent implements ISceneComponent {
             return true;
         }
 
+        // The camera meshes of a Gaussian splatting mesh are only drawn by that mesh, with the depth material that is checked on that mesh. The depth
+        // effect that would be made for them here is never used, and is released each time that mesh is rendered, so it could stay not ready forever.
+        if (mesh.reservedDataStore?._gaussianSplattingSourceMesh) {
+            return true;
+        }
+
         for (const key in this.scene._depthRenderer) {
             const depthRenderer = this.scene._depthRenderer[key];
             if (!depthRenderer.enabled) {

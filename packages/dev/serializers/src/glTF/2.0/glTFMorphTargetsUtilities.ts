@@ -16,6 +16,57 @@ export interface IMorphTargetData {
     attributes: Record<string, number>;
     influence: number;
     name: string;
+    /** The attributes for the sub meshes that only use a part of the vertices, by the range of the vertices */
+    rangeAttributes?: Map<string, Record<string, number>>;
+}
+
+/**
+ * Gets the attributes of a morph target for a primitive. They need as many vertices as the attributes of the primitive itself.
+ * @param morphTargetData The morph target data of the whole mesh
+ * @param start The first vertex of the primitive
+ * @param count The number of vertices of the primitive
+ * @param bufferManager The buffer manager
+ * @param accessors The accessors of the glTF, new ones are added to it
+ * @returns The accessor index of each attribute
+ * @internal
+ */
+export function GetMorphTargetAttributes(
+    morphTargetData: IMorphTargetData,
+    start: number,
+    count: number,
+    bufferManager: BufferManager,
+    accessors: IAccessor[]
+): Record<string, number> {
+    const names = Object.keys(morphTargetData.attributes);
+    if (start === 0 && names.every((name) => accessors[morphTargetData.attributes[name]].count === count)) {
+        return morphTargetData.attributes;
+    }
+
+    morphTargetData.rangeAttributes ??= new Map();
+    const key = `${start},${count}`;
+    let attributes = morphTargetData.rangeAttributes.get(key);
+    if (!attributes) {
+        attributes = {};
+        for (const name of names) {
+            const accessor = accessors[morphTargetData.attributes[name]];
+            const bufferView = bufferManager.getBufferView(accessor);
+
+            let minMax: { min: number[]; max: number[] } | undefined;
+            if (name === "POSITION") {
+                const positions = bufferManager.getData(bufferView);
+                minMax = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+                for (let i = start * 3; i < (start + count) * 3; i++) {
+                    minMax.min[i % 3] = Math.min(minMax.min[i % 3], positions[i]);
+                    minMax.max[i % 3] = Math.max(minMax.max[i % 3], positions[i]);
+                }
+            }
+
+            accessors.push(bufferManager.createAccessor(bufferView, accessor.type, accessor.componentType, count, start * bufferView.byteStride!, minMax));
+            attributes[name] = accessors.length - 1;
+        }
+        morphTargetData.rangeAttributes.set(key, attributes);
+    }
+    return attributes;
 }
 
 export function BuildMorphTargetBuffers(

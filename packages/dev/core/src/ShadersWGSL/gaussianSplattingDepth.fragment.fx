@@ -1,3 +1,4 @@
+#include<clipPlaneFragmentDeclaration>
 #include<gaussianSplattingFragmentDeclaration>
 varying vPosition: vec2f;
 varying vColor: vec4f;
@@ -35,6 +36,8 @@ fn checkDiscard(inPosition: vec2f, inColor: vec4f) -> vec4f {
 
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
+#include<clipPlaneFragment>
+
     fragmentOutputs.color = checkDiscard(fragmentInputs.vPosition, fragmentInputs.vColor);
 #if (defined(SM_SOFTTRANSPARENTSHADOW) && SM_SOFTTRANSPARENTSHADOW == 1) ||    \
     (defined(DEPTH_RENDER) && defined(ALPHA_BLENDED_DEPTH))

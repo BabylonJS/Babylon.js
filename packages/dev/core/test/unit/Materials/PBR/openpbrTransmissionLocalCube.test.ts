@@ -72,13 +72,16 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
         return code.replace(/\s+/g, "");
     }
 
+    // The refraction takes the refracted view direction before mapping it.
+    const refractedDirection = /iblRefractionDirection(?::vec3f)?=refractedViewVector;/;
+
     const languages = [
         {
             language: "GLSL",
             platformName: "WEBGL2",
             environmentLighting: openpbrEnvironmentLighting.shader,
             iblFunctions: openpbrIblFunctions.shader,
-            refraction: "createReflectionCoordsFromDirection(vPositionW,refractedViewVector)",
+            refraction: "createReflectionCoordsFromDirection(vPositionW,iblRefractionDirection)",
             parallaxCorrection: "parallaxCorrectNormal(vPositionW,directionW,vReflectionSize,vReflectionPosition)",
         },
         {
@@ -86,7 +89,7 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
             platformName: "WEBGPU",
             environmentLighting: openpbrEnvironmentLightingWGSL.shader,
             iblFunctions: openpbrIblFunctionsWGSL.shader,
-            refraction: "createReflectionCoordsFromDirection(fragmentInputs.vPositionW,refractedViewVector)",
+            refraction: "createReflectionCoordsFromDirection(fragmentInputs.vPositionW,iblRefractionDirection)",
             parallaxCorrection: "parallaxCorrectNormal(vPositionW,directionW,uniforms.vReflectionSize,uniforms.vReflectionPosition)",
         },
     ];
@@ -104,6 +107,7 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
             expect(defines.toString()).not.toContain("REFRACTED_ENVIRONMENT_LOCAL_CUBE");
             // The refraction maps its direction with the reflection's function, which corrects it with the reflection's box.
             const lighting = preprocess(environmentLighting, platformName, defines);
+            expect(lighting).toMatch(refractedDirection);
             expect(lighting).toContain(refraction);
             expect(lighting).not.toMatch(/refractionSize|refractionPosition/);
             expect(preprocess(iblFunctions, platformName, defines)).toContain(parallaxCorrection);
@@ -120,7 +124,9 @@ describe("OpenPBR transmission with a local cubemap environment", () => {
 
             expect(defines.REFLECTIONMAP_CUBIC).toBe(false);
             expect(defines.REFRACTED_ENVIRONMENT).toBe(true);
-            expect(preprocess(environmentLighting, platformName, defines)).toContain(refraction);
+            const lighting = preprocess(environmentLighting, platformName, defines);
+            expect(lighting).toMatch(refractedDirection);
+            expect(lighting).toContain(refraction);
             expect(preprocess(iblFunctions, platformName, defines)).not.toContain("parallaxCorrectNormal");
         }
     );

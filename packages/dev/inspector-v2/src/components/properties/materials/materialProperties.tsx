@@ -5,6 +5,7 @@ import { type DropdownOption } from "shared-ui-components/fluent/primitives/drop
 import { Constants } from "core/Engines/constants";
 import { Engine } from "core/Engines/engine";
 import { Material } from "core/Materials/material";
+import { type Nullable } from "core/types";
 import { AlphaModeOptions } from "shared-ui-components/constToOptionsMaps";
 import { NumberDropdownPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/dropdownPropertyLine";
 import { NumberInputPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/inputPropertyLine";
@@ -14,6 +15,9 @@ import { SyncedSliderPropertyLine } from "shared-ui-components/fluent/hoc/proper
 import { Collapse } from "shared-ui-components/fluent/primitives/collapse";
 import { useProperty } from "../../../hooks/compoundPropertyHooks";
 import { BoundProperty } from "../boundProperty";
+import { GenerateCopyString } from "../generateCopyString";
+import { usePropertyChangedNotifier } from "../../../contexts/propertyContext";
+import { useWatchedValue, useWatcher } from "../../../contexts/watcherContext";
 import { HexPropertyLine } from "shared-ui-components/fluent/hoc/propertyLines/hexPropertyLine";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -142,23 +146,42 @@ export const MaterialGeneralProperties: FunctionComponent<{ material: Material }
     );
 };
 
+// The transparency mode as it was set, or null: the getter of some materials reads an unset mode as opaque.
+const GetExplicitTransparencyMode = (material: Material) => material._getExplicitTransparencyMode();
+
 export const MaterialTransparencyProperties: FunctionComponent<{ material: Material }> = (props) => {
     const { material } = props;
     const hasAlphaCutOff = material instanceof PBRMaterial || material instanceof StandardMaterial;
     const useAlphaTest = useProperty(material, "transparencyMode") === Material.MATERIAL_ALPHATEST;
+    const transparencyMode = useWatchedValue(material, GetExplicitTransparencyMode);
+    const notifyPropertyChanged = usePropertyChangedNotifier();
+    const watcher = useWatcher();
+    const setTransparencyMode = useCallback(
+        (value: Nullable<number>) => {
+            // Report the modes as set, null when unset, so that override capture records and restores an unset mode.
+            const oldValue = material._getExplicitTransparencyMode();
+            material.transparencyMode = value;
+            notifyPropertyChanged(material, "transparencyMode", oldValue, material._getExplicitTransparencyMode());
+            // Show the change at once, whatever the watch mode.
+            watcher.refresh();
+        },
+        [material, notifyPropertyChanged, watcher]
+    );
 
     return (
         <>
             <BoundProperty component={SyncedSliderPropertyLine} label="Alpha" target={material} propertyKey="alpha" min={0} max={1} step={0.01} />
-            <BoundProperty
-                component={NumberDropdownPropertyLine}
+            <NumberDropdownPropertyLine
                 label="Transparency Mode"
                 docLink="https://doc.babylonjs.com/features/featuresDeepDive/materials/advanced/transparent_rendering/#the-transparencymode-property"
-                target={material}
-                propertyKey="transparencyMode"
                 options={TransparencyModeOptions}
                 nullable
+                ignoreNullable={false}
                 defaultValue={Material.MATERIAL_OPAQUE}
+                // The nullable line shows null as unset, and gives null back when it is cleared.
+                value={transparencyMode as number}
+                onChange={setTransparencyMode}
+                onCopy={() => `globalThis.debugNode.transparencyMode = ${GenerateCopyString(transparencyMode)};`}
             />
             <Collapse visible={hasAlphaCutOff && useAlphaTest}>
                 <BoundProperty

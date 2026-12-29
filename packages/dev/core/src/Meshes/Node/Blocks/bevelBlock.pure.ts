@@ -447,7 +447,10 @@ function _BuildMaterialInfoResult(vertexData: VertexData, indices: number[], mat
         materialInfo.indexCount = group.length;
         materialInfo.verticesStart = 0;
         materialInfo.verticesCount = vertexCount;
-        groupedIndices.push(...group);
+        // Not push(...group): spreading a group of more than about 125k indices into one call throws a RangeError
+        for (const index of group) {
+            groupedIndices.push(index);
+        }
         materialInfos.push(materialInfo);
     }
 

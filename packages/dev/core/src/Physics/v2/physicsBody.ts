@@ -583,6 +583,10 @@ export class PhysicsBody {
             if (matrixData) {
                 ref.set(matrixData[index * 16 + 12], matrixData[index * 16 + 13], matrixData[index * 16 + 14]);
             }
+        } else if (this.transformNode.parent) {
+            // Physics only updates the local transform of the node
+            this.transformNode.computeWorldMatrix(true);
+            ref.copyFrom(this.transformNode.absolutePosition);
         } else {
             ref.copyFrom(this.transformNode.position);
         }

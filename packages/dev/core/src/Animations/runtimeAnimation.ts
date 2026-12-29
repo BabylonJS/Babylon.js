@@ -630,6 +630,26 @@ export class RuntimeAnimation {
     }
 
     /**
+     * @internal
+     * Gets the number of frames between the start of the range and the frame to jump to, for an animation that has not been animated yet.
+     * A frame out of the range has no position in it. It is the number of frames to play from the start, in the direction of the animation.
+     */
+    public _getJumpFromStart(frame: number, from: number, to: number, speedRatio: number): number {
+        // Same limits as in animate
+        if (from < this._minFrame || from > this._maxFrame) {
+            from = this._minFrame;
+        }
+        if (to < this._minFrame || to > this._maxFrame) {
+            to = this._maxFrame;
+        }
+
+        if (frame < Math.min(from, to) || frame > Math.max(from, to)) {
+            return speedRatio < 0 ? -frame : frame;
+        }
+        return frame - from;
+    }
+
+    /**
      * @internal Internal use only
      */
     public _prepareForSpeedRatioChange(newSpeedRatio: number): void {
@@ -677,18 +697,21 @@ export class RuntimeAnimation {
             let absoluteFrame = (elapsedTimeSinceAnimationStart * (animation.framePerSecond * speedRatio)) / 1000.0 + this._absoluteFrameOffset;
             let highLimitValue = 0;
 
+            this._previousElapsedTime = elapsedTimeSinceAnimationStart;
+            this._previousAbsoluteFrame = absoluteFrame;
+
             // Apply the yoyo function if required
             let yoyoLoop = false;
             const yoyoMode = loop && this._animationState.loopMode === Animation.ANIMATIONLOOPMODE_YOYO;
             if (yoyoMode) {
-                const position = (absoluteFrame - from) / frameRange;
+                const position = absoluteFrame / frameRange;
 
                 // Apply the yoyo curve
                 const sin = Math.sin(position * Math.PI);
                 const yoyoPosition = Math.abs(sin);
 
-                // Map the yoyo position back to the range
-                absoluteFrame = yoyoPosition * frameRange + from;
+                // Map the yoyo position back to the range (like the absolute frame, it is relative to "from")
+                absoluteFrame = yoyoPosition * frameRange;
 
                 const direction = sin >= 0 ? 1 : -1;
                 if (this._yoyoDirection !== direction) {
@@ -697,9 +720,6 @@ export class RuntimeAnimation {
 
                 this._yoyoDirection = direction;
             }
-
-            this._previousElapsedTime = elapsedTimeSinceAnimationStart;
-            this._previousAbsoluteFrame = absoluteFrame;
 
             if (!loop && to >= from && ((absoluteFrame >= frameRange && speedRatio > 0) || (absoluteFrame <= 0 && speedRatio < 0))) {
                 // If we are out of range and not looping get back to caller
@@ -825,6 +845,9 @@ export class RuntimeAnimation {
                     this._playbackSyncMasterFrame = masterFrame;
                 }
                 // A root with no runtime animation reads as frame 0: the pose snaps there and holds, and so does the progress
+            } else if (yoyoMode) {
+                // No modulo: the yoyo curve already is within the range, and reaches "to"
+                currentFrame = frameRange !== 0 ? from + absoluteFrame : to;
             } else {
                 if ((absoluteFrame > 0 && from > to) || (absoluteFrame < 0 && from < to)) {
                     currentFrame = returnValue && frameRange !== 0 ? to + (absoluteFrame % frameRange) : from;
@@ -865,8 +888,7 @@ export class RuntimeAnimation {
                 const cycles = frameRange !== 0 ? Math.floor(this._playbackFrames / frameRange) : 0;
                 frames = (currentFrame === to ? cycles + 1 : cycles) * frameRange;
             } else if (yoyoMode) {
-                // At the far end of the swing the mapped frame is exactly `to`, which the fold above lands on `from`: the same pose, so the whole range
-                frames = currentFrame === from && absoluteFrame === to ? frameRange : currentFrame - from;
+                frames = currentFrame - from;
             } else {
                 frames = absoluteFrame;
             }

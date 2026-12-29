@@ -84,11 +84,32 @@ function UpdateTransformedDataMinAndMaxToRef(data: FloatArray, count: number, ma
     }
 }
 
-function UpdateRawBoundingVectors(vectors: Vector3[], rawBoundingInfo: BoundingInfo): void {
-    vectors.length = 0;
+const _ThinRefreshBoundsPool: Array<{ minimum: Vector3; maximum: Vector3 }> = [];
 
-    for (let v = 0; v < rawBoundingInfo.boundingBox.vectors.length; ++v) {
-        vectors.push(rawBoundingInfo.boundingBox.vectors[v].clone());
+function UpdateOwnedRawBoundingInfo(mesh: Mesh, minimum: Vector3, maximum: Vector3): BoundingInfo {
+    const info = mesh._internalAbstractMeshDataInfo;
+    if (mesh.rawBoundingInfo && mesh.rawBoundingInfo === info._ownedRawBoundingInfo) {
+        mesh.rawBoundingInfo.reConstruct(minimum, maximum);
+        return mesh.rawBoundingInfo;
+    }
+    const owned = new BoundingInfo(minimum, maximum);
+    info._ownedRawBoundingInfo = owned;
+    mesh.rawBoundingInfo = owned;
+    return owned;
+}
+
+function UpdateRawBoundingVectors(vectors: Vector3[], rawBoundingInfo: BoundingInfo): void {
+    const sourceVectors = rawBoundingInfo.boundingBox.vectors;
+    const sourceLength = sourceVectors.length;
+    if (vectors.length === sourceLength) {
+        for (let v = 0; v < sourceLength; ++v) {
+            vectors[v].copyFrom(sourceVectors[v]);
+        }
+        return;
+    }
+    vectors.length = 0;
+    for (let v = 0; v < sourceLength; ++v) {
+        vectors.push(sourceVectors[v].clone());
     }
 }
 
@@ -166,9 +187,16 @@ function TryUpdateBakedVertexAnimationThinInstanceBoundingInfo(mesh: Mesh, vecto
     }
 
     const boundingInfo = mesh.getBoundingInfo();
-    boundingInfo.reConstruct(globalMinimum, globalMaximum);
-    mesh.rawBoundingInfo = new BoundingInfo(rawMinimum, rawMaximum);
-    UpdateRawBoundingVectors(vectors, mesh.rawBoundingInfo);
+    const bounds = _ThinRefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+    try {
+        bounds.minimum.copyFrom(globalMinimum);
+        bounds.maximum.copyFrom(globalMaximum);
+        const raw = UpdateOwnedRawBoundingInfo(mesh, rawMinimum, rawMaximum);
+        UpdateRawBoundingVectors(vectors, raw);
+        boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+    } finally {
+        _ThinRefreshBoundsPool.push(bounds);
+    }
 
     mesh._updateBoundingInfo();
 
@@ -256,6 +284,9 @@ export function RegisterThinInstanceMesh(): void {
             if (!this.doNotSyncBoundingInfo) {
                 this.thinInstanceRefreshBoundingInfo(false);
             }
+        } else {
+            this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(index, index + 1);
         }
 
         return true;
@@ -318,6 +349,7 @@ export function RegisterThinInstanceMesh(): void {
             this._thinInstanceDataStorage.matrixBufferSize = buffer ? buffer.length : 32 * stride;
             this._thinInstanceDataStorage.matrixData = buffer;
             this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
             this._thinInstanceDataStorage.worldMatrices = null;
 
             if (buffer !== null) {
@@ -400,6 +432,7 @@ export function RegisterThinInstanceMesh(): void {
             }
             this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData!, 0, instancesCount);
             this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
         } else if (kind === "previousMatrix") {
             if (
                 this.thinInstanceAllowAutomaticStaticBufferRecreation &&
@@ -429,6 +462,11 @@ export function RegisterThinInstanceMesh(): void {
     Mesh.prototype.thinInstancePartialBufferUpdate = function (kind: string, dataOrLength: Float32Array | number, offset: number): void {
         if (kind === "matrix") {
             this._thinInstanceDataStorage.matrixDataVersion++;
+            if (typeof dataOrLength === "number") {
+                this._thinInstanceDataStorage.markPickingMatrixRangeDirty(offset, offset + dataOrLength);
+            } else {
+                this._thinInstanceDataStorage.markPickingMatrixRangeDirty(offset >> 4, (offset + dataOrLength.length + 15) >> 4);
+            }
             if (this._thinInstanceDataStorage.matrixBuffer) {
                 if (typeof dataOrLength === "number") {
                     this._thinInstanceDataStorage.matrixBuffer.updateDirectly(
@@ -495,7 +533,6 @@ export function RegisterThinInstanceMesh(): void {
         const vectors = this._thinInstanceDataStorage.boundingVectors;
 
         if (forceRefreshParentInfo || !this.rawBoundingInfo) {
-            vectors.length = 0;
             if (applyBakedVertexAnimation && TryUpdateBakedVertexAnimationThinInstanceBoundingInfo(this, vectors, applyMorph)) {
                 return;
             }
@@ -506,33 +543,170 @@ export function RegisterThinInstanceMesh(): void {
             } else {
                 this.refreshBoundingInfo(applySkeleton, applyMorph);
             }
-            const boundingInfo = this.getBoundingInfo();
-            this.rawBoundingInfo = new BoundingInfo(boundingInfo.minimum, boundingInfo.maximum);
+            const parentBoundingInfo = this.getBoundingInfo();
+            const raw = UpdateOwnedRawBoundingInfo(this, parentBoundingInfo.minimum, parentBoundingInfo.maximum);
+            UpdateRawBoundingVectors(vectors, raw);
         }
 
         const boundingInfo = this.getBoundingInfo();
         const matrixData = this._thinInstanceDataStorage.matrixData;
 
         if (vectors.length === 0) {
-            for (let v = 0; v < boundingInfo.boundingBox.vectors.length; ++v) {
-                vectors.push(boundingInfo.boundingBox.vectors[v].clone());
+            UpdateRawBoundingVectors(vectors, this.rawBoundingInfo ?? boundingInfo);
+        }
+
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let minZ = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        let maxZ = Number.NEGATIVE_INFINITY;
+
+        // Check once whether `vectors` holds the 8 axis-aligned box corners produced by BoundingBox.reConstruct.
+        let isAxisAlignedBox = vectors.length === 8;
+        let bMinX = 0;
+        let bMinY = 0;
+        let bMinZ = 0;
+        let bMaxX = 0;
+        let bMaxY = 0;
+        let bMaxZ = 0;
+        if (isAxisAlignedBox) {
+            const v0 = vectors[0];
+            const v1 = vectors[1];
+            bMinX = v0.x;
+            bMinY = v0.y;
+            bMinZ = v0.z;
+            bMaxX = v1.x;
+            bMaxY = v1.y;
+            bMaxZ = v1.z;
+            const v2 = vectors[2];
+            const v3 = vectors[3];
+            const v4 = vectors[4];
+            const v5 = vectors[5];
+            const v6 = vectors[6];
+            const v7 = vectors[7];
+            isAxisAlignedBox =
+                bMinX <= bMaxX &&
+                bMinY <= bMaxY &&
+                bMinZ <= bMaxZ &&
+                v2.x === bMaxX &&
+                v2.y === bMinY &&
+                v2.z === bMinZ &&
+                v3.x === bMinX &&
+                v3.y === bMaxY &&
+                v3.z === bMinZ &&
+                v4.x === bMinX &&
+                v4.y === bMinY &&
+                v4.z === bMaxZ &&
+                v5.x === bMaxX &&
+                v5.y === bMaxY &&
+                v5.z === bMinZ &&
+                v6.x === bMinX &&
+                v6.y === bMaxY &&
+                v6.z === bMaxZ &&
+                v7.x === bMaxX &&
+                v7.y === bMinY &&
+                v7.z === bMaxZ;
+        }
+
+        const instancesCount = this._thinInstanceDataStorage.instancesCount;
+        for (let i = 0; i < instancesCount; ++i) {
+            const offset = i * 16;
+            if (isAxisAlignedBox && matrixData[offset + 3] === 0 && matrixData[offset + 7] === 0 && matrixData[offset + 11] === 0 && matrixData[offset + 15] === 1) {
+                const m0 = matrixData[offset];
+                const m1 = matrixData[offset + 1];
+                const m2 = matrixData[offset + 2];
+                const m4 = matrixData[offset + 4];
+                const m5 = matrixData[offset + 5];
+                const m6 = matrixData[offset + 6];
+                const m8 = matrixData[offset + 8];
+                const m9 = matrixData[offset + 9];
+                const m10 = matrixData[offset + 10];
+                const m12 = matrixData[offset + 12];
+                const m13 = matrixData[offset + 13];
+                const m14 = matrixData[offset + 14];
+
+                const x0a = bMinX * m0;
+                const x0b = bMaxX * m0;
+                const x1a = bMinY * m4;
+                const x1b = bMaxY * m4;
+                const x2a = bMinZ * m8;
+                const x2b = bMaxZ * m8;
+                const iMinX = (x0a < x0b ? x0a : x0b) + (x1a < x1b ? x1a : x1b) + (x2a < x2b ? x2a : x2b) + m12;
+                const iMaxX = (x0a > x0b ? x0a : x0b) + (x1a > x1b ? x1a : x1b) + (x2a > x2b ? x2a : x2b) + m12;
+                if (iMinX < minX) {
+                    minX = iMinX;
+                }
+                if (iMaxX > maxX) {
+                    maxX = iMaxX;
+                }
+
+                const y0a = bMinX * m1;
+                const y0b = bMaxX * m1;
+                const y1a = bMinY * m5;
+                const y1b = bMaxY * m5;
+                const y2a = bMinZ * m9;
+                const y2b = bMaxZ * m9;
+                const iMinY = (y0a < y0b ? y0a : y0b) + (y1a < y1b ? y1a : y1b) + (y2a < y2b ? y2a : y2b) + m13;
+                const iMaxY = (y0a > y0b ? y0a : y0b) + (y1a > y1b ? y1a : y1b) + (y2a > y2b ? y2a : y2b) + m13;
+                if (iMinY < minY) {
+                    minY = iMinY;
+                }
+                if (iMaxY > maxY) {
+                    maxY = iMaxY;
+                }
+
+                const z0a = bMinX * m2;
+                const z0b = bMaxX * m2;
+                const z1a = bMinY * m6;
+                const z1b = bMaxY * m6;
+                const z2a = bMinZ * m10;
+                const z2b = bMaxZ * m10;
+                const iMinZ = (z0a < z0b ? z0a : z0b) + (z1a < z1b ? z1a : z1b) + (z2a < z2b ? z2a : z2b) + m14;
+                const iMaxZ = (z0a > z0b ? z0a : z0b) + (z1a > z1b ? z1a : z1b) + (z2a > z2b ? z2a : z2b) + m14;
+                if (iMinZ < minZ) {
+                    minZ = iMinZ;
+                }
+                if (iMaxZ > maxZ) {
+                    maxZ = iMaxZ;
+                }
+            } else {
+                Matrix.FromArrayToRef(matrixData, offset, TmpVectors.Matrix[0]);
+                for (let v = 0; v < vectors.length; ++v) {
+                    Vector3.TransformCoordinatesToRef(vectors[v], TmpVectors.Matrix[0], TmpVectors.Vector3[2]);
+                    const tx = TmpVectors.Vector3[2].x;
+                    const ty = TmpVectors.Vector3[2].y;
+                    const tz = TmpVectors.Vector3[2].z;
+                    if (tx < minX) {
+                        minX = tx;
+                    }
+                    if (tx > maxX) {
+                        maxX = tx;
+                    }
+                    if (ty < minY) {
+                        minY = ty;
+                    }
+                    if (ty > maxY) {
+                        maxY = ty;
+                    }
+                    if (tz < minZ) {
+                        minZ = tz;
+                    }
+                    if (tz > maxZ) {
+                        maxZ = tz;
+                    }
+                }
             }
         }
 
-        TmpVectors.Vector3[0].setAll(Number.POSITIVE_INFINITY); // min
-        TmpVectors.Vector3[1].setAll(Number.NEGATIVE_INFINITY); // max
-
-        for (let i = 0; i < this._thinInstanceDataStorage.instancesCount; ++i) {
-            Matrix.FromArrayToRef(matrixData, i * 16, TmpVectors.Matrix[0]);
-
-            for (let v = 0; v < vectors.length; ++v) {
-                Vector3.TransformCoordinatesToRef(vectors[v], TmpVectors.Matrix[0], TmpVectors.Vector3[2]);
-                TmpVectors.Vector3[0].minimizeInPlace(TmpVectors.Vector3[2]);
-                TmpVectors.Vector3[1].maximizeInPlace(TmpVectors.Vector3[2]);
-            }
+        const bounds = _ThinRefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+        try {
+            bounds.minimum.copyFromFloats(minX, minY, minZ);
+            bounds.maximum.copyFromFloats(maxX, maxY, maxZ);
+            boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+        } finally {
+            _ThinRefreshBoundsPool.push(bounds);
         }
-
-        boundingInfo.reConstruct(TmpVectors.Vector3[0], TmpVectors.Vector3[1]);
 
         this._updateBoundingInfo();
     };

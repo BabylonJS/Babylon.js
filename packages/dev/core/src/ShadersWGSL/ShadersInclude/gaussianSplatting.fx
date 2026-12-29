@@ -458,7 +458,9 @@ fn gaussianSplatting(
         }
     }
 
-    let diagonalVector = normalize(vec2<f32>(cov2d[0][1], lambda1 - cov2d[0][0]));
+    // Major axis direction, in the form of the eigenvector that does not cancel out. A circle has no major axis: any direction works.
+    let majorDirection = select(vec2f(lambda1 - cov2d[1][1], cov2d[0][1]), vec2f(cov2d[0][1], lambda1 - cov2d[0][0]), cov2d[0][0] < cov2d[1][1]);
+    let diagonalVector = normalize(select(vec2f(1.0, 0.0), majorDirection, dot(majorDirection, majorDirection) > 0.0));
     let majorAxis = min(sqrt(2.0 * lambda1), 1024.0) * diagonalVector;
     let minorAxis = min(sqrt(2.0 * lambda2), 1024.0) * vec2<f32>(diagonalVector.y, -diagonalVector.x);
 

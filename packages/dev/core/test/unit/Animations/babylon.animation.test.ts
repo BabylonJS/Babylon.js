@@ -78,6 +78,7 @@ describe("Babylon Animation", function () {
             ["Float", Animation.ANIMATIONTYPE_FLOAT, 1, 2],
             ["Vector2", Animation.ANIMATIONTYPE_VECTOR2, new Vector2(1, 2), new Vector2(3, 4)],
             ["Vector3", Animation.ANIMATIONTYPE_VECTOR3, new Vector3(1, 2, 3), new Vector3(4, 5, 6)],
+            ["Quaternion", Animation.ANIMATIONTYPE_QUATERNION, new Quaternion(1, 2, 3, 4), new Quaternion(5, 6, 7, 8)],
         ])("keeps the interpolation of a %s key that only has an outTangent", (_name, dataType, value, outTangent) => {
             const animation = new Animation("anim", "property", 30, dataType);
             animation.setKeys([{ frame: 0, value, outTangent, interpolation: AnimationKeyInterpolation.STEP }]);
@@ -88,6 +89,52 @@ describe("Babylon Animation", function () {
             expect(key.inTangent).toBeUndefined();
             expect(key.outTangent).toEqual(outTangent);
             expect(key.interpolation).toBe(AnimationKeyInterpolation.STEP);
+        });
+
+        it("keeps the tangents and interpolation of a Quaternion animation", () => {
+            const animation = new Animation("anim", "rotationQuaternion", 30, Animation.ANIMATIONTYPE_QUATERNION);
+            animation.setKeys([
+                { frame: 0, value: new Quaternion(0, 0, 0, 1), outTangent: new Quaternion(0, 0.1, 0, 0) },
+                { frame: 30, value: new Quaternion(0, 1, 0, 0), inTangent: new Quaternion(0, 0, 0, 0), interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 60, value: new Quaternion(0, 0, 0, 1), inTangent: new Quaternion(0, 0, 0, 0.1), outTangent: new Quaternion(0.1, 0, 0, 0) },
+            ]);
+
+            const parsed = Animation.Parse(JSON.parse(JSON.stringify(animation.serialize())));
+            const keys = parsed.getKeys();
+
+            expect(keys[0].inTangent).toBeUndefined();
+            expect(keys[0].outTangent).toEqual(new Quaternion(0, 0.1, 0, 0));
+            expect(keys[1].inTangent).toEqual(new Quaternion(0, 0, 0, 0));
+            expect(keys[1].outTangent).toBeUndefined();
+            expect(keys[1].interpolation).toBe(AnimationKeyInterpolation.STEP);
+            expect(keys[2].inTangent).toEqual(new Quaternion(0, 0, 0, 0.1));
+            expect(keys[2].outTangent).toEqual(new Quaternion(0.1, 0, 0, 0));
+            for (const frame of [15, 45]) {
+                expect(parsed.evaluate(frame).asArray()).toEqual(animation.evaluate(frame).asArray());
+            }
+        });
+
+        it("still parses Quaternion keys with flat tangents", () => {
+            const parsed = Animation.Parse({
+                name: "anim",
+                property: "rotationQuaternion",
+                framePerSecond: 30,
+                dataType: Animation.ANIMATIONTYPE_QUATERNION,
+                loopBehavior: Animation.ANIMATIONLOOPMODE_CYCLE,
+                keys: [
+                    { frame: 0, values: [0, 0, 0, 1] },
+                    { frame: 30, values: [0, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, AnimationKeyInterpolation.STEP] },
+                    { frame: 60, values: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] },
+                ],
+            });
+            const keys = parsed.getKeys();
+
+            expect(keys[0].inTangent).toBeUndefined();
+            expect(keys[1].inTangent).toEqual(new Quaternion(1, 2, 3, 4));
+            expect(keys[1].outTangent).toEqual(new Quaternion(5, 6, 7, 8));
+            expect(keys[1].interpolation).toBe(AnimationKeyInterpolation.STEP);
+            expect(keys[2].inTangent).toBeUndefined();
+            expect(keys[2].outTangent).toBeUndefined();
         });
 
         it("keeps the keys of a Size animation", () => {
@@ -164,6 +211,7 @@ describe("Babylon Animation", function () {
         it.each([
             ["Vector2", Animation.ANIMATIONTYPE_VECTOR2, new Vector2(1, 2)],
             ["Size", Animation.ANIMATIONTYPE_SIZE, new Size(1, 2)],
+            ["Quaternion", Animation.ANIMATIONTYPE_QUATERNION, new Quaternion(1, 2, 3, 4)],
         ])("keeps the NONE interpolation of a %s key", (_name, dataType, value) => {
             const animation = new Animation("anim", "property", 30, dataType);
             animation.setKeys([{ frame: 0, value, interpolation: AnimationKeyInterpolation.NONE }]);
