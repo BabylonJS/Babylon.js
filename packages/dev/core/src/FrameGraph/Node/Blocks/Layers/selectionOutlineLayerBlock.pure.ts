@@ -91,6 +91,7 @@ export class NodeRenderGraphSelectionOutlineLayerBlock extends NodeRenderGraphBl
     }
 
     private _createTask(layerTextureRatio: number, layerTextureFixedSize: number, layerTextureType: number) {
+        const outlineMethod = this.outlineMethod;
         const outlineColor = this.outlineColor;
         const outlineThickness = this.outlineThickness;
         const occlusionStrength = this.occlusionStrength;
@@ -103,6 +104,7 @@ export class NodeRenderGraphSelectionOutlineLayerBlock extends NodeRenderGraphBl
             mainTextureRatio: layerTextureRatio,
             mainTextureFixedSize: layerTextureFixedSize,
             mainTextureType: layerTextureType,
+            outlineMethod,
         });
 
         this.outlineColor = outlineColor;
@@ -148,6 +150,22 @@ export class NodeRenderGraphSelectionOutlineLayerBlock extends NodeRenderGraphBl
         const options = this._frameGraphTask.layer._options;
 
         this._createTask(options.mainTextureRatio, options.mainTextureFixedSize, value);
+    }
+
+    /** The outline method (see IThinSelectionOutlineLayerOptions.outlineMethod) */
+    @editableInPropertyPage("Outline method", PropertyTypeForEdition.List, "PROPERTIES", {
+        options: [
+            { label: "Tridirectional", value: Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL },
+            { label: "Octadirectional", value: Constants.OUTLINELAYER_SAMPLING_OCTADIRECTIONAL },
+            { label: "Antialiased", value: Constants.OUTLINELAYER_SAMPLING_ANTIALIASED },
+        ],
+    })
+    public get outlineMethod() {
+        return this._frameGraphTask.layer.outlineMethod;
+    }
+
+    public set outlineMethod(value: number) {
+        this._frameGraphTask.layer.outlineMethod = value;
     }
 
     /** The outline color */
@@ -256,6 +274,7 @@ export class NodeRenderGraphSelectionOutlineLayerBlock extends NodeRenderGraphBl
 
     protected override _dumpPropertiesCode() {
         const codes: string[] = [];
+        codes.push(`${this._codeVariableName}.outlineMethod = ${this.outlineMethod};`);
         codes.push(`${this._codeVariableName}.outlineColor = new BABYLON.Color3(${this.outlineColor.r}, ${this.outlineColor.g}, ${this.outlineColor.b});`);
         codes.push(`${this._codeVariableName}.outlineThickness = ${this.outlineThickness};`);
         codes.push(`${this._codeVariableName}.occlusionStrength = ${this.occlusionStrength};`);
@@ -266,6 +285,7 @@ export class NodeRenderGraphSelectionOutlineLayerBlock extends NodeRenderGraphBl
 
     public override serialize(): any {
         const serializationObject = super.serialize();
+        serializationObject.outlineMethod = this.outlineMethod;
         serializationObject.outlineColor = this.outlineColor.asArray();
         serializationObject.outlineThickness = this.outlineThickness;
         serializationObject.occlusionStrength = this.occlusionStrength;
@@ -276,6 +296,7 @@ export class NodeRenderGraphSelectionOutlineLayerBlock extends NodeRenderGraphBl
 
     public override _deserialize(serializationObject: any) {
         super._deserialize(serializationObject);
+        this.outlineMethod = serializationObject.outlineMethod ?? Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL;
         this.outlineColor = Color3.FromArray(serializationObject.outlineColor);
         this.outlineThickness = serializationObject.outlineThickness;
         this.occlusionStrength = serializationObject.occlusionStrength;

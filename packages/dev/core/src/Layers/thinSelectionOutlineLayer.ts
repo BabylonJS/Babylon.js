@@ -938,8 +938,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      * output the outline color with zero alpha, so only then can the pass leave them out.
      *
      * Engines that track their blend state in alphaState (WebGL, WebGPU) are judged on that effective state, which includes
-     * changes an onBeforeComposeObservable callback makes to it directly. Babylon Native does not update alphaState, which
-     * then reads as blending off: there it is decided from the alpha mode and the blend equations the engine cached.
+     * changes an onBeforeComposeObservable callback makes to it directly, such as turning blending off. Babylon Native does
+     * not update alphaState: there it is decided from the alpha mode and the blend equations the engine cached.
      * @returns true if the source is weighted by its alpha (or zero) and the destination kept, with an additive equation
      */
     private _isZeroAlphaNoOp(): boolean {
@@ -948,9 +948,13 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         const modeKeepsDestination = mode === Constants.ALPHA_COMBINE || mode === Constants.ALPHA_ADD;
         const alphaState = engine.alphaState;
 
-        if (!alphaState.alphaBlend) {
+        if (engine._isNativeEngine()) {
             // Native applies an equation to every target but caches it for one: every cached equation must be additive
             return modeKeepsDestination && engine._alphaEquation.every((equation) => equation === -1 || equation === Constants.ALPHA_EQUATION_ADD);
+        }
+        if (!alphaState.alphaBlend) {
+            // Unblended, pixels without outline would be overwritten
+            return false;
         }
 
         const isAdd = (equation: Nullable<number> | undefined) => equation === null || equation === undefined || equation === Constants.GL_ALPHA_EQUATION_ADD;

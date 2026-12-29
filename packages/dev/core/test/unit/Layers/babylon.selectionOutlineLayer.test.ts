@@ -635,6 +635,9 @@ describe("SelectionOutlineLayer", () => {
             vi.spyOn(engine, "setAlphaEquation").mockImplementation(function (this: Engine, equation: number, targetIndex?: number) {
                 ThinNativeEngine.prototype.setAlphaEquation.call(this, equation, targetIndex);
             });
+            expect(engine._isNativeEngine()).toBe(false);
+            expect(ThinNativeEngine.prototype._isNativeEngine()).toBe(true);
+            vi.spyOn(engine, "_isNativeEngine").mockReturnValue(true);
             vi.spyOn(engine.alphaState, "alphaBlend", "get").mockReturnValue(false);
             engine.alphaState._blendFunctionParameters.fill(null);
             engine.alphaState._blendEquationParameters.fill(null);
@@ -653,6 +656,22 @@ describe("SelectionOutlineLayer", () => {
             expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
             engine.setAlphaEquation(Constants.ALPHA_EQUATION_ADD, 1);
             expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+        });
+
+        it("should draw the outline over the whole screen when a callback turns blending off on an engine that tracks it", async () => {
+            const { layer, box } = await createSelectedBox(2);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+
+            // With ALPHA_COMBINE already the engine's cached alpha mode, compose's setAlphaMode returns early and does not turn
+            // blending back on: unblended, pixels without outline would be overwritten
+            const observer = layer.onBeforeComposeObservable.add(() => {
+                engine.setAlphaMode(Constants.ALPHA_COMBINE);
+                engine.alphaState.setAlphaBlend(false, 0);
+            });
+            expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
+            box.position.set(100, 0, 0);
+            expect(renderAndCaptureCompose(layer).composeDraws).toBe(1);
+            layer.onBeforeComposeObservable.remove(observer);
         });
 
         it("should draw the outline over the whole screen when a callback sets a MIN blend equation in the engine's blend state", async () => {
