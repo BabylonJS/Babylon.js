@@ -95,7 +95,7 @@ export class ShadowDepthWrapper {
     private _meshes: Map<AbstractMesh, Nullable<Observer<Node>>>;
     // releases the depth effects of a render pass released by the engine (see _releaseRenderPass)
     private _releaseRenderPassObserver: Nullable<Observer<number>> = null;
-    // the materials whose shadowDepthWrapper is this wrapper
+    // the materials that use this wrapper
     private _users = new Set<Material>();
 
     /**
@@ -595,8 +595,6 @@ export class ShadowDepthWrapper {
     public _removeUser(material: Material): void {
         this._users.delete(material);
         if (this._ownsBaseMaterial && this._users.size === 0) {
-            // Cleared first: disposing the base material can dispose one of the materials again
-            this._ownsBaseMaterial = false;
             this._baseMaterial.dispose();
         }
     }

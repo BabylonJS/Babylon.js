@@ -521,10 +521,12 @@ describe("GaussianSplattingMaterial shadow depth material", () => {
         expect(materialNames()).toEqual([]);
     });
 
-    it.each<[string, (material: Material, depthMaterial: Material) => void]>([
+    const starts: [string, (material: Material, depthMaterial: Material) => void][] = [
         ["the material", (material) => material.dispose()],
         ["the depth material", (_, depthMaterial) => depthMaterial.dispose()],
-    ])("is disposed once when its disposal disposes the material, starting with %s", (_, dispose) => {
+    ];
+
+    it.each(starts)("is removed once, like the material, when its disposal disposes the material, starting with %s", (_, dispose) => {
         const material = new GaussianSplattingMaterial("material", scene);
         const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
         depthMaterial.onDisposeObservable.add(() => material.dispose());
@@ -533,23 +535,26 @@ describe("GaussianSplattingMaterial shadow depth material", () => {
 
         dispose(material, depthMaterial);
 
-        expect(removed.filter((removedMaterial) => removedMaterial === depthMaterial)).toHaveLength(1);
+        expect(removed).toHaveLength(2);
+        expect(new Set(removed)).toEqual(new Set([material, depthMaterial]));
         expect(materialNames()).toEqual([]);
     });
 
-    it("is disposed once when its removal from the scene disposes the material", () => {
+    it.each(starts)("is removed once, like the material, when its removal from the scene disposes the material, starting with %s", (_, dispose) => {
         const material = new GaussianSplattingMaterial("material", scene);
         const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
-        const disposeBaseMaterial = vi.spyOn(depthMaterial, "dispose");
+        const removed: Material[] = [];
         scene.onMaterialRemovedObservable.add((removedMaterial) => {
+            removed.push(removedMaterial);
             if (removedMaterial === depthMaterial) {
                 material.dispose();
             }
         });
 
-        material.dispose();
+        dispose(material, depthMaterial);
 
-        expect(disposeBaseMaterial).toHaveBeenCalledTimes(1);
+        expect(removed).toHaveLength(2);
+        expect(new Set(removed)).toEqual(new Set([material, depthMaterial]));
         expect(materialNames()).toEqual([]);
     });
 
@@ -579,5 +584,19 @@ describe("GaussianSplattingMaterial shadow depth material", () => {
 
         expect(removed).toHaveLength(4);
         expect(new Set(removed)).toEqual(new Set(materials));
+    });
+
+    it("is removed once, like the material, when the scene is disposed with their mesh", () => {
+        // The scene disposes the materials first: then the mesh disposes its material again
+        const mesh = new GaussianSplattingMesh("splats", null, scene);
+        const material = mesh.material!;
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((removedMaterial) => removed.push(removedMaterial));
+
+        scene.dispose();
+
+        expect(removed).toHaveLength(2);
+        expect(new Set(removed)).toEqual(new Set([material, depthMaterial]));
     });
 });
