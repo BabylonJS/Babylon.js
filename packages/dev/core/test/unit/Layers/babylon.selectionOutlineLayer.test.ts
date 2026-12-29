@@ -933,6 +933,16 @@ describe("SelectionOutlineLayer", () => {
             expect(thin._selectionColorIndices).toEqual([]);
         });
 
+        it("should look the outline color up only for pixels with outline", async () => {
+            await import("core/Shaders/selectionOutline.fragment");
+            await import("core/ShadersWGSL/selectionOutline.fragment");
+            // The lookup reads four more mask texels; most pixels of the pass have no outline, and keep the default color
+            for (const fragment of [ShaderStore.ShadersStore["selectionOutlinePixelShader"], ShaderStore.ShadersStoreWGSL["selectionOutlinePixelShader"]]) {
+                expect(fragment.split("outlineColorChannel(colorUV)")).toHaveLength(2);
+                expect(fragment).toMatch(/if\s*\(finalOutlineMask\s*>\s*0\.0\)\s*\{[^}]*outlineColorChannel\(colorUV\)/);
+            }
+        });
+
         it("should split the selection id that carries a color at high precision, before the fragment shader", async () => {
             await import("core/Shaders/selection.vertex");
             await import("core/Shaders/selection.fragment");

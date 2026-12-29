@@ -389,9 +389,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #endif
 
 #ifdef OUTLINELAYER_COLORS
-    // The mask pass stores the color index in the blue channel, as colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
-    let colorIndex: i32 = i32(floor(outlineColorChannel(colorUV) * f32(OUTLINELAYER_MAX_COLORS - 1) + 0.5));
-    let outlineColor: vec3f = uniforms.outlineColors[clamp(colorIndex, 0, OUTLINELAYER_MAX_COLORS - 1)].rgb;
+    // Only pixels with outline look their color up: the mask pass stores the color index in the blue channel, as
+    // colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
+    var outlineColor: vec3f = uniforms.outlineColors[0].rgb;
+    if (finalOutlineMask > 0.0) {
+        let colorIndex: i32 = i32(floor(outlineColorChannel(colorUV) * f32(OUTLINELAYER_MAX_COLORS - 1) + 0.5));
+        outlineColor = uniforms.outlineColors[clamp(colorIndex, 0, OUTLINELAYER_MAX_COLORS - 1)].rgb;
+    }
 #else
     let outlineColor: vec3f = uniforms.outlineColor;
 #endif

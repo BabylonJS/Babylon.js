@@ -384,12 +384,15 @@ void main(void) {
 #endif
 
 #ifdef OUTLINELAYER_COLORS
-    // The mask pass stores the color index in the blue channel, as colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
-    float colorIndex = floor(outlineColorChannel(colorUV) * float(OUTLINELAYER_MAX_COLORS - 1) + 0.5);
+    // Only pixels with outline look their color up: the mask pass stores the color index in the blue channel, as
+    // colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
     vec3 outlineColor = outlineColors[0].rgb;
-    for (int i = 1; i < OUTLINELAYER_MAX_COLORS; ++i) {
-        if (float(i) == colorIndex) {
-            outlineColor = outlineColors[i].rgb;
+    if (finalOutlineMask > 0.0) {
+        float colorIndex = floor(outlineColorChannel(colorUV) * float(OUTLINELAYER_MAX_COLORS - 1) + 0.5);
+        for (int i = 1; i < OUTLINELAYER_MAX_COLORS; ++i) {
+            if (float(i) == colorIndex) {
+                outlineColor = outlineColors[i].rgb;
+            }
         }
     }
 #endif

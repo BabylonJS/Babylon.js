@@ -77,6 +77,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     /**
      * The outline colors, indexed by the color index given to addSelection. Index 0 is outlineColor, and indices without
      * a color use outlineColor. At most MaxOutlineColors colors are used.
+     * Once a selection is added with a color index other than 0, the selection mask must have one sample: a multisample
+     * resolve would average the color indices along silhouettes.
      */
     public readonly outlineColors: Color3[] = [new Color3(1, 0.5, 0)];
 

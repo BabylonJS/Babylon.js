@@ -29,6 +29,8 @@ export interface ISelectionOutlineLayerOptions extends IThinSelectionOutlineLaye
      * Enable MSAA by choosing the number of samples. Default: 1
      * Not used with Constants.OUTLINELAYER_SAMPLING_ANTIALIASED: that method renders the selection mask with one sample,
      * because resolving a multisampled mask averages the selection ids along silhouettes, and it antialiases the outline itself.
+     * Not used either, whatever the method, once a selection is added with a color index other than 0 (see outlineColors):
+     * the mask then stores color indices, which a resolve would average into other colors along silhouettes.
      */
     mainTextureSamples?: number;
 }
@@ -62,6 +64,8 @@ export class SelectionOutlineLayer extends EffectLayer {
     /**
      * The outline colors, indexed by the color index given to addSelection. Index 0 is outlineColor, and indices without
      * a color use outlineColor. At most ThinSelectionOutlineLayer.MaxOutlineColors (8) colors are used.
+     * Once a selection is added with a color index other than 0, the selection mask is rendered with one sample, whatever
+     * mainTextureSamples asks for: a multisample resolve would average the color indices along silhouettes.
      */
     public get outlineColors(): Color3[] {
         return this._thinEffectLayer.outlineColors;
