@@ -156,6 +156,10 @@ export class PostProcessRenderEffect {
 
         for (let i = 0; i < cams.length; i++) {
             const camera: Camera = cams[i];
+            if (!camera) {
+                continue;
+            }
+
             const cameraName: string = camera.name;
             const postProcesses = this._postProcesses[this._singleInstance ? 0 : cameraName];
 

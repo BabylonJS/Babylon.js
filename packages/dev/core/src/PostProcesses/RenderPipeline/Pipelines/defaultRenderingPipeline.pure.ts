@@ -262,9 +262,8 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         const oldBloom = this.bloom;
         this.bloom = new BloomEffect(this._scene, this.bloomScale, this._bloomWeight, this.bloomKernel / this._hardwareScaleLevel, this._defaultPipelineTextureType, false);
         this.bloom.threshold = oldBloom.threshold;
-        for (let i = 0; i < this._cameras.length; i++) {
-            oldBloom.disposeEffects(this._cameras[i]);
-        }
+        oldBloom.disposeEffects(this._cameras[0]);
+        oldBloom._detachCameras(this._cameras);
     }
 
     /**
@@ -307,9 +306,8 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         this.depthOfField.fStop = oldDof.fStop;
         this.depthOfField.lensSize = oldDof.lensSize;
 
-        for (let i = 0; i < this._cameras.length; i++) {
-            oldDof.disposeEffects(this._cameras[i]);
-        }
+        oldDof.disposeEffects(this._cameras[0]);
+        oldDof._detachCameras(this._cameras);
 
         this._buildPipeline();
     }
@@ -604,7 +602,6 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
 
         this._disposePostProcesses();
         if (this._cameras !== null) {
-            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
             // get back cameras to be used to reattach pipeline
             this._cameras = this._camerasToBeAttached.slice();
         }
@@ -852,45 +849,56 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
     }
 
     private _disposePostProcesses(disposeNonRecreated = false): void {
-        for (let i = 0; i < this._cameras.length; i++) {
-            const camera = this._cameras[i];
+        // The cameras share the post-processes: dispose each one once, even if no camera is attached, then detach all the cameras
+        const camera = this._cameras[0];
 
-            if (this.imageProcessing) {
-                this.imageProcessing.dispose(camera);
+        if (this.imageProcessing) {
+            this.imageProcessing.dispose(camera);
+        }
+
+        if (this.fxaa) {
+            this.fxaa.dispose(camera);
+        }
+
+        // These are created in the constructor and should not be disposed on every pipeline change
+        if (disposeNonRecreated) {
+            if (this.sharpen) {
+                this.sharpen.dispose(camera);
             }
 
-            if (this.fxaa) {
-                this.fxaa.dispose(camera);
+            if (this.depthOfField) {
+                this._scene.onAfterRenderTargetsRenderObservable.remove(this._depthOfFieldSceneObserver);
+                this._scene.onBeforeCameraRenderObservable.remove(this._depthOfFieldEyeObserver);
+                this._depthOfFieldEyeObserver = null;
+                this.depthOfField.disposeEffects(camera);
             }
 
-            // These are created in the constructor and should not be disposed on every pipeline change
-            if (disposeNonRecreated) {
-                if (this.sharpen) {
-                    this.sharpen.dispose(camera);
-                }
-
-                if (this.depthOfField) {
-                    this._scene.onAfterRenderTargetsRenderObservable.remove(this._depthOfFieldSceneObserver);
-                    this._scene.onBeforeCameraRenderObservable.remove(this._depthOfFieldEyeObserver);
-                    this._depthOfFieldEyeObserver = null;
-                    this.depthOfField.disposeEffects(camera);
-                }
-
-                if (this.bloom) {
-                    this.bloom.disposeEffects(camera);
-                }
-
-                if (this.chromaticAberration) {
-                    this.chromaticAberration.dispose(camera);
-                }
-
-                if (this.grain) {
-                    this.grain.dispose(camera);
-                }
-                if (this._glowLayer) {
-                    this._glowLayer.dispose();
-                }
+            if (this.bloom) {
+                this.bloom.disposeEffects(camera);
             }
+
+            if (this.chromaticAberration) {
+                this.chromaticAberration.dispose(camera);
+            }
+
+            if (this.grain) {
+                this.grain.dispose(camera);
+            }
+            if (this._glowLayer) {
+                this._glowLayer.dispose();
+            }
+        }
+
+        this._detachCameras(this._cameras.slice());
+
+        if (this.imageProcessing) {
+            // Its disposal hands the image processing back to the materials, but the post-process of another pipeline can still apply it
+            const imageProcessingConfiguration = this.imageProcessing.imageProcessingConfiguration;
+            imageProcessingConfiguration.applyByPostProcess = this._scene.cameras.some((other) =>
+                other._postProcesses.some(
+                    (postProcess) => postProcess instanceof ImageProcessingPostProcess && postProcess.imageProcessingConfiguration === imageProcessingConfiguration
+                )
+            );
         }
 
         (<any>this.imageProcessing) = null;
@@ -947,7 +955,6 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         this._depthOfFieldEyeObserver = null;
         this._disposeEyeDepthRenderers();
         this._cameraDepthRenderers.clear();
-        this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
         this._scene._postProcessRenderPipelineManager.removePipeline(this.name);
         this._scene.autoClear = true;
         if (this._resizeObserver) {
