@@ -105,6 +105,12 @@ async function preparePageAsync(page: Page, engineName: IESEngineName): Promise<
     await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName: IsWebGL1(engineName) ? "webgl1" : engineName });
+    const textureLod = await page.evaluate(() => !!window.engine!.getCaps().textureLOD);
+    if (engineName === "webgl1") {
+        test.skip(!textureLod, "The WebGL1 device has no EXT_shader_texture_lod: the run without it covers that case");
+    } else if (engineName === "webgl1-without-texture-lod") {
+        expect(textureLod, "EXT_shader_texture_lod is hidden").toBe(false);
+    }
     const floatRender = await page.evaluate(() => window.engine!.getCaps().textureFloatRender);
     test.skip(!floatRender, "These tests read linear values from a float render target");
 }
@@ -158,7 +164,8 @@ async function renderCaseAsync(page: Page, pointCase: IPointCase): Promise<IPoin
                 : new BABYLON.Texture(
                       "profile",
                       scene,
-                      true,
+                      // With mipmaps, so that the trilinear sampler filters anisotropically, which the explicit-LOD lookup ignores
+                      false,
                       undefined,
                       undefined,
                       null,
