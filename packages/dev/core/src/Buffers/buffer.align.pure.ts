@@ -170,5 +170,7 @@ export function RegisterBufferAlign(): void {
             (this._label ?? "VertexBuffer") + "_aligned"
         );
         this._buffer._stateVersion++;
+        // This vertex buffer is its first owner: getWrapperBuffer gives it to others, which can take ownership too
+        this._alignedBuffer._increaseReferences();
     };
 }
