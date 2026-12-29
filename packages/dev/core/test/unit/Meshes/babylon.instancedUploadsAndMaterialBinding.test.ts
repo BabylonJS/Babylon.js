@@ -11,12 +11,14 @@ import { StandardMaterial, StandardMaterialDefines } from "core/Materials/standa
 import { PBRMaterialDefines } from "core/Materials/PBR/pbrBaseMaterial";
 import { MaterialDrawBindFlags } from "core/Materials/materialDefines";
 import { BindLights, BindLogDepth } from "core/Materials/materialHelper.functions";
+import { MaterialHelper } from "core/Materials/materialHelper";
+import { type Effect } from "core/Materials/effect";
 import { PointLight } from "core/Lights/pointLight";
 import "core/Meshes/instancedMesh";
 import "core/Shaders/default.vertex";
 import "core/Shaders/default.fragment";
 
-describe("Wave 3 instanced-buffer elision, MaterialDefines draw flags, and TrailMesh bounds", () => {
+describe("Instanced uploads, material binding, and TrailMesh bounds", () => {
     let engine: NullEngine;
     let scene: Scene;
     let camera: FreeCamera;
@@ -29,6 +31,7 @@ describe("Wave 3 instanced-buffer elision, MaterialDefines draw flags, and Trail
             deterministicLockstep: false,
             lockstepMaxSteps: 1,
         });
+        engine.getCaps().instancedArrays = true;
         scene = new Scene(engine);
         camera = new FreeCamera("cam", new Vector3(0, 0, -10), scene);
         scene.activeCamera = camera;
@@ -104,6 +107,66 @@ describe("Wave 3 instanced-buffer elision, MaterialDefines draw flags, and Trail
         } finally {
             updateSpy.mockRestore();
         }
+    });
+
+    it("keeps shared custom attributes readable after rendering and mutation", async () => {
+        const box = MeshBuilder.CreateBox("source", {}, scene);
+        box.material = new StandardMaterial("instMat", scene);
+        box.registerInstancedBuffer("weight", 1);
+        box.instancedBuffers.weight = 1;
+        const instance = box.createInstance("instance");
+        instance.instancedBuffers.weight = 2;
+        scene.render();
+        await scene.whenReadyAsync();
+        scene.render();
+        expect(Array.from(box.getVerticesData("weight")!).slice(0, 2)).toEqual([1, 2]);
+        const upload = vi.spyOn(engine, "updateDynamicVertexBuffer");
+        instance.instancedBuffers.weight = 3;
+        scene.render();
+        expect(upload).toHaveBeenCalledOnce();
+        expect(Array.from(box.getVerticesData("weight")!).slice(0, 2)).toEqual([1, 3]);
+        scene.render();
+        expect(upload).toHaveBeenCalledOnce();
+    });
+
+    it("only uploads frozen manual matrices when forced and repacks when returning to automatic updates", async () => {
+        const box = MeshBuilder.CreateBox("source", {}, scene);
+        box.material = new StandardMaterial("instMat", scene);
+        box.createInstance("instance").position.x = 2;
+        scene.render();
+        await scene.whenReadyAsync();
+        scene.render();
+        box._freeze();
+        box.manualUpdateOfWorldMatrixInstancedBuffer = true;
+        box.worldMatrixInstancedBuffer[12] = 5;
+        const upload = vi.spyOn(engine, "updateDynamicVertexBuffer");
+        scene.render();
+        scene.render();
+        expect(upload).not.toHaveBeenCalled();
+        box.forceWorldMatrixInstancedBufferUpdate = true;
+        scene.render();
+        expect(upload).toHaveBeenCalledOnce();
+        box.forceWorldMatrixInstancedBufferUpdate = false;
+        scene.render();
+        expect(upload).toHaveBeenCalledOnce();
+        box._unFreeze();
+        scene.render();
+        expect(upload).toHaveBeenCalledTimes(2);
+        box.manualUpdateOfWorldMatrixInstancedBuffer = false;
+        scene.render();
+        expect(box.worldMatrixInstancedBuffer[12]).toBe(0);
+        expect(upload).toHaveBeenCalledTimes(3);
+        scene.render();
+        expect(upload).toHaveBeenCalledTimes(3);
+    });
+
+    it("binds logarithmic depth for exact entries in public define arrays", () => {
+        const setFloat = vi.fn();
+        const effect = { setFloat } as unknown as Effect;
+        MaterialHelper.BindLogDepth(["OTHER", "NOT_LOGARITHMICDEPTH"], effect, scene);
+        expect(setFloat).not.toHaveBeenCalled();
+        MaterialHelper.BindLogDepth(["OTHER", "LOGARITHMICDEPTH"], effect, scene);
+        expect(setFloat).toHaveBeenCalledWith("logarithmicDepthConstant", 2 / (Math.log(camera.maxZ + 1) / Math.LN2));
     });
 
     it("packs and invalidates MaterialDefines._drawBindFlags without probing undefined prototype properties in BindLogDepth or BindLights", () => {

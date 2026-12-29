@@ -1046,7 +1046,8 @@ export function RegisterInstancedMesh(): void {
                     } else if (elementCount > 0) {
                         const uploaded = _UploadedCustomInstancedBufferState.get(vertexBuffer);
                         if (!uploaded || uploaded.version !== kindVersion || uploaded.count !== elementCount) {
-                            vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, elementCount);
+                            // A partial update drops the CPU data used by Mesh.getVerticesData on the shared path.
+                            vertexBuffer.updateDirectly(data, 0);
                             if (uploaded) {
                                 uploaded.version = kindVersion;
                                 uploaded.count = elementCount;

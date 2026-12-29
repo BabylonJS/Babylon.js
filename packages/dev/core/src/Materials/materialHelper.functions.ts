@@ -35,7 +35,7 @@ import { type ThinTexture } from "./Textures/thinTexture";
 export function BindLogDepth(defines: any, effect: Effect, scene: Scene): void {
     const enabled = !defines
         ? true
-        : typeof defines === "string"
+        : typeof defines === "string" || Array.isArray(defines)
           ? defines.indexOf("LOGARITHMICDEPTH") >= 0
           : typeof defines._drawBindFlags === "number" && !defines.isDirty && (defines._drawBindFlags & MaterialDrawBindFlags.Initialized) !== 0
             ? (defines._drawBindFlags & MaterialDrawBindFlags.LogarithmicDepth) !== 0

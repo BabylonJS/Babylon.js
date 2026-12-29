@@ -2734,7 +2734,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             !needUpdateBuffer &&
             this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
 
-        const shouldPack = !this._instanceDataStorage.manualUpdate && (!canReusePackedInstances || needUpdateBuffer || packedInputsChanged);
+        const shouldPack = !instanceDataStorage.manualUpdate && (!canReusePackedInstances || needUpdateBuffer || packedInputsChanged);
+        const shouldUpload = instanceDataStorage.manualUpdate ? !instanceDataStorage.isFrozen || instanceDataStorage.forceMatrixUpdates : shouldPack;
         // the eye of a rig being rendered: the eyes after the first keep the previous world matrices of their own (see GetEyeIndex)
         const previousWorldEye = trackPreviousMatrices ? GetEyeIndex(this._scene.activeCamera) : 0;
         let submittedInstances = visibleInstances;
@@ -3109,7 +3110,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._invalidateInstanceVertexArrayObject();
                 this._invalidateVertexBufferBindings();
             } else {
-                if (!canReusePackedInstances || packedInputsChanged) {
+                if (shouldUpload) {
                     instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                     if (trackPreviousMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
@@ -3118,6 +3119,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
                     }
                 }
+            }
+
+            if (instanceDataStorage.manualUpdate) {
+                // Automatic packing cannot reuse matrices supplied by the application.
+                instanceStorage._packedCommitted = false;
             }
 
             let hasCustomInstancedBuffers = false;
@@ -3233,7 +3239,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (
                 trackPreviousMatrices &&
                 this._instanceDataStorage.manualUpdate &&
-                (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) &&
+                shouldUpload &&
                 !this._instanceDataStorage.previousManualUpdate &&
                 instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()
             ) {
