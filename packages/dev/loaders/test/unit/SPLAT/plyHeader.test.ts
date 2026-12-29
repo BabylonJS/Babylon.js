@@ -63,6 +63,73 @@ describe("SPLAT loader PLY header", () => {
         expect(Array.from(mesh.getVerticesData(VertexBuffer.PositionKind)!)).toEqual(PlyPositions.flat());
     });
 
+    it("splits polygons into triangles and loads the faces after them", async () => {
+        const mesh = await loadAsync({
+            faces: [
+                [0, 1, 2],
+                [0, 1, 2, 3],
+                [1, 2, 3],
+            ],
+        });
+
+        expect(Array.from(mesh.getIndices()!)).toEqual([2, 1, 0, 2, 1, 0, 3, 2, 0, 3, 2, 1]);
+    });
+
+    it("skips the other properties of the faces", async () => {
+        const mesh = await loadAsync({
+            faces: [
+                [0, 1, 2],
+                [1, 2, 3],
+            ],
+            faceAttributes: true,
+        });
+
+        expect(Array.from(mesh.getIndices()!)).toEqual([2, 1, 0, 3, 2, 1]);
+    });
+
+    it("reads the camera limits stored after the splats", async () => {
+        const mesh = (await loadAsync({
+            elements: [
+                { name: "safe_orbit_camera_elevation_min_max_radians", type: "float", values: [-0.5, 1.25] },
+                { name: "safe_orbit_camera_radius_min", type: "float", values: [0.75] },
+            ],
+        })) as GaussianSplattingMesh;
+
+        expect(mesh.safeOrbitCameraLimits).toEqual({ radiusMin: 0.75, elevationMinMax: [-0.5, 1.25] });
+    });
+
+    it("skips other elements, including those with lists", async () => {
+        const mesh = (await loadAsync({
+            elements: [
+                { name: "edge", type: "int", values: [0, 1] },
+                { name: "tristrips", type: "int", countType: "int", values: [0, 1, 2, -1] },
+                { name: "safe_orbit_camera_radius_min", type: "float", values: [0.75] },
+            ],
+        })) as GaussianSplattingMesh;
+
+        expect(mesh.safeOrbitCameraLimits).toEqual({ radiusMin: 0.75 });
+    });
+
+    it.each([
+        ["X", 0, "left", 0, [0, 0, Math.PI / 2], -1],
+        ["Y", 1, "right", 1, [0, 0, Math.PI], 1],
+        ["Z", 2, "left", 0, [-Math.PI / 2, Math.PI, 0], -1],
+    ])("orients the splats of a PLY with up axis %s (%i) and %s-handed chirality (%i)", async (_axis, upAxis, _hand, chirality, rotation, scalingY) => {
+        const mesh = await loadAsync({
+            elements: [
+                { name: "up_axis", type: "uchar", values: [upAxis] },
+                { name: "chirality", type: "uchar", values: [chirality] },
+            ],
+        });
+
+        expect(mesh.rotation.asArray()).toEqual(rotation);
+        expect(mesh.scaling.y).toBe(scalingY);
+    });
+
+    it.each(["ascii", "binary_big_endian"])("does not load a PLY with the format %s", async (format) => {
+        await expect(loadAsync({ format })).rejects.toThrow("Only binary little endian PLY files are supported.");
+    });
+
     it("does not load a PLY without end_header as raw splat data", async () => {
         const ply = new TextEncoder().encode("ply\nformat binary_little_endian 1.0\nelement vertex 1\n").buffer;
 
