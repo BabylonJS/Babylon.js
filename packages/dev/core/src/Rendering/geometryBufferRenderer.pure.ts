@@ -2038,6 +2038,12 @@ export class GeometryBufferRenderer {
             return true;
         };
 
+        const clearIntermediate = (subMeshes: SmartArray<SubMesh>): void => {
+            for (let index = 0; index < subMeshes.length; index++) {
+                subMeshes.data[index].getEffectiveMesh()._internalAbstractMeshDataInfo._isActiveIntermediate = false;
+            }
+        };
+
         this._multiRenderTarget.customRenderFunction = (
             opaqueSubMeshes: SmartArray<SubMesh>,
             alphaTestSubMeshes: SmartArray<SubMesh>,
@@ -2051,6 +2057,11 @@ export class GeometryBufferRenderer {
 
             if (this._linkedWithPrePass) {
                 if (!this._prePassRenderer.enabled) {
+                    // Nothing is rendered: the meshes are not active in this pass anymore
+                    clearIntermediate(depthOnlySubMeshes);
+                    clearIntermediate(opaqueSubMeshes);
+                    clearIntermediate(alphaTestSubMeshes);
+                    clearIntermediate(transparentSubMeshes);
                     return;
                 }
                 this._scene.getEngine().bindAttachments(this._attachmentsFromPrePass);
