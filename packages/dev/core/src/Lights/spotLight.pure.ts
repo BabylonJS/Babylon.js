@@ -68,11 +68,6 @@ export class SpotLight extends ShadowLight {
         }
 
         this._iesProfileTexture = value;
-        if (value) {
-            // The profile is a lookup table: anisotropic filtering, which WebGL1 applies to its implicit lookups, would spread a
-            // lookup at a pole over several texels and, through the wrap, into the other pole.
-            value.anisotropicFilteringLevel = 1;
-        }
         // The defines follow the texture: set, cleared, or replaced by one that is already loaded
         this._markMeshesAsLightDirty();
 
@@ -427,8 +422,7 @@ export class SpotLight extends ShadowLight {
         }
 
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
-            effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(this.direction, this._iesProfileTexture.getSize().width));
-            effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
+            this._bindIESProfileTexture(effect, lightIndex, this._iesProfileTexture, this.direction);
         }
         return this;
     }

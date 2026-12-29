@@ -6,6 +6,9 @@ import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { Light } from "./light";
 import { Axis } from "../Maths/math.axis";
 import { type DeepImmutable, type Nullable } from "core/types";
+import { type Effect } from "../Materials/effect";
+import { type BaseTexture } from "../Materials/Textures/baseTexture";
+import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { Constants } from "core/Engines/constants";
 /**
  * Interface describing all the common properties and methods a shadow light needs to implement.
@@ -262,6 +265,35 @@ export abstract class ShadowLight extends Light implements IShadowLight {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     public getShadowDirection(faceIndex?: number): Vector3 {
         return this.transformedDirection ? this.transformedDirection : this.direction;
+    }
+
+    /**
+     * @internal
+     * Binds the light's IES profile and its photometric frame to an effect.
+     * @param effect the effect to bind them to
+     * @param lightIndex the index of the light in the effect
+     * @param profile the profile texture, which is ready
+     * @param localNadir the vertical angle 0, in the space of the light
+     */
+    public _bindIESProfileTexture(effect: Effect, lightIndex: string, profile: BaseTexture, localNadir: DeepImmutable<Vector3>): void {
+        const samplerName = "iesLightTexture" + lightIndex;
+        effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(localNadir, profile.getSize().width));
+        effect.setTexture(samplerName, profile);
+
+        // WebGL1 samples the profile at the level of detail its derivatives give, so anisotropic filtering applies, and at a pole
+        // it spreads the lookup over several texels and, through the wrap, into the other pole. Bind the profile without it, for
+        // this binding only: wherever else the texture is bound, its own anisotropicFilteringLevel applies again. WebGL2 and
+        // WebGPU sample the profile at an explicit level of detail, which anisotropic filtering doesn't apply to.
+        const engine = this.getEngine() as ReturnType<ShadowLight["getEngine"]> & {
+            _getTextureTarget?(texture: InternalTexture): number;
+            _setAnisotropicLevel?(target: number, texture: InternalTexture, level: number): void;
+        };
+        const internalTexture = profile.getInternalTexture();
+        // The effect binds the sampler, so the profile is the texture bound on the channel the setting applies to
+        const bound = effect.getSamplers().indexOf(samplerName) !== -1;
+        if (!engine.isWebGPU && engine.version < 2 && bound && internalTexture && engine._getTextureTarget && engine._setAnisotropicLevel) {
+            engine._setAnisotropicLevel(engine._getTextureTarget(internalTexture), internalTexture, 1);
+        }
     }
 
     /**
