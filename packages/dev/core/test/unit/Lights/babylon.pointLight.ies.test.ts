@@ -9,6 +9,7 @@ import { type ShadowLight } from "core/Lights/shadowLight";
 import { SpotLight } from "core/Lights/spotLight";
 import { type Effect } from "core/Materials/effect";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type Matrix, Vector3 } from "core/Maths/math.vector";
@@ -62,7 +63,7 @@ describe("PointLight IES profile", () => {
     }
 
     function boundFrame(light: PointLight): Matrix {
-        const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
+        const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] };
         light.transferTexturesToEffect(effect as unknown as Effect, "0");
         expect(effect.setTexture).toHaveBeenCalledWith("iesLightTexture0", light.iesProfileTexture);
         expect(effect.setMatrix).toHaveBeenCalledTimes(1);
@@ -104,7 +105,7 @@ describe("PointLight IES profile", () => {
     it("binds the profile once it is loaded, with the vertical angle 0 straight down, oriented by the parent", () => {
         const light = new PointLight("point", Vector3.Zero(), scene);
         // Nothing to bind without a profile, or before it loads
-        const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
+        const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] };
         light.transferTexturesToEffect(effect as unknown as Effect, "0");
         light.iesProfileTexture = new Texture(null, scene);
         light.transferTexturesToEffect(effect as unknown as Effect, "0");
@@ -212,6 +213,33 @@ describe.each([
         vi.spyOn(result, "isReadyOrNotBlocking").mockReturnValue(ready);
         return result;
     }
+
+    it("keeps the anisotropic filtering of a texture shared with a material, and binds the profile without it on WebGL1 only", () => {
+        const light = createLight(scene);
+        const shared = texture(true);
+        shared.anisotropicFilteringLevel = 8;
+        const internalTexture = {} as InternalTexture;
+        vi.spyOn(shared, "getInternalTexture").mockReturnValue(internalTexture);
+        const material = new StandardMaterial("material", scene);
+        material.diffuseTexture = shared;
+        const setAnisotropicLevel = vi.spyOn(engine as unknown as { _setAnisotropicLevel: () => void }, "_setAnisotropicLevel").mockImplementation(() => {});
+        vi.spyOn(engine as unknown as { _getTextureTarget: () => number }, "_getTextureTarget").mockReturnValue(3553);
+        const version = vi.spyOn(engine, "version", "get");
+        const bind = () => light.transferTexturesToEffect({ setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] } as unknown as Effect, "0");
+
+        light.iesProfileTexture = shared;
+        expect(shared.anisotropicFilteringLevel, "after the assignment").toBe(8);
+        version.mockReturnValue(2);
+        bind();
+        expect(setAnisotropicLevel, "WebGL2 samples the profile at an explicit level of detail").not.toHaveBeenCalled();
+        version.mockReturnValue(1);
+        bind();
+        expect(setAnisotropicLevel).toHaveBeenCalledWith(3553, internalTexture, 1);
+        expect(shared.anisotropicFilteringLevel, "after a WebGL1 binding").toBe(8);
+
+        light.iesProfileTexture = null;
+        expect(shared.anisotropicFilteringLevel, "after the profile is cleared").toBe(8);
+    });
 
     it("keeps its children when disposed without recursing, and disposes the profile", () => {
         const light = createLight(scene);
