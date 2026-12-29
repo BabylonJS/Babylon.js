@@ -105,7 +105,7 @@ export class EXT_lights_ies implements IGLTFLoaderExtension {
                 const bufferView = ArrayItem.Get(`${context}/bufferView`, this._loader.gltf.bufferViews, light!.bufferView);
                 bufferData = await this._loader.loadBufferViewAsync(`/bufferViews/${bufferView.index}`, bufferView);
             }
-            babylonSpotLight!.iesProfileTexture = new Texture(
+            const iesProfileTexture = new Texture(
                 babylonSpotLight!.name + "_iesProfile",
                 this._loader.babylonScene,
                 true,
@@ -121,6 +121,10 @@ export class EXT_lights_ies implements IGLTFLoaderExtension {
                 undefined,
                 ".ies"
             );
+            // The loader owns this texture. WebGL1 without EXT_shader_texture_lod filters the profile's lookup anisotropically, which
+            // blurs its poles; every other lookup is at an explicit level of detail, which anisotropic filtering doesn't apply to.
+            iesProfileTexture.anisotropicFilteringLevel = 1;
+            babylonSpotLight!.iesProfileTexture = iesProfileTexture;
 
             return transformNode;
         });

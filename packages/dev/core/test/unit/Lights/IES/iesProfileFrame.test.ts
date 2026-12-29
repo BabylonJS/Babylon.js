@@ -12,6 +12,13 @@ import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Scene } from "core/scene";
 
+// Pre-load the shader modules that StandardMaterial and PBRMaterial import dynamically during effect creation. Without them, the
+// fire-and-forget import() may still be resolving when the test environment tears down.
+import "core/Shaders/default.fragment";
+import "core/Shaders/default.vertex";
+import "core/Shaders/pbr.fragment";
+import "core/Shaders/pbr.vertex";
+
 /**
  * Takes a world space direction to the photometric frame of an IES profile matrix, as the shaders do.
  * @param matrix the matrix

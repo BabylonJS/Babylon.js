@@ -68,4 +68,11 @@ describe("EXT_lights_ies", () => {
         expect(light.name).toBe("Photometric light");
         expect(light.iesProfileTexture?.name).toBe("Photometric light_iesProfile");
     });
+
+    it("creates the IES profile without anisotropic filtering, which WebGL1 without EXT_shader_texture_lod would apply at its poles", async () => {
+        await ImportMeshAsync(`data:${buildExtLightsIesGltf()}`, scene);
+
+        const light = scene.lights[0] as SpotLight;
+        expect(light.iesProfileTexture?.anisotropicFilteringLevel).toBe(1);
+    });
 });
