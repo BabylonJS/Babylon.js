@@ -23,6 +23,7 @@ import {
     EffectHasDefine,
     PrepareDefinesForLight,
     PrepareDefinesForLights,
+    _UsesIESLightTextureLod,
     PrepareUniformsAndSamplersForLight,
 } from "../../../materialHelper.functions";
 import { ShaderLanguage } from "../../../../Materials/shaderLanguage";
@@ -286,6 +287,7 @@ export class LightBlock extends NodeMaterialBlock {
                 defines.rebuild();
             }
         }
+        defines.setValue("IESLIGHTTEXTURELOD", _UsesIESLightTextureLod(scene.getEngine(), defines), true);
 
         if (this._fallbackViewDefine) {
             // The slots whose shadowsVertex the block emits: the cascaded shadow maps of their lights read the fallback view matrix
@@ -634,6 +636,8 @@ export class LightBlock extends NodeMaterialBlock {
         state._emitFunctionFromInclude("lightsFragmentFunctions", comments, {
             replaceStrings: [replaceString],
         });
+        // On WebGL1, the IES profiles are read with texture2DLodEXT where the extension is available
+        state._emitExtension("ieslod", "#extension GL_EXT_shader_texture_lod : enable", "defined(IESLIGHTTEXTURELOD)");
         // The LTC textures of area lights, which lightsFragmentFunctions declares and AreaLight.transferTexturesToEffect binds
         for (const sampler of ["areaLightsLTC1Sampler", "areaLightsLTC2Sampler"]) {
             if (state.samplers.indexOf(sampler) === -1) {

@@ -1130,12 +1130,39 @@ export function PrepareDefinesForLights(
     defines["SHADOWFLOAT"] =
         state.shadowEnabled && ((caps.textureFloatRender && caps.textureFloatLinearFiltering) || (caps.textureHalfFloatRender && caps.textureHalfFloatLinearFiltering));
     defines["LIGHTMAPEXCLUDED"] = state.lightmapMode;
+    // Only the materials whose shaders enable EXT_shader_texture_lod with it declare the define
+    if ("IESLIGHTTEXTURELOD" in defines) {
+        defines["IESLIGHTTEXTURELOD"] = _UsesIESLightTextureLod(scene.getEngine(), defines);
+    }
 
     if (state.needRebuild) {
         defines.rebuild();
     }
 
     return state.needNormals;
+}
+
+/**
+ * @internal
+ * Whether the shaders read the IES profiles of the lights with texture2DLodEXT from EXT_shader_texture_lod (IESLIGHTTEXTURELOD).
+ * WebGL1 otherwise reads a profile at the level of detail its derivatives give, which anisotropic filtering applies to: at a
+ * pole, the vertical angle changes fast across the screen, and the filter spreads the lookup into the other pole. WebGL2,
+ * WebGPU and Native always read the profiles at an explicit level of detail.
+ * @param engine the engine that renders
+ * @param defines the defines of the material, with its lights prepared
+ * @returns true on WebGL1 with EXT_shader_texture_lod, when a light of the material has an IES profile
+ */
+export function _UsesIESLightTextureLod(engine: AbstractEngine, defines: any): boolean {
+    if (engine.isWebGPU || engine.version > 1 || !engine.getCaps().textureLOD) {
+        return false;
+    }
+    for (const key in defines) {
+        const lightIndex = key.startsWith("IESLIGHTTEXTURE") ? key.slice("IESLIGHTTEXTURE".length) : "";
+        if (lightIndex !== "" && lightIndex !== "LOD" && defines[key] === true && defines["LIGHT" + lightIndex] === true) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -2126,6 +2153,7 @@ export function PrepareUniformsAndSamplersForLight(
     }
     if (iesLightTexture) {
         samplersList.push("iesLightTexture" + lightIndex);
+        uniformsList.push("iesLightMatrix" + lightIndex);
     }
     if (rectAreaLightTexture) {
         samplersList.push("rectAreaLightEmissionTexture" + lightIndex);
@@ -2173,6 +2201,7 @@ export function AddMissingUniformsAndSamplersOfLightKind(
     }
     if (iesLightTexture) {
         addIfMissing(samplersList, "iesLightTexture" + lightIndex);
+        addIfMissing(uniformsList, "iesLightMatrix" + lightIndex);
     }
     if (rectAreaLightTexture) {
         addIfMissing(samplersList, "rectAreaLightEmissionTexture" + lightIndex);
