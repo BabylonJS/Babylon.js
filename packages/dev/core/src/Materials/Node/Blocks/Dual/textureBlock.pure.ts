@@ -44,6 +44,9 @@ export class TextureBlock extends NodeMaterialBlock {
     private _mainUVDefineName: string;
     private _fragmentOnly: boolean;
     private _imageSource: Nullable<ImageSourceBlock | PrePassTextureBlock>;
+    // What the shaders of the last build use, kept for bind and isReady: they run for every draw, and finding it walks the graph
+    private _isBuiltMixed = false;
+    private _isBuiltWithPrePass = false;
 
     protected _texture: Nullable<Texture>;
 
@@ -102,10 +105,6 @@ export class TextureBlock extends NodeMaterialBlock {
             TextureBlock._DefaultTextureByEngine.set(engine, defaultTexture);
         }
         return defaultTexture;
-    }
-
-    private get _isSourcePrePass() {
-        return TextureBlock._IsPrePassTextureBlock(this._imageSource);
     }
 
     /**
@@ -463,7 +462,7 @@ export class TextureBlock extends NodeMaterialBlock {
      * @returns true if ready
      */
     public override isReady() {
-        if (this._isSourcePrePass) {
+        if (this._isBuiltWithPrePass) {
             return true;
         }
 
@@ -484,7 +483,7 @@ export class TextureBlock extends NodeMaterialBlock {
      * @param effect - the effect to bind to
      */
     public override bind(effect: Effect) {
-        if (this._isSourcePrePass) {
+        if (this._isBuiltWithPrePass) {
             effect.setFloat(this._textureInfoName, 1);
         }
 
@@ -497,7 +496,7 @@ export class TextureBlock extends NodeMaterialBlock {
             return;
         }
 
-        if (this._isMixed) {
+        if (this._isBuiltMixed) {
             effect.setFloat(this._textureInfoName, texture.level);
             effect.setMatrix(this._textureTransformName, texture.getTextureMatrix());
         }
@@ -677,6 +676,8 @@ export class TextureBlock extends NodeMaterialBlock {
         } else {
             this._imageSource = null;
         }
+        this._isBuiltMixed = this._isMixed;
+        this._isBuiltWithPrePass = TextureBlock._IsPrePassTextureBlock(this._imageSource);
 
         if (state.target === NodeMaterialBlockTargets.Vertex || this._fragmentOnly || state.target === NodeMaterialBlockTargets.Fragment) {
             this._tempTextureRead = state._getFreeVariableName("tempTextureRead");

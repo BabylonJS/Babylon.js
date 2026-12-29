@@ -4,6 +4,13 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { Effect } from "core/Materials/effect";
 import { ImageSourceBlock } from "core/Materials/Node/Blocks/Dual/imageSourceBlock";
 import { TextureBlock } from "core/Materials/Node/Blocks/Dual/textureBlock";
+import { FragCoordBlock } from "core/Materials/Node/Blocks/Fragment/fragCoordBlock";
+import { FragmentOutputBlock } from "core/Materials/Node/Blocks/Fragment/fragmentOutputBlock";
+import { InputBlock } from "core/Materials/Node/Blocks/Input/inputBlock";
+import { ScaleBlock } from "core/Materials/Node/Blocks/scaleBlock";
+import { TransformBlock } from "core/Materials/Node/Blocks/transformBlock";
+import { VertexOutputBlock } from "core/Materials/Node/Blocks/Vertex/vertexOutputBlock";
+import { NodeMaterialSystemValues } from "core/Materials/Node/Enums/nodeMaterialSystemValues";
 import { NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { NodeMaterialBuildState } from "core/Materials/Node/nodeMaterialBuildState";
 import { NodeMaterialBuildStateSharedData } from "core/Materials/Node/nodeMaterialBuildStateSharedData";
@@ -119,5 +126,71 @@ describe("TextureBlock", () => {
             scene.dispose();
             engine.dispose();
         }
+    });
+
+    it("binds what its last build wrote in the shaders, without walking the graph at each draw", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const material = new NodeMaterial("material", scene);
+        // the build ends once the blocks have loaded their shader code
+        const buildAsync = async () =>
+            await new Promise<void>((resolve) => {
+                material.onBuildObservable.addOnce(() => resolve());
+                material.build();
+            });
+        const position = new InputBlock("position").setAsAttribute("position");
+        const viewProjection = new InputBlock("viewProjection").setAsSystemValue(NodeMaterialSystemValues.ViewProjection);
+        const clipPosition = new TransformBlock("clipPosition");
+        position.output.connectTo(clipPosition.vector);
+        viewProjection.output.connectTo(clipPosition.transform);
+        const vertexOutput = new VertexOutputBlock("vertexOutput");
+        clipPosition.output.connectTo(vertexOutput.vector);
+
+        // the uv go through blocks of no particular shader
+        const uv = new InputBlock("uv").setAsAttribute("uv");
+        const scale = new InputBlock("scale");
+        scale.value = 2;
+        const scaled = new ScaleBlock("scaled");
+        uv.output.connectTo(scaled.input);
+        scale.output.connectTo(scaled.factor);
+        const block = new TextureBlock("texture");
+        block.texture = RawTexture.CreateRGBATexture(new Uint8Array(4), 1, 1, scene);
+        scaled.output.connectTo(block.uv);
+        const fragmentOutput = new FragmentOutputBlock("fragmentOutput");
+        block.rgb.connectTo(fragmentOutput.rgb);
+        material.addOutputNode(vertexOutput);
+        material.addOutputNode(fragmentOutput);
+        await buildAsync();
+
+        const effect = { getEngine: () => engine, setTexture: vi.fn(), setFloat: vi.fn(), setMatrix: vi.fn() };
+        const walk = vi.spyOn(block as any, "_isTiedToFragment");
+        block.bind(effect as unknown as Effect);
+        expect(effect.setTexture).toHaveBeenCalledTimes(1);
+        expect(effect.setMatrix).toHaveBeenCalledTimes(1);
+        expect(effect.setFloat).toHaveBeenCalledTimes(1);
+        expect(walk).not.toHaveBeenCalled();
+
+        // uv of the fragment shader only: the shaders have no matrix nor level once they are built again, and still do until then
+        const fragCoord = new FragCoordBlock("fragCoord");
+        uv.output.disconnectFrom(scaled.input);
+        fragCoord.xy.connectTo(scaled.input);
+        block.bind(effect as unknown as Effect);
+        expect(effect.setMatrix).toHaveBeenCalledTimes(2);
+
+        await buildAsync();
+        block.bind(effect as unknown as Effect);
+        expect(effect.setTexture).toHaveBeenCalledTimes(3);
+        expect(effect.setMatrix).toHaveBeenCalledTimes(2);
+        expect(effect.setFloat).toHaveBeenCalledTimes(2);
+
+        // and back
+        fragCoord.xy.disconnectFrom(scaled.input);
+        uv.output.connectTo(scaled.input);
+        await buildAsync();
+        block.bind(effect as unknown as Effect);
+        expect(effect.setMatrix).toHaveBeenCalledTimes(3);
+
+        scene.dispose();
+        engine.dispose();
     });
 });
