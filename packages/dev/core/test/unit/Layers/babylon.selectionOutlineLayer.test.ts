@@ -667,6 +667,8 @@ describe("SelectionOutlineLayer", () => {
             const observer = layer.onBeforeComposeObservable.add(() => {
                 engine.setAlphaMode(Constants.ALPHA_COMBINE);
                 engine.alphaState.setAlphaBlend(false, 0);
+                // An earlier multiple render target pass left target 1 blending, which compose does not draw to
+                engine.alphaState.setAlphaBlend(true, 1);
             });
             expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
             box.position.set(100, 0, 0);

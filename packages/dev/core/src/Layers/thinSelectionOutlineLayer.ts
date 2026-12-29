@@ -954,7 +954,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             // Native applies an equation to every target but caches it for one: every cached equation must be additive
             return modeKeepsDestination && engine._alphaEquation.every((equation) => equation === -1 || equation === Constants.ALPHA_EQUATION_ADD);
         }
-        if (!alphaState.alphaBlend) {
+        // Compose draws to a single target, which blends by target 0's state (alphaBlend is true if any target blends)
+        if (!alphaState._alphaBlend[0]) {
             // Unblended, pixels without outline would be overwritten
             return false;
         }
