@@ -414,10 +414,15 @@ describe("ThinNativeEngine", () => {
     });
 
     describe("command scope", () => {
-        const createEngineWithEncoder = () => {
+        const createEngineWithEncoder = (useReadTexture2 = false) => {
             const engine = Object.create(ThinNativeEngine.prototype) as ThinNativeEngine;
             const commands: number[] = [];
             const submissions: number[][] = [];
+            const readbackSubmissions: number[] = [];
+            const read = () => {
+                readbackSubmissions.push(submissions.length);
+                return Promise.resolve(new ArrayBuffer(4));
+            };
             vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
                 writeNativeData: (data: Uint32Array) => commands.push(...data),
                 writeFloat32: (value: number) => commands.push(value),
@@ -426,6 +431,8 @@ describe("ThinNativeEngine", () => {
                 Engine: class {
                     public static PROTOCOL_VERSION = -1;
                     public static COMMAND_SETSCISSOR = new Uint32Array([42]);
+                    public readTexture = read;
+                    public readTexture2 = useReadTexture2 ? read : undefined;
                     public setCommandDataStream() {}
                     public submitCommands() {
                         submissions.push(commands.splice(0));
@@ -439,7 +446,7 @@ describe("ThinNativeEngine", () => {
 
             const internals = engine as unknown as { _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void };
             expect(() => internals._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
-            return { engine, submissions };
+            return { engine, submissions, readbackSubmissions };
         };
 
         const createEngineWithScope = (onSubmit?: () => void) => {
@@ -481,6 +488,42 @@ describe("ThinNativeEngine", () => {
                 [42, 5, 6, 7, 8, 42, 0, 0, 0, 0],
                 [42, 9, 10, 11, 12],
             ]);
+        });
+
+        it.each([false, true])("orders a picking readback after the queued draws without closing the scene scope (readTexture2: %s)", async (useReadTexture2) => {
+            const { engine, submissions, readbackSubmissions } = createEngineWithEncoder(useReadTexture2);
+            const texture = { _hardwareTexture: { underlyingResource: {} } } as InternalTexture;
+            let result: Promise<ArrayBufferView>;
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    result = engine._readTexturePixels(texture, 1, 1, -1, 0, null, true);
+                    engine.disableScissor();
+                    expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+            scene.render();
+            await result!;
+            expect(readbackSubmissions).toEqual([1]);
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("respects the readback flush opt-out and avoids submitting again outside a scope", async () => {
+            const { engine, submissions, readbackSubmissions } = createEngineWithEncoder();
+            const texture = { _hardwareTexture: { underlyingResource: {} } } as InternalTexture;
+            engine.beginCommandScope();
+            engine.enableScissor(1, 2, 3, 4);
+            const unflushed = engine._readTexturePixels(texture, 1, 1, -1, 0, null, false);
+            const flushed = engine._readTexturePixels(texture, 1, 1);
+            engine.disableScissor();
+            engine.endCommandScope();
+            await Promise.all([unflushed, flushed, engine._readTexturePixels(texture, 1, 1)]);
+            expect(readbackSubmissions).toEqual([0, 1, 2]);
+            expect(submissions).toHaveLength(2);
         });
 
         it("rejects nested scopes, including scene renders, without ending the active scope", () => {
