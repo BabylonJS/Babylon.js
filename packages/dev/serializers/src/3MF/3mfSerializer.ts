@@ -117,9 +117,9 @@ export class ThreeMfSerializer extends AbstractThreeMfSerializer<Mesh | Instance
      *
      * Important: this method should not allocate huge intermediate data unless needed.
      * Submesh extraction does allocate new position/index arrays for each exported submesh.
-     * @param builder
-     * @param meshes
-     * @returns
+     * @param builder The builder the objects and the build items are added to
+     * @param meshes The meshes to export, instances are exported when exportInstances is set
+     * @returns The 3MF model
      */
     public override toModel(builder: ThreeMfModelBuilder, ...meshes: Array<Mesh | InstancedMesh>): I3mfModel {
         // avoid parasits..

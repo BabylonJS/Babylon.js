@@ -30,7 +30,7 @@ import {
 } from "./3mf.interfaces";
 
 /**
- *
+ * Transform of a component or a build item, the 12 numbers of a 3x4 matrix.
  */
 export class Matrix3d implements IMatrix3d {
     /**
@@ -41,8 +41,8 @@ export class Matrix3d implements IMatrix3d {
         return new Matrix3d([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
     /**
-     *
-     * @param values
+     * Creates a matrix.
+     * @param values The 12 numbers of the matrix, in the order they are written to the file
      */
     public constructor(public values: ST_Matrix3D) {}
 
@@ -56,7 +56,7 @@ export class Matrix3d implements IMatrix3d {
 }
 
 /**
- *
+ * Writes a matrix as the whitespace separated list of numbers used by the transform attributes.
  */
 export class MatrixFormatter implements IFormatter<Matrix3d> {
     /**
@@ -64,24 +64,33 @@ export class MatrixFormatter implements IFormatter<Matrix3d> {
      */
     _f: NumberFormatter;
 
+    /**
+     * Creates a formatter.
+     * @param o Options that define how the numbers are written
+     */
     public constructor(public o: IXmlSerializerFormatOptions) {
         this._f = new NumberFormatter(o);
     }
 
+    /**
+     * Formats a matrix.
+     * @param x The matrix to format
+     * @returns The numbers of the matrix, separated by spaces
+     */
     public toString(x: Matrix3d): string {
         return x.values.map((v) => this._f.toString(v)).join(" ");
     }
 }
 
 /**
- *
+ * Root element of the model part, \<model\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "model" })
 export class ThreeMfModel implements I3mfModel {
     // The children are written in the order of the properties below. They are initialized, so that the order doesn't depend on which one is set first.
 
     /**
-     *
+     * Metadata names defined by the 3MF core specification.
      */
     public static KnownMeta: Array<string> = ["Title", "Designer", "Description", "Copyright", "LicenseTerms", "Rating", "CreationDate", "ModificationDate", "Application"];
 
@@ -118,7 +127,7 @@ export class ThreeMfModel implements I3mfModel {
 }
 
 /**
- *
+ * Metadata entry, \<metadata\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "metadata" })
 export class ThreeMfMeta implements I3mfMetadata {
@@ -161,7 +170,7 @@ export class ThreeMfMeta implements I3mfMetadata {
 }
 
 /**
- *
+ * Group of metadata entries of an object or a build item, \<metadatagroup\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "metadatagroup" })
 export class ThreeMfMetadataGroup implements I3mfMetadataGroup {
@@ -172,7 +181,7 @@ export class ThreeMfMetadataGroup implements I3mfMetadataGroup {
 }
 
 /**
- *
+ * Resources that the build items and the components refer to, \<resources\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "resources" })
 export class ThreeMfResources implements I3mfResources {
@@ -187,7 +196,7 @@ export class ThreeMfResources implements I3mfResources {
 }
 
 /**
- *
+ * Object resource with the geometry of a mesh or a list of components, \<object\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "object" })
 export class ThreeMfObject implements I3mfObject {
@@ -250,7 +259,7 @@ export class ThreeMfObject implements I3mfObject {
 }
 
 /**
- *
+ * Geometry of an object, \<mesh\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "mesh" })
 export class ThreeMfMesh implements I3mfMesh {
@@ -270,7 +279,7 @@ export class ThreeMfMesh implements I3mfMesh {
 }
 
 /**
- *
+ * Vertices of a mesh, \<vertices\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "vertices" })
 export class ThreeMfVertices implements I3mfVertices {
@@ -281,7 +290,7 @@ export class ThreeMfVertices implements I3mfVertices {
 }
 
 /**
- *
+ * Vertex of a mesh, \<vertex\>. The coordinates are in the unit of the model.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "vertex" })
 export class ThreeMfVertex implements I3mfVertex {
@@ -311,7 +320,7 @@ export class ThreeMfVertex implements I3mfVertex {
 }
 
 /**
- *
+ * Triangles of a mesh, \<triangles\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "triangles" })
 export class ThreeMfTriangles implements I3mfTriangles {
@@ -322,7 +331,7 @@ export class ThreeMfTriangles implements I3mfTriangles {
 }
 
 /**
- *
+ * Triangle of a mesh, \<triangle\>. It refers to its vertices by their index.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "triangle" })
 export class ThreeMfTriangle implements I3mfTriangle {
@@ -376,7 +385,7 @@ export class ThreeMfTriangle implements I3mfTriangle {
 }
 
 /**
- *
+ * Components that a composite object consists of, \<components\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "components" })
 export class ThreeMfComponents implements I3mfComponents {
@@ -387,7 +396,7 @@ export class ThreeMfComponents implements I3mfComponents {
 }
 
 /**
- *
+ * Reference to another object inside of a composite object, \<component\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "component" })
 export class ThreeMfComponent implements I3mfComponent {
@@ -410,7 +419,7 @@ export class ThreeMfComponent implements I3mfComponent {
 }
 
 /**
- *
+ * Group of base materials, \<basematerials\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "basematerials" })
 export class ThreeMfBaseMaterials implements I3mfBaseMaterials {
@@ -431,7 +440,7 @@ export class ThreeMfBaseMaterials implements I3mfBaseMaterials {
 }
 
 /**
- *
+ * Base material with its name and display color, \<base\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "base" })
 export class ThreeMfBase implements I3mfBase {
@@ -454,7 +463,7 @@ export class ThreeMfBase implements I3mfBase {
 }
 
 /**
- *
+ * Objects to be produced, \<build\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "build" })
 export class ThreeMfBuild implements I3mfBuild {
@@ -465,7 +474,7 @@ export class ThreeMfBuild implements I3mfBuild {
 }
 
 /**
- *
+ * Object to be produced and its placement, \<item\>.
  */
 @XmlName({ ns: ThreeDimModelNamespace, name: "item" })
 export class ThreeMfItem implements I3mfItem {
