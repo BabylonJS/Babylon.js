@@ -3,7 +3,7 @@ import { type Scene } from "../scene";
 import { type Vector2, Vector3 } from "../Maths/math.vector.pure";
 import { Color4 } from "../Maths/math.color.pure";
 import { type IGetSetVerticesData, VertexData } from "../Meshes/mesh.vertexData";
-import { VertexBuffer, type Buffer } from "../Buffers/buffer.pure";
+import { VertexBuffer, type Buffer, type IWebGPUVertexStateCacheHolder } from "../Buffers/buffer.pure";
 import { SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type Effect } from "../Materials/effect";
@@ -62,6 +62,13 @@ export class Geometry implements IGetSetVerticesData {
     public _indices: IndicesArray;
     /** @internal */
     public _vertexBuffers: { [key: string]: VertexBuffer };
+    /** @internal */
+    public readonly _webgpuVertexStateCache: IWebGPUVertexStateCacheHolder = {
+        version: 1,
+        slot0: null,
+        slot1: null,
+        nextSlot: 0,
+    };
     private _isDisposed = false;
     private _extend: { minimum: Vector3; maximum: Vector3 } = {
         minimum: new Vector3(-Number.MAX_VALUE, -Number.MAX_VALUE, -Number.MAX_VALUE),
@@ -448,7 +455,14 @@ export class Geometry implements IGetSetVerticesData {
         }
 
         if (indexToBind != this._indexBuffer || (!this._vertexArrayObjects && !overrideVertexArrayObjects)) {
-            this._engine.bindBuffers(vbs, indexToBind, effect, overrideVertexBuffers);
+            this._engine._currentBoundVertexBuffers = vbs;
+            this._engine._currentBoundVertexStateCache = this._webgpuVertexStateCache;
+            try {
+                this._engine.bindBuffers(vbs, indexToBind, effect, overrideVertexBuffers);
+            } finally {
+                this._engine._currentBoundVertexBuffers = null;
+                this._engine._currentBoundVertexStateCache = null;
+            }
             return;
         }
 
@@ -851,6 +865,9 @@ export class Geometry implements IGetSetVerticesData {
     }
 
     private _invalidateVertexBuffers(): void {
+        this._webgpuVertexStateCache.version++;
+        this._webgpuVertexStateCache.slot0 = null;
+        this._webgpuVertexStateCache.slot1 = null;
         if (!this._engine.isWebGPU) {
             return;
         }
@@ -1051,10 +1068,15 @@ export class Geometry implements IGetSetVerticesData {
 
         this._disposeVertexArrayObjects();
 
-        for (const kind in this._vertexBuffers) {
-            this._vertexBuffers[kind].dispose();
+        const vertexBuffers = this._vertexBuffers;
+        for (const kind in vertexBuffers) {
+            vertexBuffers[kind].dispose();
         }
         this._vertexBuffers = {};
+        this._webgpuVertexStateCache.version++;
+        this._webgpuVertexStateCache.slot0 = null;
+        this._webgpuVertexStateCache.slot1 = null;
+        this._engine._releaseVertexStateCache?.(this._webgpuVertexStateCache, vertexBuffers);
         this._totalVertices = 0;
 
         if (this._indexBuffer) {
