@@ -512,6 +512,15 @@ describe("SelectionOutlineLayer", () => {
             expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
         });
 
+        it("should bound the pass from the layer's alpha mode on an engine that does not track the blend state", async () => {
+            const { layer } = await createSelectedBox(2);
+            // Babylon Native sends blend commands without updating alphaState: it reads as blending off, with no factors
+            vi.spyOn(engine.alphaState, "alphaBlend", "get").mockReturnValue(false);
+            engine.alphaState._blendFunctionParameters.fill(null);
+            engine.alphaState._blendEquationParameters.fill(null);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+        });
+
         it("should draw the outline over the whole screen when the blend equation set for compose is not additive", async () => {
             const { layer } = await createSelectedBox(2);
             expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);

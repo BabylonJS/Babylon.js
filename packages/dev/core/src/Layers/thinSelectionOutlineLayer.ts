@@ -150,13 +150,31 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     /**
      * Whether a mask texture with these options can hold this layer's mask
      * @param samples the sample count of the texture
-     * @param _format the format of the texture
+     * @param format the format of the texture
      * @returns false if the texture would corrupt the mask the outline method needs
      * @internal
      */
-    public _isMaskTextureCompatible(samples: number, _format: number): boolean {
-        // The antialiased outline reads exact selection ids, which a multisample resolve averages
-        return !(this._isAntialiased && samples > 1);
+    public _isMaskTextureCompatible(samples: number, format: number): boolean {
+        if (!this._isAntialiased) {
+            return true;
+        }
+        // The antialiased outline reads exact selection ids, which a multisample resolve averages, and the depth in the green
+        // channel to decide which of two touching selections is in front
+        return samples === 1 && ThinSelectionOutlineLayer._HasGreenChannel(format);
+    }
+
+    /**
+     * Gets a mask texture format that can hold this layer's mask
+     * @param format the format asked for
+     * @returns the format asked for if it can hold the mask, otherwise one that can
+     * @internal
+     */
+    public _getCompatibleMaskTextureFormat(format: number): number {
+        return this._isMaskTextureCompatible(1, format) ? format : Constants.TEXTUREFORMAT_RG;
+    }
+
+    private static _HasGreenChannel(format: number): boolean {
+        return format === Constants.TEXTUREFORMAT_RG || format === Constants.TEXTUREFORMAT_RGB || format === Constants.TEXTUREFORMAT_RGBA;
     }
 
     /** @internal */
@@ -782,37 +800,19 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     }
 
     /**
-     * Whether a fragment with zero alpha leaves the destination unchanged with the blend state set for compose. Pixels without
-     * outline output the outline color with zero alpha, so only then can the pass leave them out.
-     * @returns true if the source is weighted by its alpha (or zero) and the destination kept, with an additive equation
+     * Whether a fragment with zero alpha leaves the destination unchanged when compose blends it. Pixels without outline
+     * output the outline color with zero alpha, so only then can the pass leave them out. It is decided from the alpha
+     * mode the layer composes with and the blend equation the engine was last asked for (which an onBeforeComposeObservable
+     * callback may change), not from the engine's blend state, which not every engine tracks (Babylon Native does not).
+     * @returns true for an alpha mode that weights the source by its alpha and keeps the destination, with an additive equation
      */
     private _isZeroAlphaNoOp(): boolean {
-        const engine = this._engine;
-        const alphaState = engine.alphaState;
-        if (engine.getAlphaMode() === Constants.ALPHA_DISABLE || !alphaState.alphaBlend) {
+        const mode = this._options.alphaBlendingMode;
+        if (mode !== Constants.ALPHA_COMBINE && mode !== Constants.ALPHA_ADD) {
             return false;
         }
-
-        const isAdd = (equation: Nullable<number> | undefined) => equation === null || equation === undefined || equation === Constants.GL_ALPHA_EQUATION_ADD;
-        const rgbEquation = alphaState._blendEquationParameters[0];
-        const alphaEquation = alphaState._blendEquationParameters[1];
-        if (!isAdd(rgbEquation) || !isAdd(alphaEquation)) {
-            return false;
-        }
-        // ThinNativeEngine tracks blend equations in _alphaEquation without populating alphaState._blendEquationParameters
-        if ((rgbEquation === null || rgbEquation === undefined) && engine._alphaEquation[0] !== -1 && engine._alphaEquation[0] !== Constants.ALPHA_EQUATION_ADD) {
-            return false;
-        }
-
-        const zeroWithSourceAlpha = (factor: Nullable<number> | undefined) => factor === 0 || factor === Constants.GL_ALPHA_FUNCTION_SRC_ALPHA;
-        const oneWithSourceAlpha = (factor: Nullable<number> | undefined) => factor === 1 || factor === Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA;
-        const [sourceRGB, destinationRGB, , destinationAlpha] = alphaState._blendFunctionParameters;
-        if (sourceRGB === null || sourceRGB === undefined) {
-            // An engine that does not record the blend factors (the null engine): the alpha modes that weight by source alpha
-            const mode = engine.getAlphaMode();
-            return mode === Constants.ALPHA_COMBINE || mode === Constants.ALPHA_ADD;
-        }
-        return zeroWithSourceAlpha(sourceRGB) && oneWithSourceAlpha(destinationRGB) && oneWithSourceAlpha(destinationAlpha);
+        const equation = this._engine._alphaEquation[0];
+        return equation === -1 || equation === Constants.ALPHA_EQUATION_ADD;
     }
 
     /**
