@@ -33,6 +33,13 @@ import { type ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 // FFlate access
 declare const fflate: any;
 
+interface IPlyElement {
+    name: string;
+    count: number;
+    /** Type is the type of the values. Lists also have the type of the value count that precedes them. */
+    properties: { name: string; type: string; countType?: string }[];
+}
+
 /**
  * Applies antialiased-training settings to a material, ignoring a null or non-Gaussian-splatting one
  * (e.g. a caller-supplied mesh with a custom material).
@@ -555,6 +562,113 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
     }
 
     /**
+     * Lists the elements of a PLY header. Their data follows the header in the same order.
+     * @param header the text of the header
+     * @returns the elements with their properties
+     */
+    private static _ParsePlyElements(header: string): IPlyElement[] {
+        const elements: IPlyElement[] = [];
+        for (const line of header.split("\n")) {
+            const words = line.split(" ");
+            if (words[0] === "element") {
+                elements.push({ name: words[1], count: parseInt(words[2]), properties: [] });
+            } else if (words[0] === "property") {
+                // "property <type> <name>" or "property list <count type> <type> <name>"
+                const [name, type, countType] = words[1] === "list" ? [words[4], words[3], words[2]] : [words[2], words[1]];
+                elements[elements.length - 1]?.properties.push({ name, type, countType });
+                if (!GaussianSplattingMesh._PlyTypeSizes[type]) {
+                    Logger.Warn(`Unsupported property type: ${type}.`);
+                }
+            }
+        }
+        return elements;
+    }
+
+    private static _ReadPlyValue(view: DataView, type: string, offset: number): number {
+        switch (type) {
+            case "char":
+            case "int8":
+                return view.getInt8(offset);
+            case "uchar":
+            case "uint8":
+                return view.getUint8(offset);
+            case "short":
+            case "int16":
+                return view.getInt16(offset, true);
+            case "ushort":
+            case "uint16":
+                return view.getUint16(offset, true);
+            case "int":
+            case "int32":
+                return view.getInt32(offset, true);
+            case "uint":
+            case "uint32":
+                return view.getUint32(offset, true);
+            case "double":
+            case "float64":
+                return view.getFloat64(offset, true);
+            default:
+                return view.getFloat32(offset, true);
+        }
+    }
+
+    /**
+     * Reads the faces of a PLY mesh, and the camera limits and orientation that some tools store after the splats.
+     * @param view the data after the header
+     * @param elements the elements of the header
+     * @returns the vertex indices of the triangles, and the metadata
+     */
+    private static _ReadPlyFacesAndMetadata(view: DataView, elements: IPlyElement[]): { faces: number[]; metaData: Partial<IParsedSplat> } {
+        const sizes = GaussianSplattingMesh._PlyTypeSizes;
+        const faces: number[] = [];
+        const metaData: Partial<IParsedSplat> = {};
+        let offset = 0;
+
+        for (const { name, count, properties } of elements) {
+            // Lists have to be read one by one to know their length
+            if (properties.some(({ countType }) => countType)) {
+                const corners = name === "face" && properties.find((property) => property.name === "vertex_indices" || property.name === "vertex_index");
+                for (let row = 0; row < count; row++) {
+                    for (const property of properties) {
+                        const { type, countType } = property;
+                        let valueCount = 1;
+                        if (countType) {
+                            valueCount = SPLATFileLoader._ReadPlyValue(view, countType, offset);
+                            offset += sizes[countType];
+                        }
+                        if (property === corners) {
+                            // Split polygons into a fan of triangles around their first corner
+                            const readCorner = (corner: number) => SPLATFileLoader._ReadPlyValue(view, type, offset + corner * sizes[type]);
+                            for (let corner = 2; corner < valueCount; corner++) {
+                                faces.push(readCorner(corner), readCorner(corner - 1), readCorner(0)); // change face winding
+                            }
+                        }
+                        offset += valueCount * sizes[type];
+                    }
+                }
+                continue;
+            }
+
+            if (count && properties.length) {
+                const { type } = properties[0];
+                const readValue = (index = 0) => SPLATFileLoader._ReadPlyValue(view, type, offset + index * sizes[type]);
+                if (name === "safe_orbit_camera_elevation_min_max_radians") {
+                    metaData.safeOrbitCameraElevationMinMax = [readValue(0), readValue(1)];
+                } else if (name === "safe_orbit_camera_radius_min") {
+                    metaData.safeOrbitCameraRadiusMin = readValue();
+                } else if (name === "up_axis") {
+                    metaData.upAxis = readValue() === 0 ? "X" : readValue() === 1 ? "Y" : "Z";
+                } else if (name === "chirality") {
+                    metaData.chirality = readValue() === 0 ? "LeftHanded" : "RightHanded";
+                }
+            }
+            offset += count * properties.reduce((length, { type }) => length + sizes[type], 0);
+        }
+
+        return { faces, metaData };
+    }
+
+    /**
      * Code from https://github.com/dylanebert/gsplat.js/blob/main/src/loaders/PLYLoader.ts Under MIT license
      * Converts a .ply data array buffer to splat
      * if data array buffer is not ply, returns the original buffer
@@ -570,119 +684,20 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
             });
         }
         const { header, dataOffset } = plyHeader;
-
-        const vertexCount = parseInt(/element vertex (\d+)\n/.exec(header)![1]);
-        const faceElement = /element face (\d+)\n/.exec(header);
-        let faceCount = 0;
-        if (faceElement) {
-            faceCount = parseInt(faceElement[1]);
-        }
-        const chunkElement = /element chunk (\d+)\n/.exec(header);
-        let chunkCount = 0;
-        if (chunkElement) {
-            chunkCount = parseInt(chunkElement[1]);
+        if (/^format (ascii|binary_big_endian) /m.test(header)) {
+            throw new Error("Only binary little endian PLY files are supported.");
         }
 
-        let rowVertexOffset = 0;
-        let rowChunkOffset = 0;
-        const offsets = GaussianSplattingMesh._PlyTypeSizes;
-
-        type PlyProperty = {
-            name: string;
-            type: string;
-            offset: number;
-        };
-
-        const ElementMode: Record<string, number> = {
-            Vertex: 0,
-            Chunk: 1,
-            SH: 2,
-            Float_Tuple: 3,
-            Float: 4,
-            Uchar: 5,
-        };
-
-        let chunkMode = ElementMode.Chunk;
-        const vertexProperties: PlyProperty[] = [];
-        const chunkProperties: PlyProperty[] = [];
-        const filtered = header.split("\n");
-        const metaData: Partial<IParsedSplat> = {};
-        for (const prop of filtered) {
-            if (prop.startsWith("property ")) {
-                const [, type, name] = prop.split(" ");
-
-                if (chunkMode == ElementMode.Chunk) {
-                    chunkProperties.push({ name, type, offset: rowChunkOffset });
-                    rowChunkOffset += offsets[type];
-                } else if (chunkMode == ElementMode.Vertex) {
-                    vertexProperties.push({ name, type, offset: rowVertexOffset });
-                    rowVertexOffset += offsets[type];
-                } else if (chunkMode == ElementMode.SH) {
-                    vertexProperties.push({ name, type, offset: rowVertexOffset });
-                } else if (chunkMode == ElementMode.Float_Tuple) {
-                    const view = new DataView(data, rowChunkOffset, offsets.float * 2);
-                    metaData.safeOrbitCameraElevationMinMax = [view.getFloat32(0, true), view.getFloat32(4, true)];
-                } else if (chunkMode == ElementMode.Float) {
-                    const view = new DataView(data, rowChunkOffset, offsets.float);
-                    metaData.safeOrbitCameraRadiusMin = view.getFloat32(0, true);
-                } else if (chunkMode == ElementMode.Uchar) {
-                    const view = new DataView(data, rowChunkOffset, offsets.uchar);
-                    if (name == "up_axis") {
-                        metaData.upAxis = view.getUint8(0) == 0 ? "X" : view.getUint8(0) == 1 ? "Y" : "Z";
-                    } else if (name == "chirality") {
-                        metaData.chirality = view.getUint8(0) == 0 ? "LeftHanded" : "RightHanded";
-                    }
-                }
-
-                if (!offsets[type]) {
-                    Logger.Warn(`Unsupported property type: ${type}.`);
-                }
-            } else if (prop.startsWith("element ")) {
-                const [, type] = prop.split(" ");
-                if (type == "chunk") {
-                    chunkMode = ElementMode.Chunk;
-                } else if (type == "vertex") {
-                    chunkMode = ElementMode.Vertex;
-                } else if (type == "sh") {
-                    chunkMode = ElementMode.SH;
-                } else if (type == "safe_orbit_camera_elevation_min_max_radians") {
-                    chunkMode = ElementMode.Float_Tuple;
-                } else if (type == "safe_orbit_camera_radius_min") {
-                    chunkMode = ElementMode.Float;
-                } else if (type == "up_axis" || type == "chirality") {
-                    chunkMode = ElementMode.Uchar;
-                }
-            }
-        }
-
-        const rowVertexLength = rowVertexOffset;
-        const rowChunkLength = rowChunkOffset;
+        const elements = SPLATFileLoader._ParsePlyElements(header);
 
         // The core converter validates the chunk and vertex counts before either reader processes the records.
         // eslint-disable-next-line github/no-then
         return (GaussianSplattingMesh.ConvertPLYWithSHToSplatAsync(data) as any).then(async (splatsData: any) => {
-            const dataView = new DataView(data, dataOffset);
-            let offset = rowChunkLength * chunkCount + rowVertexLength * vertexCount;
-            // faces
-            const faces: number[] = [];
-            if (faceCount) {
-                for (let i = 0; i < faceCount; i++) {
-                    const faceVertexCount = dataView.getUint8(offset);
-                    if (faceVertexCount != 3) {
-                        continue; // only support triangles
-                    }
-                    offset += 1;
-
-                    for (let j = 0; j < faceVertexCount; j++) {
-                        const vertexIndex = dataView.getUint32(offset + (2 - j) * 4, true); // change face winding
-                        faces.push(vertexIndex);
-                    }
-                    offset += 12;
-                }
-            }
+            const { faces, metaData } = SPLATFileLoader._ReadPlyFacesAndMetadata(new DataView(data, dataOffset), elements);
+            const vertexProperties = elements.find((element) => element.name === "vertex")!.properties;
 
             // early exit for chunked/quantized ply
-            if (chunkCount) {
+            if (elements.some((element) => element.name === "chunk" && element.count)) {
                 return await new Promise((resolve) => {
                     resolve({
                         mode: Mode.Splat,
@@ -712,7 +727,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                 }
             }
             const hasMandatoryProperties = propertyCount == splatProperties.length && propertyColorCount >= 3;
-            const currentMode = faceCount ? Mode.Mesh : hasMandatoryProperties ? Mode.Splat : Mode.PointCloud;
+            const currentMode = elements.some((element) => element.name === "face" && element.count) ? Mode.Mesh : hasMandatoryProperties ? Mode.Splat : Mode.PointCloud;
             // parsed ready ready to be used as a splat
             return await new Promise((resolve) => {
                 resolve({
