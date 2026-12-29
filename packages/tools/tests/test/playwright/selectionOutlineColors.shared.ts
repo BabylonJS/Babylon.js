@@ -3,7 +3,7 @@ import { getGlobalConfig, evaluateInitEngine, evaluateDisposeEngine } from "@too
 import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 /** The pixels the outline around one disc covers completely (red 1), and the lowest and highest green among them. */
-type OutlineColorRange = { count: number; green: [number, number] };
+type OutlineColorRange = { count: number; green: [number, number]; centerGreen: number };
 
 /** The outline colors around each disc, in one layer setup. */
 type ColorCase = {
@@ -20,6 +20,8 @@ export type SelectionOutlineColorResults = {
     cases: ColorCase[];
     /** The float mask case again, after outlineColors[1] changes. */
     recolored: ColorCase;
+    /** With ALPHA_ONEONE, where pixels without outline still add their color: by method, around each disc. */
+    additive: ColorCase[];
     gpuErrors: string[];
 };
 
@@ -102,7 +104,8 @@ export const renderSelectionOutlineColorsAsync = async (page: Page, engineName: 
                     const pixels = new Uint8Array(data.buffer, data.byteOffset, width * height * 4);
                     // The pixels around each disc that the outline covers completely: the only ones with full red
                     return discCenterX.map((discX) => {
-                        const range: OutlineColorRange = { count: 0, green: [1, 0] };
+                        const centerOffset = (Math.floor(centerY) * width + discX) * 4;
+                        const range: OutlineColorRange = { count: 0, green: [1, 0], centerGreen: pixels[centerOffset + 1] / 255 };
                         const reach = radius + thickness + 2;
                         for (let y = Math.floor(centerY - reach); y <= Math.ceil(centerY + reach); ++y) {
                             for (let x = discX - reach; x <= discX + reach; ++x) {
@@ -199,7 +202,16 @@ export const renderSelectionOutlineColorsAsync = async (page: Page, engineName: 
                     }
                 }
 
-                return { colorIndices, cases, recolored, gpuErrors };
+                // An additive blend mode adds the color of every pixel of the pass, outline or not: a pixel inside a disc adds
+                // the color of its own selection
+                const additive: ColorCase[] = [];
+                for (const method of methods) {
+                    const { scene, layer } = createScene({ alphaBlendingMode: B.Constants.ALPHA_ONEONE }, false, method.outlineMethod, thickness);
+                    additive.push({ name: "additive blending" + method.name, discs: await renderAndReadAsync(scene, layer) });
+                    scene.dispose();
+                }
+
+                return { colorIndices, cases, recolored, additive, gpuErrors };
             },
             { colorIndices: ColorIndices, selectionsBefore: SelectionsBefore }
         );
@@ -238,4 +250,12 @@ export const expectSelectionOutlineColors = (results: SelectionOutlineColorResul
     }
     expect(results.recolored.unsupported, "the recolored case runs with the float mask").toBe(results.cases[0].unsupported ? "Not run" : undefined);
     expectCase(results.recolored, { ...expectedGreen, 1: 0.25 });
+
+    // Inside each disc, where the outline has no coverage, additive blending shows the color of the disc's own selection on
+    // the black disc
+    for (const additiveCase of results.additive) {
+        results.colorIndices.forEach((colorIndex, i) => {
+            expect(additiveCase.discs[i].centerGreen, `${additiveCase.name}, green inside the disc of color index ${colorIndex}`).toBeCloseTo(expectedGreen[colorIndex], 1);
+        });
+    }
 };

@@ -935,13 +935,44 @@ describe("SelectionOutlineLayer", () => {
             expect(thin._selectionColorIndices).toEqual([]);
         });
 
-        it("should look the outline color up only for pixels with outline", async () => {
+        it("should look the outline color up only for pixels that show it", async () => {
             await import("core/Shaders/selectionOutline.fragment");
             await import("core/ShadersWGSL/selectionOutline.fragment");
             // The lookup reads four more mask texels; most pixels of the pass have no outline, and keep the default color
+            // unless the blend state of compose lets them change the destination
             for (const fragment of [ShaderStore.ShadersStore["selectionOutlinePixelShader"], ShaderStore.ShadersStoreWGSL["selectionOutlinePixelShader"]]) {
                 expect(fragment.split("outlineColorChannel(colorUV)")).toHaveLength(2);
-                expect(fragment).toMatch(/if\s*\(finalOutlineMask\s*>\s*0\.0\)\s*\{[^}]*outlineColorChannel\(colorUV\)/);
+                expect(fragment).toMatch(/if\s*\(finalOutlineMask\s*>\s*0\.0\s*\|\|\s*(uniforms\.)?outlineColorEveryPixel\s*>\s*0\.0\)\s*\{[^}]*outlineColorChannel\(colorUV\)/);
+            }
+        });
+
+        it("should look the outline color up for every pixel when pixels without outline change the destination", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            for (const [alphaBlendingMode, everyPixel] of [
+                [Constants.ALPHA_COMBINE, 0],
+                [Constants.ALPHA_ADD, 0],
+                [Constants.ALPHA_ONEONE, 1],
+                [Constants.ALPHA_PREMULTIPLIED, 1],
+                [Constants.ALPHA_DISABLE, 1],
+            ]) {
+                const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false, alphaBlendingMode });
+                layer.addSelection(box, 1);
+                expect(getMergeEffectOptions(layer).uniformsNames).toContain("outlineColorEveryPixel");
+                // Compose sets the layer's alpha mode before drawing
+                engine.setAlphaMode(alphaBlendingMode);
+                const floats: Record<string, number> = {};
+                const effect = {
+                    setTexture: vi.fn(),
+                    setFloat: (name: string, value: number) => (floats[name] = value),
+                    setFloat2: vi.fn(),
+                    setFloat4: vi.fn(),
+                    setColor3: vi.fn(),
+                    setFloatArray4: vi.fn(),
+                } as unknown as Effect;
+                vi.spyOn(engine, "drawElementsType").mockImplementation(() => {});
+                getThin(layer)._internalCompose(effect, 0);
+                expect(floats["outlineColorEveryPixel"], `alpha mode ${alphaBlendingMode}`).toBe(everyPixel);
+                layer.dispose();
             }
         });
 

@@ -11,6 +11,8 @@ varying vec2 vUV;
 uniform vec2 screenSize;
 #ifdef OUTLINELAYER_COLORS
 uniform vec4 outlineColors[OUTLINELAYER_MAX_COLORS];
+// 1 when pixels without outline still change the destination with the blend state of compose, so they need their color too
+uniform float outlineColorEveryPixel;
 #else
 uniform vec3 outlineColor;
 #endif
@@ -384,10 +386,10 @@ void main(void) {
 #endif
 
 #ifdef OUTLINELAYER_COLORS
-    // Only pixels with outline look their color up: the mask pass stores the color index in the blue channel, as
+    // Only pixels that show their color look it up: the mask pass stores the color index in the blue channel, as
     // colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
     vec3 outlineColor = outlineColors[0].rgb;
-    if (finalOutlineMask > 0.0) {
+    if (finalOutlineMask > 0.0 || outlineColorEveryPixel > 0.0) {
         float colorIndex = floor(outlineColorChannel(colorUV) * float(OUTLINELAYER_MAX_COLORS - 1) + 0.5);
         for (int i = 1; i < OUTLINELAYER_MAX_COLORS; ++i) {
             if (float(i) == colorIndex) {

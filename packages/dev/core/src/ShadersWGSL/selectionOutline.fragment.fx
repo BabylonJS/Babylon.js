@@ -13,6 +13,8 @@ varying vUV: vec2f;
 uniform screenSize: vec2f;
 #ifdef OUTLINELAYER_COLORS
 uniform outlineColors: array<vec4f, OUTLINELAYER_MAX_COLORS>;
+// 1 when pixels without outline still change the destination with the blend state of compose, so they need their color too
+uniform outlineColorEveryPixel: f32;
 #else
 uniform outlineColor: vec3f;
 #endif
@@ -389,10 +391,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #endif
 
 #ifdef OUTLINELAYER_COLORS
-    // Only pixels with outline look their color up: the mask pass stores the color index in the blue channel, as
+    // Only pixels that show their color look it up: the mask pass stores the color index in the blue channel, as
     // colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
     var outlineColor: vec3f = uniforms.outlineColors[0].rgb;
-    if (finalOutlineMask > 0.0) {
+    if (finalOutlineMask > 0.0 || uniforms.outlineColorEveryPixel > 0.0) {
         let colorIndex: i32 = i32(floor(outlineColorChannel(colorUV) * f32(OUTLINELAYER_MAX_COLORS - 1) + 0.5));
         outlineColor = uniforms.outlineColors[clamp(colorIndex, 0, OUTLINELAYER_MAX_COLORS - 1)].rgb;
     }

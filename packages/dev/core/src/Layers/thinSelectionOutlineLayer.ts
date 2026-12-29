@@ -602,7 +602,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     /** @internal */
     public override _createMergeEffect(): Effect {
         const defines: string[] = [];
-        const uniformsNames = ["screenSize", this._usesOutlineColors ? "outlineColors" : "outlineColor", "outlineThickness"];
+        const uniformsNames = this._usesOutlineColors
+            ? ["screenSize", "outlineColors", "outlineColorEveryPixel", "outlineThickness"]
+            : ["screenSize", "outlineColor", "outlineThickness"];
         const samplers = ["maskSampler"];
 
         if (this._usesOutlineColors) {
@@ -909,6 +911,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 colorsData[i * 4 + 3] = 1;
             }
             effect.setFloatArray4("outlineColors", colorsData);
+            // Pixels without outline output their color with zero alpha: unless that leaves the destination unchanged,
+            // they need the color of their selection too
+            effect.setFloat("outlineColorEveryPixel", this._isZeroAlphaNoOp() ? 0 : 1);
         } else {
             effect.setColor3("outlineColor", this.outlineColor);
         }
