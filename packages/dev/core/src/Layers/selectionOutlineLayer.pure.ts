@@ -17,6 +17,7 @@ import { RegisterDepthRendererSceneComponent } from "../Rendering/depthRendererS
 import { type Color3 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
 import { RegisterClass } from "../Misc/typeStore";
+import { Logger } from "../Misc/logger";
 
 /**
  * Selection outline layer options. This helps customizing the behaviour
@@ -118,10 +119,36 @@ export class SelectionOutlineLayer extends EffectLayer {
     }
 
     public set outlineMethod(value: number) {
+        const maskFormat = this._mainTexture ? this._getMainTextureFormat() : undefined;
         this._thinEffectLayer.outlineMethod = value;
         this._options.outlineMethod = value;
-        if (this._mainTexture) {
+        this._warnIfMaskFormatReplaced();
+        if (!this._mainTexture) {
+            return;
+        }
+        if (this._getMainTextureFormat() !== maskFormat) {
+            // The mask texture is created with its format: create it again
+            this._recreateTextureAndPostProcesses();
+        } else {
             this._mainTexture.samples = this._getMaskSamples();
+        }
+    }
+
+    /**
+     * Gets the format of the mask texture: the antialiased outline keeps each selection's depth in the green channel, so
+     * a format without one is replaced by TEXTUREFORMAT_RG.
+     * @returns the texture format the mask is created with
+     */
+    protected override _getMainTextureFormat(): number {
+        return this._thinEffectLayer._getCompatibleMaskTextureFormat(super._getMainTextureFormat());
+    }
+
+    private _warnIfMaskFormatReplaced(): void {
+        const requested = this._options.mainTextureFormat;
+        if (this._thinEffectLayer._getCompatibleMaskTextureFormat(requested) !== requested) {
+            Logger.Warn(
+                `SelectionOutlineLayer "${this.name}": mainTextureFormat ${requested} has no green channel for the depth this outline method needs; using TEXTUREFORMAT_RG.`
+            );
         }
     }
 
@@ -171,6 +198,7 @@ export class SelectionOutlineLayer extends EffectLayer {
         }
 
         // Initialize the layer
+        this._warnIfMaskFormatReplaced();
         this._init(this._options);
 
         // Do not render as long as no meshes have been added
