@@ -285,7 +285,8 @@ export function RegisterThinInstanceMesh(): void {
                 this.thinInstanceRefreshBoundingInfo(false);
             }
         } else {
-            this._thinInstanceDataStorage.matrixDataVersion++;
+            // Picking sees staged CPU writes, but velocity history must only advance on upload.
+            this._thinInstanceDataStorage.pickingMatrixVersion = -1;
             this._thinInstanceDataStorage.markPickingMatrixRangeDirty(index, index + 1);
         }
 
@@ -349,7 +350,13 @@ export function RegisterThinInstanceMesh(): void {
             this._thinInstanceDataStorage.matrixBufferSize = buffer ? buffer.length : 32 * stride;
             this._thinInstanceDataStorage.matrixData = buffer;
             this._thinInstanceDataStorage.matrixDataVersion++;
-            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
+            if (!buffer || buffer.length < previousMatrixBufferSize) {
+                this._thinInstanceDataStorage.resetPickingCache();
+            } else {
+                // Detach the old buffers immediately, but reuse the sphere arrays for streaming replacements.
+                this._thinInstanceDataStorage.pickingMatrixRef = null;
+                this._thinInstanceDataStorage.pickingDataBufferRef = null;
+            }
             this._thinInstanceDataStorage.worldMatrices = null;
 
             if (buffer !== null) {

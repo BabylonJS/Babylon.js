@@ -595,6 +595,39 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             camera.dispose();
         });
 
+        it("keeps staged thin instance transforms out of velocity history until upload", () => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const held = TrackBuffers();
+            mesh.thinInstanceAdd(Matrix.Translation(1, 0, 0));
+            const storage = mesh._thinInstanceDataStorage;
+            const effect = recordingEffect();
+            const draws: number[][] = [];
+            vi.spyOn(mesh, "_bind").mockImplementation(() => mesh);
+            vi.spyOn(mesh, "_draw").mockImplementation(() => {
+                draws.push([held.get(storage.previousMatrixBuffer!.getBuffer()!)![12], held.get(storage.matrixBuffer!.getBuffer()!)![12]]);
+                return mesh;
+            });
+            const drawFrame = (previous: number, current: number) => {
+                engine.beginFrame();
+                mesh._renderWithThinInstances(mesh.subMeshes[0], 0, effect, engine);
+                mesh._renderWithThinInstances(mesh.subMeshes[0], 0, effect, engine);
+                engine.endFrame();
+                expect(draws.splice(0)).toEqual([
+                    [previous, current],
+                    [previous, current],
+                ]);
+            };
+
+            drawFrame(1, 1);
+            mesh.thinInstanceSetMatrixAt(0, Matrix.Translation(5, 0, 0), false);
+            drawFrame(1, 1);
+            drawFrame(1, 1);
+            mesh.thinInstanceBufferUpdated("matrix");
+            drawFrame(1, 5);
+            drawFrame(5, 5);
+        });
+
         // Automatic -> explicit previousMatrix (with movement) -> automatic, and matrix removal -> new matrix list
         it("invalidates stale automatic thin instance snapshots across explicit previousMatrix and matrix removal transitions", () => {
             engine.getCaps().instancedArrays = true;
