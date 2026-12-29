@@ -139,6 +139,26 @@ export function _ReleaseSharedPipeline(pipeline: IPipelineContext): boolean {
     return false;
 }
 
+/**
+ * Gets the text of an error for the effect diagnostic
+ * @internal
+ */
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export function _GetErrorText(error: any): string {
+    const stack = error?.stack;
+    if (typeof stack !== "string" || !stack) {
+        return error?.message ?? String(error);
+    }
+    let message: unknown;
+    try {
+        message = error.message;
+    } catch {
+        // A getter can throw: the stack is enough
+    }
+    // Chrome starts the stack with the message, but Safari and Firefox only put the frames in it
+    return typeof message !== "string" || stack.includes(message) ? stack : `${message}\n${stack}`;
+}
+
 /** @internal */
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export function _ProcessShaderCode(
@@ -327,7 +347,7 @@ function LoadShader(
     // The loader also reports an exception thrown by the success callback as a failed request (with the status of the
     // successful response): the processing of the loaded code is kept apart, so that its error is not blamed on this file
     let loaded = false;
-    // Reports a thrown Error as is when the text the effect diagnostic reads from it (its stack, else its message) is a
+    // Reports a thrown Error as is when the text the effect diagnostic reads from it (see _GetErrorText) is a
     // nonempty string, keeping its type and cause; that text is read once and passed along, so the diagnostic does not read
     // it again (a getter could give another value or throw). Builds an error from a message, or from any other thrown value
     // with its message converted to a string; a fixed message is used if that message is empty (an empty message would read
@@ -339,7 +359,7 @@ function LoadShader(
         let keep = false;
         try {
             if (value instanceof Error) {
-                text = typeof value.stack == "string" ? value.stack : value.message;
+                text = _GetErrorText(value);
                 keep = typeof text == "string" && !!text;
             }
             if (!keep) {

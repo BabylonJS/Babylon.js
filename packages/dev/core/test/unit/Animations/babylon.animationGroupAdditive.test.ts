@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Animation, AnimationGroup } from "core/Animations";
+import { Animation, AnimationEvent, AnimationGroup } from "core/Animations";
 import { NullEngine } from "core/Engines";
 import { Vector3 } from "core/Maths";
 import { TransformNode } from "core/Meshes";
@@ -36,6 +36,24 @@ describe("AnimationGroup.MakeAnimationAdditive", () => {
         expect(cloned.name).toBe("walk_additive");
         expect(group.name).toBe("walk");
         expect(cloned.isAdditive).toBe(true);
+    });
+
+    it("fires the events of the source animations on the clone", () => {
+        const anim = new Animation("anim", "position.x", 60, Animation.ANIMATIONTYPE_FLOAT);
+        anim.setKeys([
+            { frame: 0, value: 0 },
+            { frame: 60, value: 1 },
+        ]);
+        const frames: number[] = [];
+        anim.addEvent(new AnimationEvent(30, (frame) => frames.push(frame)));
+        const group = new AnimationGroup("walk", scene);
+        group.addTargetedAnimation(anim, new TransformNode("node", scene));
+
+        AnimationGroup.MakeAnimationAdditive(group, 0, undefined, true).start(false);
+        scene._animate(0);
+        expect(frames).toHaveLength(0);
+        scene._animate(1000);
+        expect(frames).toHaveLength(1);
     });
 
     it.each([

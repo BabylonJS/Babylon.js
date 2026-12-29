@@ -1,5 +1,5 @@
 import { KhronosTextureContainer } from "../../../Misc/khronosTextureContainer";
-import { KhronosTextureContainer2 } from "../../../Misc/khronosTextureContainer2";
+import { type IKTX2RawData, KhronosTextureContainer2 } from "../../../Misc/khronosTextureContainer2";
 import { type Nullable } from "../../../types";
 import { type InternalTexture } from "../../../Materials/Textures/internalTexture";
 import { type IInternalTextureLoader } from "./internalTextureLoader";
@@ -102,6 +102,31 @@ export class _KTXTextureLoader implements IInternalTextureLoader {
                 ktx.isInvalid
             );
         } else if (KhronosTextureContainer2.IsValid(data)) {
+            let rawData: Nullable<IKTX2RawData>;
+            try {
+                rawData = KhronosTextureContainer2._ReadRawData(data, texture, 1);
+            } catch (error) {
+                Logger.Warn(`Failed to load KTX2 texture data: ${error.message}`);
+                callback(0, 0, false, false, () => {}, true);
+                return;
+            }
+            if (rawData) {
+                // the levels are uploaded as stored, without the decoder
+                const raw = rawData;
+                if (options) {
+                    // what the decoder reports of the data it decodes, with no transcoder
+                    options.transcodedFormat = raw.format.internalFormat;
+                    options.isInGammaSpace = raw.format.srgb;
+                    options.hasAlpha = raw.format.hasAlpha;
+                    options.transcoderName = "none";
+                }
+                if (raw.samplingMode !== null) {
+                    texture.samplingMode = raw.samplingMode;
+                }
+                callback(raw.width, raw.height, raw.levels.length > 1, true, () => KhronosTextureContainer2._UploadRawData(texture, raw), false);
+                return;
+            }
+
             const ktx2 = new KhronosTextureContainer2(texture.getEngine());
             // eslint-disable-next-line github/no-then
             ktx2._uploadAsync(data, texture, options, ownsData).then(

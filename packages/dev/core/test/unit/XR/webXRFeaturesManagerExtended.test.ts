@@ -744,6 +744,45 @@ describe("WebXRFeaturesManager – extended", () => {
             expect(result.requiredFeatures).toBeUndefined();
             expect(result.optionalFeatures).toBeUndefined();
         });
+
+        it("requests WebXRLayers as optional on WebGPU when XRGPUBinding is supported unless explicitly required, while keeping it required on WebGL", async () => {
+            const mockLayers = createMockFeature({ xrNativeFeatureName: "layers" });
+            WebXRFeaturesManager.AddWebXRFeature(WebXRFeatureName.LAYERS, createMockFeatureConstructor(mockLayers), 1, true);
+            featuresManager.enableFeature(WebXRFeatureName.LAYERS, 1, undefined, false, true);
+
+            const prevBinding = (globalThis as any).XRGPUBinding;
+            const prevSubImage = (globalThis as any).XRGPUSubImage;
+            const binding = vi.fn();
+            binding.prototype.createProjectionLayer = vi.fn();
+            binding.prototype.getViewSubImage = vi.fn();
+            binding.prototype.getPreferredColorFormat = vi.fn();
+            const subImage = vi.fn();
+            subImage.prototype.getViewDescriptor = vi.fn();
+            (globalThis as any).XRGPUBinding = binding;
+            (globalThis as any).XRGPUSubImage = subImage;
+
+            try {
+                // WebGL engine keeps default required=true in requiredFeatures
+                const webglInit = await featuresManager._extendXRSessionInitObject({});
+                expect(webglInit.requiredFeatures).toEqual(["layers"]);
+                expect(webglInit.optionalFeatures).toBeUndefined();
+
+                // WebGPU engine with XRGPUBinding puts "layers" into optionalFeatures by default
+                (engine as any)._isWebGPU = true;
+                const webgpuDefaultInit = await featuresManager._extendXRSessionInitObject({});
+                expect(webgpuDefaultInit.requiredFeatures).toBeUndefined();
+                expect(webgpuDefaultInit.optionalFeatures).toEqual(["layers"]);
+
+                // Explicit caller requiredFeatures: ["layers"] stays in requiredFeatures without duplicating into optionalFeatures
+                const webgpuExplicitInit = await featuresManager._extendXRSessionInitObject({ requiredFeatures: ["layers"] });
+                expect(webgpuExplicitInit.requiredFeatures).toEqual(["layers"]);
+                expect(webgpuExplicitInit.optionalFeatures).toBeUndefined();
+            } finally {
+                (engine as any)._isWebGPU = false;
+                (globalThis as any).XRGPUBinding = prevBinding;
+                (globalThis as any).XRGPUSubImage = prevSubImage;
+            }
+        });
     });
 
     describe("WebXRFeatureName constants", () => {

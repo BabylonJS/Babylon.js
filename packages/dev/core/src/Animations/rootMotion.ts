@@ -1033,7 +1033,7 @@ export class RootMotionClip implements IDisposable {
         group.to = this._sourceGroup.to;
         if (cloneAnimations) {
             for (const targetedAnimation of group.targetedAnimations) {
-                targetedAnimation.animation = CloneAnimation(targetedAnimation.animation, true);
+                targetedAnimation.animation = targetedAnimation.animation.clone(true);
             }
         }
         const root = this._rootNode;
@@ -1174,7 +1174,7 @@ export class RootMotionClip implements IDisposable {
 
         // A rewritten channel replaces the source's in the in-place group; the source animation is not touched.
         const replace = (source: Animation, kind: "position" | "rotationQuaternion" | "rotation"): void => {
-            const animation = CloneAnimation(source);
+            const animation = source.clone();
             animation.setKeys(inPlaceKeys(source.getKeys(), kind), true);
             // By animation and target both: the same animation may drive other nodes earlier in the group.
             const index = this._sourceGroup.targetedAnimations.findIndex((targetedAnimation) => targetedAnimation.animation === source && targetedAnimation.target === root);
@@ -1929,24 +1929,6 @@ class SceneRootMotion {
             this._controllers[i]._update(animated);
         }
     }
-}
-
-/**
- * Clones an animation as {@link Animation.clone} does, keeping the easing function and events with it.
- * @param source defines the animation to clone
- * @param cloneKeys defines whether the keys and their values are cloned too, rather than shared until replaced
- * @returns the clone
- */
-function CloneAnimation(source: Animation, cloneKeys = false): Animation {
-    const animation = source.clone(cloneKeys);
-    const easingFunction = source.getEasingFunction();
-    if (easingFunction) {
-        animation.setEasingFunction(easingFunction);
-    }
-    for (const event of source.getEvents()) {
-        animation.addEvent(event);
-    }
-    return animation;
 }
 
 function IsJoint(node: Node): node is TransformNode {

@@ -11,7 +11,7 @@ import { type EffectFallbacks } from "../Materials/effectFallbacks";
 import { Constants } from "./constants";
 // eslint-disable-next-line @typescript-eslint/naming-convention
 import * as WebGPUConstants from "./WebGPU/webgpuConstants";
-import { VertexBuffer } from "../Buffers/buffer.pure";
+import { type IWebGPUVertexStateCacheHolder, VertexBuffer } from "../Buffers/buffer.pure";
 import { GetBlobBufferSource } from "../Buffers/bufferUtils";
 import { type IOfflineProvider } from "../Offline/IOfflineProvider";
 import { type IWebGPURenderPipelineStageDescriptor, WebGPUPipelineContext } from "./WebGPU/webgpuPipelineContext";
@@ -2411,6 +2411,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             etc1: null,
             etc2: (this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TextureCompressionETC2) >= 0 ? true : undefined) as any,
             bptc: this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TextureCompressionBC) >= 0 ? true : undefined,
+            rgtc: this._deviceEnabledExtensions.indexOf(WebGPUConstants.FeatureName.TextureCompressionBC) >= 0 ? true : undefined,
             maxAnisotropy: 16, // Most implementations support maxAnisotropy values in range between 1 and 16, inclusive. The used value of maxAnisotropy will be clamped to the maximum value that the platform supports.
             uintIndices: true,
             fragmentDepthSupported: true,
@@ -2891,6 +2892,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         //this._currentEffect = null; // can't reset _currentEffect, else some crashes can occur (for eg in ProceduralTexture which calls bindFrameBuffer (which calls wipeCaches) after having called enableEffect and before drawing into the texture)
         // _forceEnableEffect = true assumes the role of _currentEffect = null
         this._forceEnableEffect = true;
+        this._currentVertexBuffers = {};
         this._currentIndexBuffer = null;
         this._currentOverrideVertexBuffers = null;
         this._cacheRenderPipeline.setBuffers(null, null, null);
@@ -3905,10 +3907,25 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         _effect: Effect,
         overrideVertexBuffers?: { [kind: string]: Nullable<VertexBuffer> }
     ): void {
+        const vertexStateCache = !overrideVertexBuffers && this._currentBoundVertexBuffers === vertexBuffers ? this._currentBoundVertexStateCache : null;
+        this._currentBoundVertexBuffers = null;
+        this._currentBoundVertexStateCache = null;
         this._currentVertexBuffers = vertexBuffers;
         this._currentIndexBuffer = indexBuffer;
         this._currentOverrideVertexBuffers = overrideVertexBuffers ?? null;
-        this._cacheRenderPipeline.setBuffers(this._currentVertexBuffers, this._currentIndexBuffer, this._currentOverrideVertexBuffers);
+        this._cacheRenderPipeline.setBuffers(this._currentVertexBuffers, this._currentIndexBuffer, this._currentOverrideVertexBuffers, vertexStateCache);
+    }
+
+    /**
+     * @internal
+     */
+    public override _releaseVertexStateCache(vertexStateCache: IWebGPUVertexStateCacheHolder, vertexBuffers?: { [key: string]: Nullable<VertexBuffer> }): void {
+        if (vertexBuffers && this._currentVertexBuffers === vertexBuffers) {
+            this._currentVertexBuffers = {};
+            this._currentIndexBuffer = null;
+            this._currentOverrideVertexBuffers = null;
+        }
+        this._cacheRenderPipeline?.releaseVertexStateCache(vertexStateCache, vertexBuffers);
     }
 
     /**
@@ -7209,6 +7226,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         const bindGroups = this._cacheBindGroups.getBindGroups(webgpuPipelineContext, drawContext, this._currentMaterialContext);
+        if (!bindGroups) {
+            // An external texture can't be imported: its video has no frame, for example
+            if (this._snapshotRendering.record) {
+                bundleList.numDrawCalls--;
+            }
+            return;
+        }
 
         // only a draw announced by _keepInheritedState is recorded
         if (this._recordedDrawContext) {

@@ -34,6 +34,7 @@ import { type IStencilStateProperties, type IStencilState } from "../States/ISte
 import { type DrawWrapper } from "../Materials/drawWrapper";
 import { type IDrawContext } from "./IDrawContext";
 import { type VertexBuffer } from "../Meshes/buffer";
+import { type IWebGPUVertexStateCacheHolder } from "../Buffers/buffer.pure";
 import { type IAudioEngine } from "../Audio/Interfaces/IAudioEngine";
 import { type WebRequest } from "core/Misc/webRequest";
 import { type PerformanceMonitor } from "core/Misc/performanceMonitor";
@@ -285,6 +286,10 @@ export abstract class AbstractEngine {
     protected _cachedIndexBuffer: Nullable<DataBuffer>;
     /** @internal */
     protected _cachedEffectForVertexBuffers: Nullable<Effect>;
+    /** @internal */
+    public _currentBoundVertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }> = null;
+    /** @internal */
+    public _currentBoundVertexStateCache: Nullable<IWebGPUVertexStateCacheHolder> = null;
     /** @internal */
     public _currentRenderTarget: Nullable<RenderTargetWrapper> = null;
     /** @internal */
@@ -2112,7 +2117,8 @@ export abstract class AbstractEngine {
                                     done();
                                     return false;
                                 },
-                                samplingMode
+                                // the loader can change it to one the device supports for the format of the data
+                                texture.samplingMode
                             );
                         }
                     },
@@ -2670,6 +2676,11 @@ export abstract class AbstractEngine {
      * @internal
      */
     public abstract _releaseBuffer(buffer: DataBuffer): boolean;
+
+    /**
+     * @internal
+     */
+    public _releaseVertexStateCache(_vertexStateCache: IWebGPUVertexStateCacheHolder, _vertexBuffers?: { [key: string]: Nullable<VertexBuffer> }): void {}
 
     /**
      * Create a dynamic uniform buffer

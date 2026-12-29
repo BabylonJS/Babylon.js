@@ -327,6 +327,17 @@ export class Animation {
     }
 
     /**
+     * Keeps the events of a range of frames only, and moves them like the keys of a clipped animation, which starts at frame 0
+     * @internal
+     */
+    public _clipEvents(from: number, to: number): void {
+        this._events = this._events.filter((event) => event.frame >= from && event.frame <= to);
+        for (const event of this._events) {
+            event.frame -= from;
+        }
+    }
+
+    /**
      * Creates an animation range
      * @param name Name of the animation range
      * @param from Starting frame of the animation range
@@ -817,7 +828,7 @@ export class Animation {
     }
 
     /**
-     * Makes a copy of the animation, with the same easing function
+     * Makes a copy of the animation, with the same easing function and events
      * @param cloneKeys Whether to clone the keys or not (default is false, so the keys are not cloned). Note that the key array itself is always cloned (that is, a new array is created),
      *  but the individual keys inside the array are only cloned if this parameter is true.
      * @returns Cloned animation
@@ -843,6 +854,8 @@ export class Animation {
                 clone._ranges[name] = range.clone();
             }
         }
+
+        clone._events = this._events.map((event) => event._clone());
 
         return clone;
     }
@@ -1279,6 +1292,7 @@ export function AnimationMakeAnimationAdditive(
 
     if (clippedKeys) {
         animation.setKeys(clippedKeys, true);
+        animation._clipEvents(from, to);
     }
 
     return animation;

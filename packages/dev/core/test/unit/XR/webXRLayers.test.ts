@@ -1294,5 +1294,43 @@ describe("WebXRLayers", () => {
             expect((wrapper as WebXRFallbackLayerWrapper).texture.getClassName()).toBe("VideoTexture");
             expect(playSpy).not.toHaveBeenCalled();
         });
+
+        it("attaches on WebGPU when XRGPUBinding is supported even if session.enabledFeatures omits 'layers', while still requiring 'layers' on WebGL", async () => {
+            setEnvironment(false, true);
+            const projectionLayer = { textureWidth: 1920, textureHeight: 1824 };
+            const createProjectionLayer = vi.fn(() => projectionLayer);
+            const bindingCtor = vi.fn().mockImplementation(function () {
+                return {
+                    createProjectionLayer,
+                    getViewSubImage: vi.fn(),
+                    getPreferredColorFormat: vi.fn(() => "bgra8unorm"),
+                };
+            }) as unknown as LayerBindingConstructor;
+            bindingCtor.prototype.createProjectionLayer = createProjectionLayer;
+            bindingCtor.prototype.getViewSubImage = vi.fn();
+            bindingCtor.prototype.getPreferredColorFormat = vi.fn(() => "bgra8unorm");
+            testGlobals.XRGPUBinding = bindingCtor;
+            (engine as any)._device = {};
+            (engine as any)._options = { xrCompatible: true };
+
+            const updateRenderState = initializeSession();
+            (sessionManager.session as any).enabledFeatures = ["viewer", "local"];
+
+            const gpuFeature = new WebXRLayers(sessionManager);
+            expect(gpuFeature.attach()).toBe(true);
+            expect(gpuFeature.attached).toBe(true);
+            expect(gpuFeature.xrNativeFeatureName).toBe("layers");
+            expect(createProjectionLayer).toHaveBeenCalledOnce();
+            expect(updateRenderState).toHaveBeenCalledWith(expect.objectContaining({ layers: [projectionLayer] }));
+            gpuFeature.dispose();
+
+            // WebGL still strictly requires "layers" in session.enabledFeatures
+            setEnvironment(false, false);
+            installWebGLBinding();
+            (engine as any)._gl = {};
+            const glFeature = new WebXRLayers(sessionManager);
+            expect(glFeature.attach()).toBe(false);
+            expect(glFeature.attached).toBe(false);
+        });
     });
 });

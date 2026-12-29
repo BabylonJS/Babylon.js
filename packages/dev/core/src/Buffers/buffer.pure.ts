@@ -9,10 +9,54 @@ import { Constants } from "../Engines/constants";
 import { EnumerateFloatValues, GetFloatData, GetTypeByteLength } from "./bufferUtils";
 import { RegisterEngineDynamicBuffer } from "../Engines/Extensions/engine.dynamicBuffer.pure";
 
+/** @internal */
+export interface IWebGPUGeometryVertexStateCache {
+    /** @internal */
+    effectId: number;
+    /** @internal */
+    geometryVersion: number;
+    /** @internal */
+    maxStride: number;
+    /** @internal */
+    emptyVertexBuffer: VertexBuffer;
+    /** @internal */
+    hasMissingBuffer: boolean;
+    /** @internal */
+    watchedBuffers: Buffer[];
+    /** @internal */
+    watchedBufferVersions: Int32Array;
+    /** @internal */
+    watchedBufferCount: number;
+    /** @internal */
+    mergedBuffers: VertexBuffer[];
+    /** @internal */
+    stateWords: Int32Array;
+    /** @internal */
+    stateWordCount: number;
+}
+
+/** @internal */
+export interface IWebGPUVertexStateCacheHolder {
+    /** @internal */
+    version: number;
+    /** @internal */
+    slot0: Nullable<IWebGPUGeometryVertexStateCache>;
+    /** @internal */
+    slot1: Nullable<IWebGPUGeometryVertexStateCache>;
+    /** @internal */
+    nextSlot: number;
+}
+
 /**
  * Class used to store data that will be store in GPU memory
  */
 export class Buffer {
+    /**
+     * Monotonic version bumped whenever this Buffer (or a VertexBuffer backed by it) mutates its GPU resource or pipeline layout state.
+     * @internal
+     */
+    public _stateVersion = 1;
+
     private _engine: AbstractEngine;
     private _buffer: Nullable<DataBuffer>;
     /** @internal */
@@ -183,6 +227,7 @@ export class Buffer {
             } else {
                 this._buffer = this._engine.createVertexBuffer(data, undefined, this._label);
             }
+            this._stateVersion++;
         } else if (this._updatable) {
             // update buffer
             this._engine.updateDynamicVertexBuffer(this._buffer, data);
@@ -204,12 +249,15 @@ export class Buffer {
                 } else {
                     this._buffer = this._engine.createVertexBuffer(this._buffer.capacity, undefined, this._label);
                 }
+                this._stateVersion++;
                 return;
             }
             Logger.Warn(`Missing data for buffer "${this._label}" ${this._buffer ? "(uniqueId: " + this._buffer.uniqueId + ")" : ""}. Buffer reconstruction failed.`);
             this._buffer = null;
+            this._stateVersion++;
         } else {
             this._buffer = null;
+            this._stateVersion++;
             this.create(this._data);
         }
     }
@@ -284,6 +332,7 @@ export class Buffer {
             this._isDisposed = true;
             this._data = null;
             this._buffer = null;
+            this._stateVersion++;
         }
     }
 }
@@ -637,6 +686,9 @@ export class VertexBuffer {
             ((this._instanced ? 1 : 0) << 6) +
             /* keep 5 bits free */
             (this.byteStride << 12);
+        if (this._buffer) {
+            this._buffer._stateVersion++;
+        }
     }
 
     /** @internal */

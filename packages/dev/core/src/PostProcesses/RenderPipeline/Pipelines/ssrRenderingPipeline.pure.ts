@@ -672,8 +672,13 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
      */
     public removeCamera(camera: Camera): void {
         const index = this._camerasToBeAttached.indexOf(camera);
-        this._camerasToBeAttached.splice(index, 1);
-        this._buildPipeline();
+        if (index !== -1) {
+            this._camerasToBeAttached.splice(index, 1);
+            this._buildPipeline();
+        } else if (this._cameras.indexOf(camera) !== -1) {
+            // Attached by the pipeline manager only: a build would also detach the other cameras it attached
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, camera);
+        }
     }
 
     /**
@@ -682,14 +687,15 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
      */
     public override dispose(disableGeometryBufferRenderer: boolean = false): void {
         this._disposeDepthRenderer();
-        this._disposeSSRPostProcess();
-        this._disposeBlurPostProcesses();
+        const camera = this._cameras[0];
+        this._detachCameras(this._cameras.slice());
+        this._ssrPostProcess?.dispose(camera);
+        this._ssrPostProcess = null;
+        this._disposeBlurPostProcesses(camera);
 
         if (disableGeometryBufferRenderer) {
             this._scene.disableGeometryBufferRenderer();
         }
-
-        this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
@@ -747,7 +753,10 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
 
         this._disposeDepthRenderer();
         if (this._cameras !== null) {
-            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+            const previousCamera = this._cameras[0];
+            this._detachCameras(this._cameras.slice());
+            // The old blur passes are shared and must be released even when the new camera list is empty.
+            this._disposeBlurPostProcesses(previousCamera);
             // get back cameras to be used to reattach pipeline
             this._cameras = this._camerasToBeAttached.slice();
             if (this._cameras.length > 0) {
@@ -795,8 +804,6 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
                 true
             )
         );
-
-        this._disposeBlurPostProcesses();
 
         if (this._useBlur()) {
             this._createBlurAndCombinerPostProcesses();
@@ -862,28 +869,14 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         }
     }
 
-    private _disposeBlurPostProcesses(): void {
-        for (let i = 0; i < this._cameras.length; i++) {
-            const camera = this._cameras[i];
-
-            this._blurPostProcessX?.dispose(camera);
-            this._blurPostProcessY?.dispose(camera);
-            this._blurCombinerPostProcess?.dispose(camera);
-        }
+    private _disposeBlurPostProcesses(camera?: Camera): void {
+        this._blurPostProcessX?.dispose(camera);
+        this._blurPostProcessY?.dispose(camera);
+        this._blurCombinerPostProcess?.dispose(camera);
 
         this._blurPostProcessX = null;
         this._blurPostProcessY = null;
         this._blurCombinerPostProcess = null;
-    }
-
-    private _disposeSSRPostProcess(): void {
-        for (let i = 0; i < this._cameras.length; i++) {
-            const camera = this._cameras[i];
-
-            this._ssrPostProcess?.dispose(camera);
-        }
-
-        this._ssrPostProcess = null;
     }
 
     private _createSSRPostProcess(): void {
