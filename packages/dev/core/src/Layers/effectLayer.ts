@@ -472,6 +472,23 @@ export abstract class EffectLayer {
     }
 
     /**
+     * Gets the format of the main texture.
+     * @returns the texture format the main texture is created with
+     */
+    protected _getMainTextureFormat(): number {
+        return this._effectLayerOptions.mainTextureFormat;
+    }
+
+    /**
+     * Recreates the main texture and the post processes, for a new size or format.
+     */
+    protected _recreateTextureAndPostProcesses(): void {
+        this._disposeTextureAndPostProcesses();
+        this._createMainTexture();
+        this._createTextureAndPostProcesses();
+    }
+
+    /**
      * Creates the main texture for the effect layer.
      */
     protected _createMainTexture(): void {
@@ -484,7 +501,7 @@ export abstract class EffectLayer {
             this._scene,
             {
                 type: this._effectLayerOptions.mainTextureType,
-                format: this._effectLayerOptions.mainTextureFormat,
+                format: this._getMainTextureFormat(),
                 samplingMode: Texture.TRILINEAR_SAMPLINGMODE,
                 generateStencilBuffer: this._effectLayerOptions.generateStencilBuffer,
                 existingObjectRenderer: this._thinEffectLayer.objectRenderer,
@@ -563,9 +580,7 @@ export abstract class EffectLayer {
         ) {
             // Recreate RTT and post processes on size change.
             this.onSizeChangedObservable.notifyObservers(this);
-            this._disposeTextureAndPostProcesses();
-            this._createMainTexture();
-            this._createTextureAndPostProcesses();
+            this._recreateTextureAndPostProcesses();
             this._mainTextureCreatedSize.width = this._mainTextureDesiredSize.width;
             this._mainTextureCreatedSize.height = this._mainTextureDesiredSize.height;
         }

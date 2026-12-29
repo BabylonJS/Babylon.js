@@ -1,7 +1,7 @@
 // Attributes
 attribute position: vec2f;
 
-#ifdef EMISSIVE
+#if defined(EMISSIVE) || defined(MERGE_BOUNDS)
 // Uniforms
 uniform mergeBounds: vec4f;
 #endif
@@ -17,7 +17,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 
 #define CUSTOM_VERTEX_MAIN_BEGIN
 
-#ifdef EMISSIVE
+#if defined(EMISSIVE) || defined(MERGE_BOUNDS)
 	let ndcPos: vec2f = vertexInputs.position * (uniforms.mergeBounds.xy + vec2f(1.0, 1.0)) + uniforms.mergeBounds.zw;
 	vertexOutputs.vUV = ndcPos * madd + madd;
 	vertexOutputs.position = vec4f(ndcPos, 0.0, 1.0);

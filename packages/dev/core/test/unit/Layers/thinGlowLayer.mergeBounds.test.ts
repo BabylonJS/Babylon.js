@@ -581,7 +581,7 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
         }
     });
 
-    it("gates mergeBounds behind #ifdef EMISSIVE so HighlightLayer and SelectionOutlineLayer shaders stay untouched", async () => {
+    it("gates mergeBounds behind EMISSIVE or MERGE_BOUNDS so HighlightLayer shaders stay untouched", async () => {
         const engine = new NullEngine();
         const scene = new Scene(engine);
         try {
@@ -591,14 +591,14 @@ describe("ThinGlowLayer mergeBounds optimization", () => {
 
             const glsl = ShaderStore.ShadersStore["glowMapMergeVertexShader"];
             const wgsl = ShaderStore.ShadersStoreWGSL["glowMapMergeVertexShader"];
-            expect(glsl).toContain("#ifdef EMISSIVE");
+            expect(glsl).toContain("#if defined(EMISSIVE) || defined(MERGE_BOUNDS)");
             expect(glsl).toContain("uniform vec4 mergeBounds;");
-            expect(wgsl).toContain("#ifdef EMISSIVE");
+            expect(wgsl).toContain("#if defined(EMISSIVE) || defined(MERGE_BOUNDS)");
             expect(wgsl).toContain("uniform mergeBounds: vec4f;");
 
             // Verify MULTIVIEW vEyeLayer assignment runs even when EMISSIVE is defined, and multiview effect binds mergeBounds
             const mainIdx = glsl.indexOf("void main");
-            const emissiveEndIdx = glsl.indexOf("#endif", glsl.indexOf("#ifdef EMISSIVE", mainIdx));
+            const emissiveEndIdx = glsl.indexOf("#endif", glsl.indexOf("#if defined(EMISSIVE) || defined(MERGE_BOUNDS)", mainIdx));
             expect(mainIdx).toBeGreaterThan(-1);
             expect(emissiveEndIdx).toBeGreaterThan(mainIdx);
             expect(glsl.slice(emissiveEndIdx)).toMatch(/#ifdef MULTIVIEW[\s\S]*vEyeLayer\s*=\s*float\(gl_ViewID_OVR\);/);

@@ -5453,6 +5453,13 @@
             "dependsOn": ["FrameGraph", "Layers", "Loaders", "Meshes", "glTF"]
         },
         {
+            "title": "Selection outline layer with instances, antialiased",
+            "playgroundId": "#UR9706#0",
+            "replace": "mainTextureRatio: 1.0, outlineMethod: BABYLON.Constants.OUTLINELAYER_SAMPLING_ANTIALIASED",
+            "referenceImage": "Selection-outline-layer-with-instances-antialiased.png",
+            "dependsOn": ["FrameGraph", "Layers", "Loaders", "Meshes", "glTF"]
+        },
+        {
             "title": "Selection outline layer with instances and LOD",
             "playgroundId": "#8I487I#0",
             "dependsOn": ["Layers", "Materials", "Meshes"],

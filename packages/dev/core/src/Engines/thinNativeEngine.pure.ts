@@ -379,6 +379,11 @@ export class ThinNativeEngine extends ThinEngine {
     private static readonly PROTOCOL_VERSION = 9;
 
     /** @internal */
+    public override _isNativeEngine(): boolean {
+        return true;
+    }
+
+    /** @internal */
     public static _createNativeDataStream(): NativeDataStream {
         return new NativeDataStream();
     }

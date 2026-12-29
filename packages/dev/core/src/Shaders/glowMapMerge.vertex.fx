@@ -1,7 +1,7 @@
 ﻿// Attributes
 attribute vec2 position;
 
-#ifdef EMISSIVE
+#if defined(EMISSIVE) || defined(MERGE_BOUNDS)
 // Uniforms
 uniform vec4 mergeBounds;
 #endif
@@ -21,7 +21,7 @@ void main(void) {
 
 #define CUSTOM_VERTEX_MAIN_BEGIN
 
-#ifdef EMISSIVE
+#if defined(EMISSIVE) || defined(MERGE_BOUNDS)
 	vec2 ndcPos = position * (mergeBounds.xy + vec2(1.0)) + mergeBounds.zw;
 	vUV = ndcPos * madd + madd;
 	gl_Position = vec4(ndcPos, 0.0, 1.0);

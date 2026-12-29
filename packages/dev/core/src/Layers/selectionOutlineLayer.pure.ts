@@ -16,7 +16,9 @@ import { RegisterDepthRendererSceneComponent } from "../Rendering/depthRendererS
 
 import { type Color3 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
+import { type Observer } from "../Misc/observable";
 import { RegisterClass } from "../Misc/typeStore";
+import { Logger } from "../Misc/logger";
 
 /**
  * Selection outline layer options. This helps customizing the behaviour
@@ -25,6 +27,8 @@ import { RegisterClass } from "../Misc/typeStore";
 export interface ISelectionOutlineLayerOptions extends IThinSelectionOutlineLayerOptions {
     /**
      * Enable MSAA by choosing the number of samples. Default: 1
+     * Not used with Constants.OUTLINELAYER_SAMPLING_ANTIALIASED: that method renders the selection mask with one sample,
+     * because resolving a multisampled mask averages the selection ids along silhouettes, and it antialiases the outline itself.
      */
     mainTextureSamples?: number;
 }
@@ -56,7 +60,10 @@ export class SelectionOutlineLayer extends EffectLayer {
     }
 
     /**
-     * The thickness of the edges (default: 2.0)
+     * The thickness of the edges (default: 2.0).
+     * With OUTLINELAYER_SAMPLING_ANTIALIASED, the width of the outline drawn outside the selection, in pixels of the mask
+     * texture (screen pixels when mainTextureRatio is 1). It is then clamped to [0, 31], and the cost of the outline pass
+     * grows with its square.
      */
     @serialize()
     public get outlineThickness(): number {
@@ -105,6 +112,77 @@ export class SelectionOutlineLayer extends EffectLayer {
         this._options.useDepthOcclusion = value;
     }
 
+    /**
+     * The outline method (see IThinSelectionOutlineLayerOptions.outlineMethod)
+     */
+    public get outlineMethod(): number {
+        return this._thinEffectLayer.outlineMethod;
+    }
+
+    public set outlineMethod(value: number) {
+        this._thinEffectLayer.outlineMethod = value;
+        this._options.outlineMethod = value;
+        this._warnIfMaskFormatReplaced();
+        this._updateMaskTextureBeforeNextRender();
+    }
+
+    private _maskTextureUpdateObserver: Nullable<Observer<Scene>> = null;
+    private _maskTextureFormat: number | undefined;
+
+    /**
+     * The mask may need another format or sample count. It may be rendering right now (outlineMethod can be set from a render
+     * callback), so it is changed when the scene next starts rendering, before the mask renders.
+     */
+    private _updateMaskTextureBeforeNextRender(): void {
+        if (this._maskTextureUpdateObserver || !this._mainTexture) {
+            return;
+        }
+        this._maskTextureUpdateObserver = this._scene.onBeforeRenderObservable.addOnce(() => {
+            this._maskTextureUpdateObserver = null;
+            if (!this._mainTexture) {
+                return;
+            }
+            if (this._getMainTextureFormat() !== this._maskTextureFormat) {
+                // The mask texture is created with its format: create it again
+                this._recreateTextureAndPostProcesses();
+            } else if (this._mainTexture.samples !== this._getMaskSamples()) {
+                this._mainTexture.samples = this._getMaskSamples();
+            }
+        });
+    }
+
+    /**
+     * Disposes the layer and stops waiting to update its mask.
+     */
+    public override dispose(): void {
+        this._scene.onBeforeRenderObservable.remove(this._maskTextureUpdateObserver);
+        this._maskTextureUpdateObserver = null;
+        super.dispose();
+    }
+
+    /**
+     * Gets the format of the mask texture: the antialiased outline keeps each selection's depth in the green channel, so
+     * a format without one is replaced by TEXTUREFORMAT_RG.
+     * @returns the texture format the mask is created with
+     */
+    protected override _getMainTextureFormat(): number {
+        return this._thinEffectLayer._getCompatibleMaskTextureFormat(super._getMainTextureFormat());
+    }
+
+    private _warnIfMaskFormatReplaced(): void {
+        const requested = this._options.mainTextureFormat;
+        if (this._thinEffectLayer._isMaskDepthChannelMissing(requested)) {
+            Logger.Warn(
+                `SelectionOutlineLayer "${this.name}": mainTextureFormat ${requested} has no green channel for the depth this outline method needs; using ${this._thinEffectLayer._getCompatibleMaskTextureFormat(requested)}.`
+            );
+        }
+    }
+
+    private _getMaskSamples(): number {
+        // The antialiased outline needs the selection ids exactly, which a multisample resolve would average
+        return this._thinEffectLayer._isAntialiased ? 1 : this._options.mainTextureSamples;
+    }
+
     @serialize("options")
     private _options: Required<ISelectionOutlineLayerOptions>;
 
@@ -146,6 +224,7 @@ export class SelectionOutlineLayer extends EffectLayer {
         }
 
         // Initialize the layer
+        this._warnIfMaskFormatReplaced();
         this._init(this._options);
 
         // Do not render as long as no meshes have been added
@@ -221,7 +300,7 @@ export class SelectionOutlineLayer extends EffectLayer {
 
         this._postProcesses = [];
 
-        this._mainTexture.samples = this._options.mainTextureSamples;
+        this._mainTexture.samples = this._getMaskSamples();
         this._mainTexture.onAfterUnbindObservable.add(() => {
             // glow layer and highlight layer both call this._scene.postProcessManager.directRender
             // when you call this._scene.postProcessManager.directRender, it has 4 side effects:
@@ -240,6 +319,7 @@ export class SelectionOutlineLayer extends EffectLayer {
      */
     protected override _createMainTexture(): void {
         super._createMainTexture();
+        this._maskTextureFormat = this._getMainTextureFormat();
         // set the render list for selective rendering
         this._mainTexture.renderList = this._thinEffectLayer._selection;
     }
