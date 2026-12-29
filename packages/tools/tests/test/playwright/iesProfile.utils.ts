@@ -299,6 +299,73 @@ export function evaluateIESProfileTests(engineName: IESEngineName) {
         });
     }
 
+    test(`A profile loaded from an .ies file binds at an anisotropic level of 1, which isn't set again (${engineName})`, async ({ page }) => {
+        test.skip(engineName === "webgpu", "WebGL texture parameters");
+        await page.route("**/anisotropy-profile.ies", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: PolesProfile }));
+        await preparePageAsync(page, engineName);
+        const result = await page.evaluate(
+            async ({ url, readyTimeoutMs }) => {
+                const BABYLON = window.BABYLON;
+                const engine = window.engine!;
+                const gl = (engine as unknown as { _gl: WebGLRenderingContext })._gl;
+                const extension = engine.getCaps().textureAnisotropicFilterExtension;
+                if (!extension) {
+                    return null;
+                }
+                const scene = new BABYLON.Scene(engine);
+                const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -10), scene);
+                const wall = BABYLON.MeshBuilder.CreatePlane("wall", { size: 10 }, scene);
+                wall.position.z = 1;
+                wall.material = new BABYLON.StandardMaterial("standard", scene);
+                const light = new BABYLON.SpotLight("spot", BABYLON.Vector3.Zero(), new BABYLON.Vector3(0, 0, 1), Math.PI, 1, scene);
+                const profile = new BABYLON.Texture(url, scene);
+                light.iesProfileTexture = profile;
+                const target = new BABYLON.RenderTargetTexture("target", 8, scene);
+                target.activeCamera = camera;
+                target.renderList = [wall];
+                wall.computeWorldMatrix(true);
+                const deadline = performance.now() + readyTimeoutMs;
+                while (!profile.isReady() || !target.isReadyForRendering()) {
+                    if (performance.now() > deadline) {
+                        throw new Error(`The profile did not become ready within ${readyTimeoutMs} ms`);
+                    }
+                    scene.incrementRenderId();
+                    await new Promise((resolve) => setTimeout(resolve, 16));
+                }
+                target.render();
+
+                // Count the anisotropy settings of the next draws, which bind the profile again
+                let anisotropySettings = 0;
+                const texParameterf = gl.texParameterf.bind(gl);
+                gl.texParameterf = (textureTarget: number, parameter: number, value: number) => {
+                    if (parameter === extension.TEXTURE_MAX_ANISOTROPY_EXT) {
+                        anisotropySettings++;
+                    }
+                    texParameterf(textureTarget, parameter, value);
+                };
+                for (let draw = 0; draw < 3; draw++) {
+                    scene.incrementRenderId();
+                    target.render();
+                }
+                gl.texParameterf = texParameterf;
+
+                const internalTexture = profile.getInternalTexture()!;
+                gl.bindTexture(gl.TEXTURE_2D, internalTexture._hardwareTexture!.underlyingResource as WebGLTexture);
+                const level = gl.getTexParameter(gl.TEXTURE_2D, extension.TEXTURE_MAX_ANISOTROPY_EXT) as number;
+                const result = { level, anisotropySettings, textureLevel: profile.anisotropicFilteringLevel };
+                scene.dispose();
+                return result;
+            },
+            { url: getGlobalConfig().baseUrl + "/anisotropy-profile.ies", readyTimeoutMs: ReadyTimeoutMs }
+        );
+        test.skip(!result, "No anisotropic filtering extension");
+
+        // The texture keeps its own, default, level; the engine binds the profile at 1 and keeps it there
+        expect(result!.textureLevel).toBe(4);
+        expect(result!.level, JSON.stringify(result)).toBe(1);
+        expect(result!.anisotropySettings, JSON.stringify(result)).toBe(0);
+    });
+
     test(`Two default loads of the same IES file share one texture (${engineName})`, async ({ page }) => {
         await page.route("**/shared-profile.ies", async (route) => await route.fulfill({ contentType: "application/octet-stream", body: PolesProfile }));
         await preparePageAsync(page, engineName);

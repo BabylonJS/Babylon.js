@@ -4385,6 +4385,8 @@ export class ThinEngine extends AbstractEngine {
             internalTexture.samplingMode !== Constants.TEXTURE_LINEAR_LINEAR
         ) {
             anisotropicFilteringLevel = 1; // Forcing the anisotropic to 1 because else webgl will force filters to linear
+        } else if (internalTexture._disableAnisotropicFiltering) {
+            anisotropicFilteringLevel = 1;
         }
 
         if (anisotropicFilterExtension && internalTexture._cachedAnisotropicFilteringLevel !== anisotropicFilteringLevel) {

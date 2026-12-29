@@ -74,6 +74,10 @@ export class _IESTextureLoader implements IInternalTextureLoader {
             }
 
             texture.type = halfFloat ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+            // WebGL1 samples the profile at the level of detail its derivatives give, so anisotropic filtering applies, and at a
+            // pole it spreads the lookup over several texels and, through the wrap, into the other pole. WebGL2 and WebGPU sample
+            // it at an explicit level of detail, which anisotropic filtering doesn't apply to.
+            texture._disableAnisotropicFiltering = true;
             texture.format = webGL1 ? Constants.TEXTUREFORMAT_LUMINANCE : Constants.TEXTUREFORMAT_R;
             texture._gammaSpace = false;
             // Upload the profile at the texture's size: the default rounds each dimension to a power of 2, which would read the
