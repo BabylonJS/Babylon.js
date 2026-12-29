@@ -1,4 +1,5 @@
 import { type DataCursor, CompressionCodes, DecodeFloat32, GetBytesPerValue, ParseFloat16, ParseFloat32, ParseInt32, ParseInt64, ParseUint16, ParseUint32 } from "./exrLoader.core";
+import { UncompressDwa } from "./exrLoader.compression.dwa";
 import { UncompressPIZ, UncompressPXR, UncompressRAW, UncompressRLE, UncompressZIP } from "./exrLoader.compression";
 import { type IEXRDecoder, type IEXRHeader } from "./exrLoader.interfaces";
 import { Constants } from "core/Engines/constants";
@@ -160,6 +161,18 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
             await Tools.LoadScriptAsync(ExrLoaderGlobalConfiguration.FFLATEUrl);
             break;
 
+        case CompressionCodes.DWAA_COMPRESSION:
+            decoder.lines = 32;
+            decoder.uncompress = UncompressDwa;
+            await Tools.LoadScriptAsync(ExrLoaderGlobalConfiguration.FFLATEUrl);
+            break;
+
+        case CompressionCodes.DWAB_COMPRESSION:
+            decoder.lines = 256;
+            decoder.uncompress = UncompressDwa;
+            await Tools.LoadScriptAsync(ExrLoaderGlobalConfiguration.FFLATEUrl);
+            break;
+
         default:
             throw new Error(CompressionCodes[header.compression] + " is unsupported");
     }
@@ -269,7 +282,9 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
     if (header.lineOrder === "INCREASING_Y") {
         decoder.scanOrder = (y) => y;
     } else {
-        decoder.scanOrder = (y) => decoder.height - 1 - y;
+        // The blocks are stored from the last one to the first one, but the lines in a block are still in the usual order
+        const lastBlockStart = decoder.height - 1 - ((decoder.height - 1) % decoder.scanlineBlockSize);
+        decoder.scanOrder = (y) => lastBlockStart - y;
     }
 
     switch (decoder.outputChannels) {
