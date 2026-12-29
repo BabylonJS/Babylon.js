@@ -62,7 +62,7 @@ describe("PointLight IES profile", () => {
     }
 
     function boundFrame(light: PointLight): Matrix {
-        const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] };
+        const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
         light.transferTexturesToEffect(effect as unknown as Effect, "0");
         expect(effect.setTexture).toHaveBeenCalledWith("iesLightTexture0", light.iesProfileTexture);
         expect(effect.setMatrix).toHaveBeenCalledTimes(1);
@@ -104,7 +104,7 @@ describe("PointLight IES profile", () => {
     it("binds the profile once it is loaded, with the vertical angle 0 straight down, oriented by the parent", () => {
         const light = new PointLight("point", Vector3.Zero(), scene);
         // Nothing to bind without a profile, or before it loads
-        const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] };
+        const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
         light.transferTexturesToEffect(effect as unknown as Effect, "0");
         light.iesProfileTexture = new Texture(null, scene);
         light.transferTexturesToEffect(effect as unknown as Effect, "0");
@@ -221,7 +221,7 @@ describe.each([
         material.diffuseTexture = shared;
         const setAnisotropicLevel = vi.spyOn(engine as unknown as { _setAnisotropicLevel: () => void }, "_setAnisotropicLevel");
         const version = vi.spyOn(engine, "version", "get");
-        const bind = () => light.transferTexturesToEffect({ setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] } as unknown as Effect, "0");
+        const bind = () => light.transferTexturesToEffect({ setMatrix: vi.fn(), setTexture: vi.fn() } as unknown as Effect, "0");
 
         light.iesProfileTexture = shared;
         expect(shared.anisotropicFilteringLevel, "after the assignment").toBe(8);

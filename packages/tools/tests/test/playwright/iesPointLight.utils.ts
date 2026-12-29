@@ -12,7 +12,10 @@ const TargetSize = 41;
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
 /** The engines the tests run on: WebGL1 runs in the WebGL2 project, with WebGL2 disabled. */
-type IESEngineName = "webgl1" | "webgl2" | "webgpu";
+type IESEngineName = "webgl1" | "webgl1-without-texture-lod" | "webgl2" | "webgpu";
+
+/** Whether an engine of the tests is WebGL1, with or without EXT_shader_texture_lod. */
+const IsWebGL1 = (engineName: IESEngineName) => engineName === "webgl1" || engineName === "webgl1-without-texture-lod";
 
 /** The materials that support IES profiles. */
 type IESMaterialKind = "standard" | "pbr" | "openpbr" | "node";
@@ -57,6 +60,11 @@ interface IPointCase {
     shadow: boolean;
     /** Leaves the profile out, for a plain point light. */
     withoutProfile?: boolean;
+    /**
+     * The anisotropic filtering level of the profile texture: the maximum, which explicit-LOD lookups ignore, or 1 on WebGL1
+     * without EXT_shader_texture_lod, as the documentation asks.
+     */
+    anisotropy: number;
     /** The profile of the light: the sphere profile by default. */
     profile?: "sphere" | "asymmetric";
     /** The rotation around Y of the parent of the light, after its pitch. */
@@ -82,12 +90,21 @@ interface IPointResult {
  */
 async function preparePageAsync(page: Page, engineName: IESEngineName): Promise<void> {
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+    if (engineName === "webgl1-without-texture-lod") {
+        // A WebGL1 device without EXT_shader_texture_lod
+        await page.addInitScript(() => {
+            const getExtension = WebGLRenderingContext.prototype.getExtension as (this: WebGLRenderingContext, name: string) => unknown;
+            (WebGLRenderingContext.prototype as unknown as { getExtension(name: string): unknown }).getExtension = function (this: WebGLRenderingContext, name: string) {
+                return name === "EXT_shader_texture_lod" ? null : getExtension.call(this, name);
+            };
+        });
+    }
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
     await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
-    await page.evaluate(evaluateInitEngine, { engineName });
+    await page.evaluate(evaluateInitEngine, { engineName: IsWebGL1(engineName) ? "webgl1" : engineName });
     const floatRender = await page.evaluate(() => window.engine!.getCaps().textureFloatRender);
     test.skip(!floatRender, "These tests read linear values from a float render target");
 }
@@ -154,6 +171,9 @@ async function renderCaseAsync(page: Page, pointCase: IPointCase): Promise<IPoin
                       undefined,
                       ".ies"
                   );
+            if (profileTexture) {
+                profileTexture.anisotropicFilteringLevel = pointCase.anisotropy;
+            }
             light.iesProfileTexture = profileTexture;
 
             let shadowMap: InstanceType<typeof BABYLON.RenderTargetTexture> | null = null;
@@ -285,14 +305,15 @@ export function evaluateIESPointLightTests(engineName: IESEngineName) {
     });
 
     // OpenPBRMaterial needs WebGL2
-    const materials: IESMaterialKind[] = engineName === "webgl1" ? ["standard", "pbr", "node"] : ["standard", "pbr", "openpbr", "node"];
+    const materials: IESMaterialKind[] = IsWebGL1(engineName) ? ["standard", "pbr", "node"] : ["standard", "pbr", "openpbr", "node"];
+    const anisotropy = engineName === "webgl1-without-texture-lod" ? 1 : 16;
     for (const material of materials) {
         test(`An IES point light lights a wall below and above it by its profile (${material}, ${engineName})`, async ({ page }) => {
             await preparePageAsync(page, engineName);
             // The wall points below and above the light are at the vertical angles 45 and 135 of the profile, where it has the
             // relative intensities 1 and 0.2. Half a turn of the parent around X turns the profile upside down.
-            const upright = await renderCaseAsync(page, { material, pitch: 0, shadow: false });
-            const upsideDown = await renderCaseAsync(page, { material, pitch: Math.PI, shadow: false });
+            const upright = await renderCaseAsync(page, { material, pitch: 0, shadow: false, anisotropy });
+            const upsideDown = await renderCaseAsync(page, { material, pitch: Math.PI, shadow: false, anisotropy });
             const message = JSON.stringify({ upright: { below: upright.below, above: upright.above }, upsideDown: { below: upsideDown.below, above: upsideDown.above } });
 
             // The profile must be in use, and the wall lit, so that the ratios below measure the profile.
@@ -310,9 +331,9 @@ export function evaluateIESPointLightTests(engineName: IESEngineName) {
             await preparePageAsync(page, engineName);
             // A quarter turn of the parent around X points the light's vertical angle 0 (local -Y) at the wall, the other way
             // its vertical angle 180, where the profile is 1 and 0.2, compared with a point light without a profile.
-            const withoutProfile = await renderCaseAsync(page, { material, pitch: 0, shadow: false, withoutProfile: true });
-            const nadir = await renderCaseAsync(page, { material, pitch: -Math.PI / 2, shadow: false });
-            const zenith = await renderCaseAsync(page, { material, pitch: Math.PI / 2, shadow: false });
+            const withoutProfile = await renderCaseAsync(page, { material, pitch: 0, shadow: false, withoutProfile: true, anisotropy });
+            const nadir = await renderCaseAsync(page, { material, pitch: -Math.PI / 2, shadow: false, anisotropy });
+            const zenith = await renderCaseAsync(page, { material, pitch: Math.PI / 2, shadow: false, anisotropy });
             const message = JSON.stringify({ withoutProfile: withoutProfile.center, nadir: nadir.center, zenith: zenith.center });
 
             expect(nadir.defines, message).toContain("#define IESLIGHTTEXTURE0");
@@ -327,8 +348,8 @@ export function evaluateIESPointLightTests(engineName: IESEngineName) {
             // The wall straight ahead (+Z) is at the horizontal angle 90 of the light, counterclockwise from its local X seen
             // from above, and at 270 with the parent turned half a turn around Y. Both directions have an x of 0 in the light's
             // photometric frame. The profile has 0.6 at 90 and 0.3 at 270.
-            const at90 = await renderCaseAsync(page, { material, pitch: 0, shadow: false, profile: "asymmetric" });
-            const at270 = await renderCaseAsync(page, { material, pitch: 0, yaw: Math.PI, shadow: false, profile: "asymmetric" });
+            const at90 = await renderCaseAsync(page, { material, pitch: 0, shadow: false, profile: "asymmetric", anisotropy });
+            const at270 = await renderCaseAsync(page, { material, pitch: 0, yaw: Math.PI, shadow: false, profile: "asymmetric", anisotropy });
             const message = JSON.stringify({ at90: at90.center, at270: at270.center });
 
             expect(at90.defines, message).toContain("#define IESLIGHTTEXTURE0");
@@ -339,8 +360,8 @@ export function evaluateIESPointLightTests(engineName: IESEngineName) {
 
     test(`An IES point light casts shadows from its cube shadow map (${engineName})`, async ({ page }) => {
         await preparePageAsync(page, engineName);
-        const lit = await renderCaseAsync(page, { material: "pbr", pitch: 0, shadow: false });
-        const shadowed = await renderCaseAsync(page, { material: "pbr", pitch: 0, shadow: true });
+        const lit = await renderCaseAsync(page, { material: "pbr", pitch: 0, shadow: false, anisotropy });
+        const shadowed = await renderCaseAsync(page, { material: "pbr", pitch: 0, shadow: true, anisotropy });
         const message = JSON.stringify({ lit, shadowed });
 
         expect(shadowed.defines, message).toContain("#define IESLIGHTTEXTURE0");
