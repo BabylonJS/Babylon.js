@@ -158,8 +158,20 @@ describe("WebXRExperienceHelper", () => {
             expect(helper.state).toBe(WebXRState.ENTERING_XR);
         });
 
-        it("promotes Layers from optional to required without mutating the caller's session init", async () => {
+        it("keeps Layers optional on WebGPU unless explicitly required without mutating the caller's session init", async () => {
             const sessionInit: XRSessionInit = { optionalFeatures: ["layers", "anchors"] };
+
+            await helper.enterXRAsync("immersive-vr", "local-floor", {} as any, sessionInit);
+
+            expect(helper.sessionManager.initializeSessionAsync).toHaveBeenCalledWith("immersive-vr", {
+                optionalFeatures: ["layers", "anchors", "local-floor"],
+                requiredFeatures: undefined,
+            });
+            expect(sessionInit).toEqual({ optionalFeatures: ["layers", "anchors"] });
+        });
+
+        it("preserves Layers in requiredFeatures and deduplicates optionalFeatures when explicitly required on WebGPU", async () => {
+            const sessionInit: XRSessionInit = { requiredFeatures: ["layers"], optionalFeatures: ["layers", "anchors"] };
 
             await helper.enterXRAsync("immersive-vr", "local-floor", {} as any, sessionInit);
 
@@ -167,7 +179,7 @@ describe("WebXRExperienceHelper", () => {
                 optionalFeatures: ["anchors", "local-floor"],
                 requiredFeatures: ["layers"],
             });
-            expect(sessionInit).toEqual({ optionalFeatures: ["layers", "anchors"] });
+            expect(sessionInit).toEqual({ requiredFeatures: ["layers"], optionalFeatures: ["layers", "anchors"] });
         });
 
         it("exitXRAsync ends a negotiated session that has not produced a frame", async () => {

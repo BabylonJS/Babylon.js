@@ -1,9 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
+import { VertexBuffer } from "core/Buffers/buffer";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { Material } from "core/Materials/material";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { Matrix, Quaternion, Vector3 } from "core/Maths/math.vector";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import "core/Meshes/instancedMesh";
+import { TransformNode } from "core/Meshes/transformNode";
 import { DumpTools } from "core/Misc/dumpTools";
 import { Tools } from "core/Misc/tools";
 import { Scene } from "core/scene";
@@ -237,5 +245,130 @@ describe("USDZ Exporter - NullEngine / Node.js environment", () => {
         await USDZExportAsync(scene, {});
         const usda = new TextDecoder().decode(unwrapFileBytes(captured.value!["model.usda"]));
         expect(usda).toContain("float inputs:opacity = 0.6");
+    });
+
+    describe("handedness", () => {
+        function parseVectors(text: string): number[][] {
+            return Array.from(text.matchAll(/\(([^()]+)\)/g), (match) => match[1].split(",").map(Number));
+        }
+
+        function readFile(name: string): string {
+            return new TextDecoder().decode(unwrapFileBytes(captured.value![name]));
+        }
+
+        /** Reads the points of a mesh and the volume it encloses back from the files, in the world space of USD. */
+        async function exportMeshesAsync(meshes: AbstractMesh[]) {
+            await USDZExportAsync(scene, {});
+            const model = readFile("model.usda");
+            return meshes.map((mesh) => {
+                const [, file, transform] = model.match(new RegExp(`def Xform "Object_${mesh.uniqueId}"[^@]*@\\./([^@]+)@[^=]*=[^=]*xformOp:transform = \\( (.*) \\)\\n`))!;
+                const matrix = Matrix.FromArray(parseVectors(transform).flat());
+                const geometry = readFile(file);
+                const points = parseVectors(geometry.match(/points = \[(.*)\]/)![1]).map((point) => Vector3.TransformCoordinates(Vector3.FromArray(point), matrix));
+                const indices = geometry
+                    .match(/faceVertexIndices = \[(.*)\]/)![1]
+                    .split(",")
+                    .map(Number);
+                let volume = 0;
+                for (let i = 0; i < indices.length; i += 3) {
+                    volume += Vector3.Dot(points[indices[i]], Vector3.Cross(points[indices[i + 1]], points[indices[i + 2]])) / 6;
+                }
+                // The orientation is the one in the space of the mesh, a mirrored transform reverses it
+                const sign = (geometry.includes('orientation = "rightHanded"') ? 1 : -1) * Math.sign(matrix.determinant());
+                return { points, volume: volume * sign };
+            });
+        }
+
+        function getScenePoints(mesh: AbstractMesh): Vector3[] {
+            const positions = mesh.getVerticesData(VertexBuffer.PositionKind)!;
+            const matrix = mesh.computeWorldMatrix(true);
+            return Array.from({ length: positions.length / 3 }, (_, i) => Vector3.TransformCoordinates(Vector3.FromArray(positions, i * 3), matrix));
+        }
+
+        function expectSamePlace(points: Vector3[], mesh: AbstractMesh): void {
+            // A left-handed scene is mirrored as a whole
+            const sign = scene.useRightHandedSystem ? 1 : -1;
+            const distances = getScenePoints(mesh).map(({ x, y, z }, i) => Vector3.Distance(new Vector3(x * sign, y, z), points[i]));
+            expect(points).toHaveLength(distances.length);
+            expect(Math.max(...distances)).toBeLessThan(1e-3);
+        }
+
+        function createMaterial(): StandardMaterial {
+            return new StandardMaterial("material", scene);
+        }
+
+        it.each([false, true])("exports each mesh where it is relative to the others, useRightHandedSystem: %s", async (useRightHandedSystem) => {
+            scene.useRightHandedSystem = useRightHandedSystem;
+            const arm = CreateBox("arm", { width: 2 }, scene);
+            arm.material = createMaterial();
+            arm.position.set(3, 0, 1);
+            arm.rotation.set(0.2, Math.PI / 6, 0);
+            const hand = CreateBox("hand", { height: 0.5 }, scene);
+            hand.material = arm.material;
+            hand.parent = arm;
+            hand.position.set(1, 0.5, 2);
+            hand.rotation.z = 0.7;
+
+            const [exportedArm, exportedHand] = await exportMeshesAsync([arm, hand]);
+
+            expectSamePlace(exportedArm.points, arm);
+            expect(exportedArm.volume).toBeCloseTo(2);
+            expectSamePlace(exportedHand.points, hand);
+            expect(exportedHand.volume).toBeCloseTo(0.5);
+        });
+
+        it("exports loaded meshes, their clones and their instances next to the ones created in a left-handed scene", async () => {
+            // Like the glTF loader: right-handed vertices below a root that mirrors them
+            const root = new TransformNode("__root__", scene);
+            root.scaling.z = -1;
+            root.rotationQuaternion = new Quaternion(0, 1, 0, 0);
+            const loaded = CreateBox("loaded", { width: 3 }, scene);
+            loaded.flipFaces();
+            loaded.sideOrientation = Material.ClockWiseSideOrientation;
+            loaded.material = createMaterial();
+            loaded.parent = root;
+            loaded.position.set(1, 2, 3);
+            loaded.rotation.y = 0.4;
+            const instance = loaded.createInstance("instance");
+            instance.parent = root;
+            instance.position.z = 9;
+            const clone = loaded.clone("clone");
+            clone.setParent(null);
+            clone.position.x += 5;
+            const created = CreateBox("created", { width: 3 }, scene);
+            created.material = loaded.material;
+            created.position.set(-4, 1, 0);
+            created.rotation.x = 0.3;
+
+            const meshes = [loaded, instance, clone, created];
+            const exported = await exportMeshesAsync(meshes);
+
+            meshes.forEach((mesh, i) => {
+                expectSamePlace(exported[i].points, mesh);
+                expect(exported[i].volume).toBeCloseTo(3);
+            });
+        });
+
+        it.each([false, true])("exports the camera with the view it has, useRightHandedSystem: %s", async (useRightHandedSystem) => {
+            scene.useRightHandedSystem = useRightHandedSystem;
+            const camera = new FreeCamera("camera", new Vector3(1, 2, -10), scene);
+            camera.setTarget(new Vector3(2, 0, 0));
+            const box = CreateBox("box", {}, scene);
+            box.material = createMaterial();
+            box.position.set(4, 1, 1);
+
+            await USDZExportAsync(scene, { exportCamera: true });
+
+            const [boxMatrix, cameraMatrix] = Array.from(readFile("model.usda").matchAll(/xformOp:transform = \( (.*) \)\n/g), (match) =>
+                Matrix.FromArray(parseVectors(match[1]).flat())
+            );
+            const position = Vector3.TransformCoordinates(boxMatrix.getTranslation(), cameraMatrix.clone().invert());
+            const expected = Vector3.TransformCoordinates(box.position, camera.getViewMatrix());
+            // A camera looks towards negative z in USD
+            expect(position.x).toBeCloseTo(expected.x);
+            expect(position.y).toBeCloseTo(expected.y);
+            expect(position.z).toBeCloseTo(-Math.abs(expected.z));
+            expect(position.z).toBeLessThan(-10);
+        });
     });
 });

@@ -279,7 +279,14 @@ export class DepthRenderer {
 
             effectiveMesh._internalAbstractMeshDataInfo._isActiveIntermediate = false;
 
-            if (!material || effectiveMesh.infiniteDistance || material.disableDepthWrite || subMesh.verticesCount === 0 || subMesh._renderId === scene.getRenderId()) {
+            if (
+                !material ||
+                effectiveMesh.infiniteDistance ||
+                material.disableDepthWrite ||
+                subMesh.verticesCount === 0 ||
+                subMesh._renderId === scene.getRenderId() ||
+                material._alphaTestDiscardsMesh(effectiveMesh)
+            ) {
                 return;
             }
 

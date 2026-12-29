@@ -23,6 +23,7 @@ export class UniformBuffer {
     private _engine: AbstractEngine;
     private _buffer: Nullable<DataBuffer>;
     private _buffers: Array<[DataBuffer, Float32Array | undefined]>;
+    private _bufferWordViews: Array<Uint32Array | undefined>;
     private _bufferIndex: number;
     private _bufferUpdatedLastFrame: boolean;
     private _createBufferOnWrite: boolean;
@@ -265,9 +266,9 @@ export class UniformBuffer {
 
         this._data = data || [];
 
-        this._uniformLocations = {};
-        this._uniformSizes = {};
-        this._uniformArraySizes = {};
+        this._uniformLocations = Object.create(null);
+        this._uniformSizes = Object.create(null);
+        this._uniformArraySizes = Object.create(null);
         this._uniformLocationPointer = 0;
         this._needSync = false;
         this._dataGeneration = 0;
@@ -280,6 +281,7 @@ export class UniformBuffer {
         const trackInFrame = (trackUBOsInFrame === undefined && this._engine._features.trackUbosInFrame) || trackUBOsInFrame === true;
         this._trackUBOsInFrame = trackInFrame;
         this._buffers = trackInFrame ? [] : (undefined as any);
+        this._bufferWordViews = trackInFrame ? [] : (undefined as any);
         this._bufferIndex = -1;
         this._bufferUpdatedLastFrame = false;
         this._createBufferOnWrite = false;
@@ -663,7 +665,9 @@ export class UniformBuffer {
         }
 
         if (this._trackUBOsInFrame) {
-            this._buffers.push([this._buffer, this._engine._features.checkUbosContentBeforeUpload ? this._bufferData.slice() : undefined]);
+            const shadow = this._engine._features.checkUbosContentBeforeUpload ? this._bufferData.slice() : undefined;
+            this._buffers.push([this._buffer, shadow]);
+            this._bufferWordViews.push(shadow ? new Uint32Array(shadow.buffer, shadow.byteOffset, shadow.length) : undefined);
             this._bufferIndex = this._buffers.length - 1;
             this._slotGeneration[this._bufferIndex] = this._dataGeneration;
             this._createBufferOnWrite = false;
@@ -674,6 +678,7 @@ export class UniformBuffer {
     public _rebuildAfterContextLost(): void {
         if (this._trackUBOsInFrame) {
             this._buffers = [];
+            this._bufferWordViews = [];
             this._currentFrameId = 0;
             this._resetOwnerSlots();
         }
@@ -720,10 +725,17 @@ export class UniformBuffer {
 
     // Compares the packed 32-bit words, not their float values: integer uniforms share the float storage, and as floats
     // 0x80000000 (-0) equals 0 while words that are NaN (e.g. -1) never equal themselves.
-    private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
-        const words1 = UniformBuffer._GetWordView(buf1);
-        const words2 = UniformBuffer._GetWordView(buf2);
-        for (let i = 0; i < words1.length; ++i) {
+    private _buffersEqual(buf1: Float32Array, buf2: Float32Array, cachedWords1?: Uint32Array, cachedWords2?: Uint32Array): boolean {
+        const words1 =
+            cachedWords1 && cachedWords1.buffer === buf1.buffer && cachedWords1.byteOffset === buf1.byteOffset && cachedWords1.length === buf1.length
+                ? cachedWords1
+                : UniformBuffer._GetWordView(buf1);
+        const words2 =
+            cachedWords2 && cachedWords2.buffer === buf2.buffer && cachedWords2.byteOffset === buf2.byteOffset && cachedWords2.length === buf2.length
+                ? cachedWords2
+                : UniformBuffer._GetWordView(buf2);
+        const wordCount = words1.length;
+        for (let i = 0; i < wordCount; ++i) {
             if (words1[i] !== words2[i]) {
                 return false;
             }
@@ -763,7 +775,7 @@ export class UniformBuffer {
             // flush them to another buffer, so the recorded draw keeps reading what it was recorded with. Not needed when the current buffer
             // already holds these values: the comparison below then skips the upload and the buffer stays bound
             const shadow = this._buffers.length > 1 ? this._buffers[this._bufferIndex][1] : undefined;
-            if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+            if (!shadow || !this._buffersEqual(this._bufferData, shadow, this._bufferDataUInt32, this._bufferWordViews[this._bufferIndex])) {
                 this._createNewBuffer();
             }
         }
@@ -785,7 +797,7 @@ export class UniformBuffer {
         // once another buffer is added, the comparisons above and below rely on it
         const currentShadow = this._buffers && this._bufferIndex >= 0 ? this._buffers[this._bufferIndex]?.[1] : undefined;
         if (currentShadow) {
-            if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow)) {
+            if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow, this._bufferDataUInt32, this._bufferWordViews[this._bufferIndex])) {
                 this._slotGeneration[this._bufferIndex] = this._dataGeneration;
                 this._needSync = false;
                 this._createBufferOnWrite = this._trackUBOsInFrame;
@@ -854,7 +866,7 @@ export class UniformBuffer {
         }
 
         const owned = this._buffers[idx][1];
-        if (this._slotFrameId[idx] === this._currentFrameId && owned && !this._buffersEqual(this._bufferData, owned)) {
+        if (this._slotFrameId[idx] === this._currentFrameId && owned && !this._buffersEqual(this._bufferData, owned, this._bufferDataUInt32, this._bufferWordViews[idx])) {
             // The same context flushes a second time in the same frame with different values: the GPU has not consumed the
             // first values yet, so they must not be overwritten. Use a slot nobody owns for this flush.
             idx = this._takeFreeSlot(false);
@@ -865,7 +877,7 @@ export class UniformBuffer {
         this.bindUniformBuffer();
 
         const shadow = this._buffers[idx][1];
-        if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+        if (!shadow || !this._buffersEqual(this._bufferData, shadow, this._bufferDataUInt32, this._bufferWordViews[idx])) {
             if (shadow) {
                 this._copyBuffer(this._bufferData, shadow);
             }
@@ -945,7 +957,7 @@ export class UniformBuffer {
         }
         const data = this._buffers[idx][1];
         const referenceData = this._buffers[referenceIdx][1];
-        if (!data || !referenceData || !this._buffersEqual(data, referenceData)) {
+        if (!data || !referenceData || !this._buffersEqual(data, referenceData, this._bufferWordViews[idx], this._bufferWordViews[referenceIdx])) {
             return false;
         }
         this._slotGeneration[idx] = this._slotGeneration[referenceIdx];
@@ -1646,6 +1658,7 @@ export class UniformBuffer {
                 this._engine._releaseBuffer(buffer);
             }
             this._buffers = [];
+            this._bufferWordViews = [];
             this._buffer = null;
             this._bufferIndex = -1;
         } else if (this._buffer && this._engine._releaseBuffer(this._buffer)) {

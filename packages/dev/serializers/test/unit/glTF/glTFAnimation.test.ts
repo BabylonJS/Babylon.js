@@ -724,4 +724,138 @@ describe("glTF Exporter - animations", () => {
         expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
         expect(ReadAccessor(gltf, bin, sampler.output).slice(0, 12)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
     });
+
+    describe("animations of single components of a property", () => {
+        const createAnimation = (targetProperty: string, valuesByFrame: Record<number, number>, framePerSecond = 30, interpolation?: AnimationKeyInterpolation) => {
+            const animation = new Animation(targetProperty, targetProperty, framePerSecond, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys(Object.entries(valuesByFrame).map(([frame, value]) => ({ frame: Number(frame), value, interpolation })));
+            return animation;
+        };
+        const exportChannelsAsync = async (animations: Animation[], source = "an animation group", rotationQuaternion: Quaternion | null = null) => {
+            const { scene } = testScene;
+            scene.useRightHandedSystem = true;
+            const node = new TransformNode("animated", scene);
+            node.position.set(7, 8, 9);
+            node.rotationQuaternion = rotationQuaternion?.clone() ?? null;
+            if (source === "running animations") {
+                node.animations.push(...animations);
+                scene.beginAnimation(node, 0, 30);
+            } else {
+                const group = new AnimationGroup("group", scene);
+                animations.forEach((animation) => group.addTargetedAnimation(animation, node));
+            }
+
+            const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
+            expect(gltf.animations).toHaveLength(1);
+            const { channels, samplers } = gltf.animations![0];
+            return channels.map(({ target, sampler }) => ({
+                path: target.path,
+                interpolation: samplers[sampler].interpolation,
+                input: ReadAccessor(gltf, bin, samplers[sampler].input),
+                output: ReadAccessor(gltf, bin, samplers[sampler].output),
+            }));
+        };
+
+        it.each(["an animation group", "running animations"])("merges linear tracks of %s with other keys and frame rates", async (source) => {
+            const animations = [
+                createAnimation("position.x", { 0: 0, 30: 4 }),
+                createAnimation("scaling.y", { 0: 1, 30: 2 }),
+                createAnimation("position.z", { 15: 1, 30: 2, 120: 5 }, 60),
+            ];
+
+            expect(await exportChannelsAsync(animations, source)).toEqual([
+                { path: "translation", interpolation: "LINEAR", input: [0, 0.25, 0.5, 1, 2], output: [0, 8, 1, 1, 8, 1, 2, 8, 2, 4, 8, 3, 4, 8, 5] },
+                { path: "scale", interpolation: "LINEAR", input: [0, 1], output: [1, 1, 1, 1, 2, 1] },
+            ]);
+        });
+
+        it("keeps the keys of tracks that hold their values until the next key", async () => {
+            const animations = [
+                createAnimation("scaling.x", { 0: 1, 30: 2 }, 30, AnimationKeyInterpolation.STEP),
+                createAnimation("scaling.y", { 0: 1, 30: 2, 60: 3 }, 60, AnimationKeyInterpolation.STEP),
+            ];
+
+            expect(await exportChannelsAsync(animations)).toEqual([{ path: "scale", interpolation: "STEP", input: [0, 0.5, 1], output: [1, 1, 1, 1, 2, 1, 2, 3, 1] }]);
+        });
+
+        it.each([
+            { curve: "eased", input: [0, 0.25, 0.5, 0.75, 1], values: [0, 1, 4, 9, 16] },
+            { curve: "spline", input: [0, 0.25, 0.5, 0.75, 1], values: [0, 9, 8, 3, 0] },
+            // The third time is the last one before the value changes.
+            { curve: "held", input: [0, 0.25, 0.5 - 2 ** -25, 0.5, 0.75, 1], values: [1, 1, 1, 2, 2, 2] },
+            { curve: "held until the last key", input: [0, 0.25, 0.5, 0.75, 1 - 2 ** -24, 1], values: [1, 1, 1, 1, 1, 2] },
+        ])("samples the curve of the $curve track merged with a linear one", async ({ curve, input, values }) => {
+            const valuesByCurve: Record<string, Record<number, number>> = {
+                eased: { 0: 0, 30: 16 },
+                spline: { 0: 0, 30: 0 },
+                held: { 0: 1, 15: 2, 30: 2 },
+                "held until the last key": { 0: 1, 30: 2 },
+            };
+            const animation = createAnimation("scaling.x", valuesByCurve[curve]);
+            const keys = animation.getKeys();
+            if (curve === "eased") {
+                animation.setEasingFunction(new QuadraticEase());
+            } else if (curve === "spline") {
+                keys[0].outTangent = 64 / 30;
+                keys[1].inTangent = 0;
+            } else {
+                keys[0].interpolation = AnimationKeyInterpolation.STEP;
+            }
+
+            const channels = await exportChannelsAsync([animation, createAnimation("scaling.z", { 0: 0, 30: 1 })]);
+
+            expect(channels).toHaveLength(1);
+            expect(channels[0]).toMatchObject({ path: "scale", interpolation: "LINEAR" });
+            const samples = input.map((time, index) => [time, values[index], 1, time]);
+            const { input: times, output } = channels[0];
+            expect(times).toHaveLength(input.length);
+            times.forEach((time, index) => [time, ...output.slice(index * 3, index * 3 + 3)].forEach((value, i) => expect(value).toBeCloseTo(samples[index][i], 5)));
+        });
+
+        it.each(["an animation group", "running animations"])("merges the quaternion components of %s with the ones that are not animated", async (source) => {
+            const base = new Quaternion(0, 0.5, 0, 1);
+            const animations = [
+                createAnimation("rotationQuaternion.x", { 0: 0, 30: 1 }),
+                createAnimation("rotationQuaternion.w", { 0: 1, 30: 0.5, 60: -1 }, 60),
+                createAnimation("rotationQuaternion.z", { 0: 0, 15: 1, 30: -1 }, 30, AnimationKeyInterpolation.STEP),
+            ];
+
+            const channels = await exportChannelsAsync(animations, source, base);
+
+            expect(channels).toHaveLength(1);
+            const { path, interpolation, input, output } = channels[0];
+            expect(path).toBe("rotation");
+            expect(interpolation).toBe("LINEAR");
+            expect(input).toEqual([0, 0.25, 0.5 - 2 ** -25, 0.5, 0.75, 1 - 2 ** -24, 1]);
+            input.forEach((time, index) => {
+                const [x, w, z] = animations.map((animation) => animation.evaluate(time * animation.framePerSecond));
+                const expected = new Quaternion(x, base.y, z, w).normalize().asArray();
+                output.slice(index * 4, index * 4 + 4).forEach((value, component) => expect(value).toBeCloseTo(expected[component], 6));
+            });
+        });
+
+        it.each(["an animation group", "running animations"])("keeps the keys of quaternion components of %s that hold their values", async (source) => {
+            const animations = [
+                createAnimation("rotationQuaternion.w", { 0: 1, 30: 0 }, 30, AnimationKeyInterpolation.STEP),
+                createAnimation("rotationQuaternion.x", { 0: 0, 15: 1, 30: -1 }, 30, AnimationKeyInterpolation.STEP),
+            ];
+
+            const half = Math.fround(Math.SQRT1_2);
+            expect(await exportChannelsAsync(animations, source, Quaternion.Identity())).toEqual([
+                { path: "rotation", interpolation: "STEP", input: [0, 0.5, 1], output: [0, 0, 0, 1, half, 0, 0, half, -1, 0, 0, 0] },
+            ]);
+        });
+
+        it("merges Euler angles before it converts them to quaternions", async () => {
+            const channels = await exportChannelsAsync([createAnimation("rotation.x", { 0: 0, 30: 1 }), createAnimation("rotation.y", { 0: 0, 30: 2 })]);
+
+            const times = [0, 0.25, 0.5, 0.75, 1];
+            const output = times.flatMap((time) =>
+                Quaternion.FromEulerAngles(time, time * 2, 0)
+                    .asArray()
+                    .map(Math.fround)
+            );
+            expect(channels).toEqual([{ path: "rotation", interpolation: "LINEAR", input: times, output }]);
+        });
+    });
 });

@@ -430,5 +430,45 @@ describe("OpenPBRMaterial alpha test texture", () => {
             const depthDefines = await depthDefinesAsync();
             expect(depthDefines).not.toContain("#define ALPHATEST");
         });
+
+        describe("with an alpha test that discards the whole caster, without a texture", () => {
+            // Whether the shadow generator goes on to draw the caster: it checks that it is ready first.
+            const drawsCaster = (configure: (generator: ShadowGenerator) => void = () => {}) => {
+                const generator = new ShadowGenerator(64, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
+                configure(generator);
+                const isReady = vi.spyOn(generator, "isReady").mockReturnValue(false);
+                // A sub mesh is drawn once per frame: start a new one.
+                scene.incrementRenderId();
+                (generator as unknown as { _renderSubMeshForShadowMap(subMesh: Mesh["subMeshes"][0]): void })._renderSubMeshForShadowMap(mesh.subMeshes[0]);
+                return isReady.mock.calls.length > 0;
+            };
+
+            beforeEach(() => {
+                // Below the cutoff of 0.25.
+                material.geometryOpacity = 0.1;
+            });
+
+            it("leave it out of the stock shadow map", () => {
+                expect(drawsCaster()).toBe(false);
+            });
+
+            it("draw it once its geometry opacity is above the cutoff", () => {
+                material.geometryOpacity = 0.5;
+                expect(drawsCaster()).toBe(true);
+            });
+
+            it("let customAllowRendering change its material before leaving it out", () => {
+                const allowRendering = vi.fn(() => {
+                    material.geometryOpacity = 0.5;
+                    return true;
+                });
+                expect(drawsCaster((generator) => (generator.customAllowRendering = allowRendering))).toBe(true);
+                expect(allowRendering).toHaveBeenCalledTimes(1);
+            });
+
+            it("let a custom shadow shader draw it", () => {
+                expect(drawsCaster((generator) => (generator.customShaderOptions = { shaderName: "customShadowMap" }))).toBe(true);
+            });
+        });
     });
 });

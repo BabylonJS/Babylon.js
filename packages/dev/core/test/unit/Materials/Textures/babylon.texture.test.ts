@@ -678,10 +678,9 @@ describe("Texture serialization of how the image is loaded", () => {
         expect(loadArguments(create)).toMatchObject({ format: Constants.TEXTUREFORMAT_R, forcedExtension: undefined, mimeType: undefined });
     });
 
-    it("does not give a texture parsed from a read back base64 string the compressed format of a cloned compressed texture", () => {
-        const source = new Texture("color.ktx2", scene);
-        source.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_BPTC_UNORM;
-        // a clone of a loaded texture requests the format of its image
+    it("does not give a texture parsed from a read back base64 string the compressed format a cloned texture requested", () => {
+        const source = new Texture("color.ktx2", scene, { format: Constants.TEXTUREFORMAT_COMPRESSED_RGBA_BPTC_UNORM });
+        // a clone requests the format its source requested
         const clone = source.clone();
         expect(clone.serialize().format).toBe(Constants.TEXTUREFORMAT_COMPRESSED_RGBA_BPTC_UNORM);
 
@@ -761,6 +760,25 @@ describe("Texture serialization of how the image is loaded", () => {
         const parsed = Texture.Parse(serialized, scene, "") as Texture;
         parsed.delayLoad();
         expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_RGBA, forcedExtension: ".jpg", mimeType: undefined });
+    });
+
+    it.each([
+        { name: "the RGB format a JPEG is given", imageFormat: Constants.TEXTUREFORMAT_RGB },
+        { name: "no format yet, while it loads", imageFormat: -1 },
+    ])("does not write a format for a clone of a texture loaded without one, when its image has $name", ({ imageFormat }) => {
+        const source = new Texture("color.jpg", scene);
+        source.getInternalTexture()!.format = imageFormat;
+
+        const clone = source.clone();
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        // RGB does not exist on WebGPU: a parse there would fail to create the texture
+        expect(JSON.parse(JSON.stringify(clone.serialize()))).not.toHaveProperty("format");
+
+        // without a cached image, the clone loads the url as its source did, and the engine picks the format again
+        engine.getLoadedTexturesCache().length = 0;
+        const create = vi.spyOn(engine, "createTexture");
+        source.clone();
+        expect(loadArguments(create)).toEqual({ url: "color.jpg", format: null, forcedExtension: undefined, mimeType: undefined });
     });
 
     it("parses a render target texture with the format of the serialized render target texture", () => {

@@ -258,6 +258,14 @@ export class Constants {
     public static readonly TEXTUREFORMAT_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT = 36495;
     /** Compressed BC6 signed float */
     public static readonly TEXTUREFORMAT_COMPRESSED_RGB_BPTC_SIGNED_FLOAT = 36494;
+    /** Compressed BC4 (one unsigned channel) */
+    public static readonly TEXTUREFORMAT_COMPRESSED_RED_RGTC1 = 36283;
+    /** Compressed BC4 (one signed channel) */
+    public static readonly TEXTUREFORMAT_COMPRESSED_SIGNED_RED_RGTC1 = 36284;
+    /** Compressed BC5 (two unsigned channels) */
+    public static readonly TEXTUREFORMAT_COMPRESSED_RED_GREEN_RGTC2 = 36285;
+    /** Compressed BC5 (two signed channels) */
+    public static readonly TEXTUREFORMAT_COMPRESSED_SIGNED_RED_GREEN_RGTC2 = 36286;
     /** Compressed BC3 */
     public static readonly TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5 = 33779;
     /** Compressed BC3 (SRGB+A) */

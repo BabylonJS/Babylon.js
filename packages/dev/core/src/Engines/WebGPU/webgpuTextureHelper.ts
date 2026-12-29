@@ -506,6 +506,14 @@ export class WebGPUTextureHelper {
                 return WebGPUConstants.TextureFormat.BC6HRGBUFloat;
             case Constants.TEXTUREFORMAT_COMPRESSED_RGB_BPTC_SIGNED_FLOAT:
                 return WebGPUConstants.TextureFormat.BC6HRGBFloat;
+            case Constants.TEXTUREFORMAT_COMPRESSED_RED_RGTC1:
+                return WebGPUConstants.TextureFormat.BC4RUnorm;
+            case Constants.TEXTUREFORMAT_COMPRESSED_SIGNED_RED_RGTC1:
+                return WebGPUConstants.TextureFormat.BC4RSnorm;
+            case Constants.TEXTUREFORMAT_COMPRESSED_RED_GREEN_RGTC2:
+                return WebGPUConstants.TextureFormat.BC5RGUnorm;
+            case Constants.TEXTUREFORMAT_COMPRESSED_SIGNED_RED_GREEN_RGTC2:
+                return WebGPUConstants.TextureFormat.BC5RGSnorm;
             case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5:
                 return useSRGBBuffer ? WebGPUConstants.TextureFormat.BC3RGBAUnormSRGB : WebGPUConstants.TextureFormat.BC3RGBAUnorm;
             case Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT3:

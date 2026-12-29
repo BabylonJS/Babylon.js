@@ -620,7 +620,12 @@ export class ThinEffectLayer {
         }
 
         // Vertex
-        if (mesh.useVertexColors && mesh.isVerticesDataPresent(VertexBuffer.ColorKind) && mesh.hasVertexAlpha && material.transparencyMode !== Material.MATERIAL_OPAQUE) {
+        if (
+            mesh.useVertexColors &&
+            mesh.isVerticesDataPresent(VertexBuffer.ColorKind) &&
+            mesh.hasVertexAlpha &&
+            material._getExplicitTransparencyMode() !== Material.MATERIAL_OPAQUE
+        ) {
             attribs.push(VertexBuffer.ColorKind);
             defines.push("#define VERTEXALPHA");
         }
