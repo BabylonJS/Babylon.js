@@ -633,6 +633,11 @@ export class TransmissionHelper {
      * @param mesh - The mesh explicitly assigned this material, if any
      */
     private _bindCapture(adapter: IMaterialLoadingAdapter, mesh?: AbstractMesh): void {
+        // MultiMaterial can still reference a disposed sub-material when deferred classification runs.
+        // Its disposal notification has already fired, so it could never release the capture.
+        if (adapter.material._isMaterialDisposed) {
+            return;
+        }
         const texture = adapter.refractionBackgroundTexture;
         if (mesh || (texture && this._createdTargets.has(texture))) {
             // A stopped removal notification can leave a stale classification queued.

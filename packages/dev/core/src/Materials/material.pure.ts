@@ -1193,6 +1193,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public _indexInSceneMaterialArray = -1;
 
     /** @internal */
+    public _isMaterialDisposed = false;
+
+    /** @internal */
     public meshMap: Nullable<{ [id: string]: AbstractMesh | undefined }> = null;
 
     /** @internal */
@@ -2500,6 +2503,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @param notBoundToMesh specifies if the material that is being disposed is known to be not bound to any mesh
      */
     public dispose(_forceDisposeEffect?: boolean, forceDisposeTextures?: boolean, notBoundToMesh?: boolean): void {
+        this._isMaterialDisposed = true;
         const scene = this.getScene();
         // Animations
         scene.stopAnimation(this);
