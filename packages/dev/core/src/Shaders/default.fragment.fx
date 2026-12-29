@@ -7,6 +7,10 @@
 #extension GL_OES_standard_derivatives : enable
 #endif
 
+#ifdef IESLIGHTTEXTURELOD
+#extension GL_EXT_shader_texture_lod : enable
+#endif
+
 #include<prePassDeclaration>[SCENE_MRT_COUNT]
 #include<oitDeclaration>
 

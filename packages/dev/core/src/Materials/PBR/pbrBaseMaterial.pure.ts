@@ -139,6 +139,7 @@ export class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialD
     public MICROSURFACEFROMREFLECTIVITYMAP = false;
     public MICROSURFACEAUTOMATIC = false;
     public LODBASEDMICROSFURACE = false;
+    public IESLIGHTTEXTURELOD = false;
     public MICROSURFACEMAP = false;
     public MICROSURFACEMAPDIRECTUV = 0;
 

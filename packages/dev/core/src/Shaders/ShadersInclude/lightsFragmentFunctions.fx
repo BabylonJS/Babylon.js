@@ -76,12 +76,13 @@ float getIESAttenuation(vec3 directionToLightCenterW, mat4 iesLightMatrix, sampl
 	if (photometricDirection.y < 0.) {
 		horizontalAngle = 1. - horizontalAngle;
 	}
-#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE)
-	// The horizontal angle wraps around from 1 to 0, so the derivatives must not pick a smaller mip there.
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE) || defined(IESLIGHTTEXTURELOD)
+	// An explicit level of detail: the horizontal angle wraps around from 1 to 0, so the derivatives must not pick a smaller mip
+	// there, and anisotropic filtering, which would spread a lookup at a pole into the other pole, doesn't apply.
 	return texture2DLodEXT(iesLightSampler, vec2(verticalAngle, horizontalAngle), 0.).r;
 #else
-	// No explicit level of detail in WebGL1 fragment shaders: a large negative bias keeps the derivatives from picking a smaller
-	// mip, where the poles blend through the wrap.
+	// WebGL1 without EXT_shader_texture_lod: a large negative bias keeps the derivatives from picking a smaller mip. Anisotropic
+	// filtering still applies, so a profile texture needs an anisotropicFilteringLevel of 1 there.
 	return texture2D(iesLightSampler, vec2(verticalAngle, horizontalAngle), -16.).r;
 #endif
 }

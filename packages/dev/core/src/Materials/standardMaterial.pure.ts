@@ -109,6 +109,7 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
     public POINTSIZE = false;
     public FOG = false;
     public SPECULARTERM = false;
+    public IESLIGHTTEXTURELOD = false;
     public DIFFUSEFRESNEL = false;
     public OPACITYFRESNEL = false;
     public REFLECTIONFRESNEL = false;
