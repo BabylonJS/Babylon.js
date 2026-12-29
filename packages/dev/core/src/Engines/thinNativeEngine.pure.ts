@@ -1979,16 +1979,13 @@ export class ThinNativeEngine extends ThinEngine {
         if (mode === -1) {
             // No mode was set when it was saved (see AbstractEngine._resetAlphaMode): blending was off
             mode = Constants.ALPHA_DISABLE;
+            if (this._alphaMode[targetIndex] === mode && !noDepthWriteChange) {
+                // Not for every unchanged mode: a full-screen pass turns the depth write off before it sets its mode
+                this.setDepthWrite(true);
+            }
         }
 
         if (this._alphaMode[targetIndex] === mode) {
-            if (!noDepthWriteChange) {
-                // Make sure we still have the correct depth write according to the alpha mode, as the other engines do
-                const depthWrite = mode === Constants.ALPHA_DISABLE;
-                if (this._depthWrite !== depthWrite || this._depthCullingState.depthMask !== depthWrite) {
-                    this.setDepthWrite(depthWrite);
-                }
-            }
             return;
         }
 
