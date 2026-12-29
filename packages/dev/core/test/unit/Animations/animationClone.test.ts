@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Animation } from "core/Animations/animation";
+import { AnimationEvent } from "core/Animations/animationEvent";
 import { AnimationGroup } from "core/Animations/animationGroup";
 import { AnimationKeyInterpolation, type IAnimationKey } from "core/Animations/animationKey";
 import { CubicEase, EasingFunction } from "core/Animations/easing";
@@ -42,6 +43,21 @@ describe("Animation.clone", () => {
         expect(clone.evaluate(5)).toBeCloseTo(5);
     });
 
+    it("copies the events, so that they can be changed on the clone only", () => {
+        const action = vi.fn();
+        const animation = CreateAnimation();
+        animation.addEvent(new AnimationEvent(5, action, true));
+
+        const clone = animation.clone();
+
+        expect(clone.getEvents()).toEqual(animation.getEvents());
+        expect(clone.getEvents()[0]).not.toBe(animation.getEvents()[0]);
+
+        clone.removeEvents(5);
+        expect(clone.getEvents()).toHaveLength(0);
+        expect(animation.getEvents()).toHaveLength(1);
+    });
+
     describe("when the animation is cloned along with its owner", () => {
         let engine: NullEngine;
         let scene: Scene;
@@ -80,6 +96,27 @@ describe("Animation.clone", () => {
 
             expect(clipped).not.toBe(animation);
             expect(clipped.getEasingFunction()).toBe(easingFunction);
+        });
+
+        it.each<[string, (group: AnimationGroup) => AnimationGroup]>([
+            ["AnimationGroup.ClipFrames", (group) => AnimationGroup.ClipFrames(group, 5, 9)],
+            ["AnimationGroup.ClipKeys", (group) => AnimationGroup.ClipKeys(group, 1, 2)],
+            [
+                "AnimationGroup.MakeAnimationAdditive",
+                (group) =>
+                    AnimationGroup.MakeAnimationAdditive(group, { cloneOriginalAnimationGroup: true, cloneOriginalAnimation: true, clipKeys: true, fromFrame: 5, toFrame: 9 }),
+            ],
+        ])("moves the events along with the keys in %s", (_name, clip) => {
+            animation.setKeys([0, 5, 9, 10].map((frame) => ({ frame, value: frame })));
+            for (const frame of [2, 5, 7, 10]) {
+                animation.addEvent(new AnimationEvent(frame, () => {}));
+            }
+
+            const clipped = clip(CreateGroup()).targetedAnimations[0].animation;
+
+            expect(clipped.getKeys().map((key) => key.frame)).toEqual([0, 4]);
+            expect(clipped.getEvents().map((event) => event.frame)).toEqual([0, 2]);
+            expect(animation.getEvents().map((event) => event.frame)).toEqual([2, 5, 7, 10]);
         });
 
         it("keeps the easing function of a key in AnimationGroup.ClipKeys", () => {
