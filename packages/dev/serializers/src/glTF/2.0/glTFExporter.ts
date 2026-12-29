@@ -820,6 +820,7 @@ export class GLTFExporter {
     // Export babylon cameras to glTF cameras
     private _listAvailableCameras(): void {
         for (const camera of this._babylonScene.cameras) {
+            const engine = camera.getEngine();
             const glTFCamera: ICamera = {
                 type: camera.mode === Camera.PERSPECTIVE_CAMERA ? CameraType.PERSPECTIVE : CameraType.ORTHOGRAPHIC,
             };
@@ -829,18 +830,22 @@ export class GLTFExporter {
             }
 
             if (glTFCamera.type === CameraType.PERSPECTIVE) {
+                const aspectRatio = engine.getAspectRatio(camera);
                 glTFCamera.perspective = {
-                    aspectRatio: camera.getEngine().getAspectRatio(camera),
-                    yfov: camera.fovMode === Camera.FOVMODE_VERTICAL_FIXED ? camera.fov : camera.fov * camera.getEngine().getAspectRatio(camera),
+                    aspectRatio,
+                    yfov: camera.fovMode === Camera.FOVMODE_VERTICAL_FIXED ? camera.fov : 2 * Math.atan(Math.tan(camera.fov / 2) / aspectRatio),
                     znear: camera.minZ,
-                    zfar: camera.maxZ,
                 };
+                // A maxZ of 0 is an infinite projection, which is a perspective without zfar in glTF.
+                if (camera.maxZ !== 0) {
+                    glTFCamera.perspective.zfar = camera.maxZ;
+                }
             } else if (glTFCamera.type === CameraType.ORTHOGRAPHIC) {
-                const halfWidth = camera.orthoLeft && camera.orthoRight ? 0.5 * (camera.orthoRight - camera.orthoLeft) : camera.getEngine().getRenderWidth() * 0.5;
-                const halfHeight = camera.orthoBottom && camera.orthoTop ? 0.5 * (camera.orthoTop - camera.orthoBottom) : camera.getEngine().getRenderHeight() * 0.5;
+                const halfWidth = engine.getRenderWidth() * 0.5;
+                const halfHeight = engine.getRenderHeight() * 0.5;
                 glTFCamera.orthographic = {
-                    xmag: halfWidth,
-                    ymag: halfHeight,
+                    xmag: 0.5 * ((camera.orthoRight ?? halfWidth) - (camera.orthoLeft ?? -halfWidth)),
+                    ymag: 0.5 * ((camera.orthoTop ?? halfHeight) - (camera.orthoBottom ?? -halfHeight)),
                     znear: camera.minZ,
                     zfar: camera.maxZ,
                 };
