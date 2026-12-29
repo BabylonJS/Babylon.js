@@ -1,6 +1,6 @@
-import { type DataCursor, CompressionCodes, DecodeFloat32, ParseFloat16, ParseFloat32, ParseInt32, ParseInt64, ParseUint16, ParseUint32 } from "./exrLoader.core";
+import { type DataCursor, CompressionCodes, DecodeFloat32, GetBytesPerValue, ParseFloat16, ParseFloat32, ParseInt32, ParseInt64, ParseUint16, ParseUint32 } from "./exrLoader.core";
 import { UncompressPIZ, UncompressPXR, UncompressRAW, UncompressRLE, UncompressZIP } from "./exrLoader.compression";
-import { FLOAT32_SIZE, INT16_SIZE, type IEXRDecoder, type IEXRHeader } from "./exrLoader.interfaces";
+import { type IEXRDecoder, type IEXRHeader } from "./exrLoader.interfaces";
 import { Constants } from "core/Engines/constants";
 import { Tools } from "core/Misc/tools.pure";
 import { ExrLoaderGlobalConfiguration, EXROutputType } from "./exrLoader.configuration";
@@ -76,6 +76,17 @@ import { ExrLoaderGlobalConfiguration, EXROutputType } from "./exrLoader.configu
 
 // // End of OpenEXR license -------------------------------------------------
 
+function GetGetter(pixelType: number, header: IEXRHeader, outputType: EXROutputType): (dataView: DataView, offset: DataCursor) => number {
+    switch (pixelType) {
+        case 1: // half
+            return outputType === EXROutputType.Float ? ParseFloat16 : ParseUint16;
+        case 2: // float
+            return outputType === EXROutputType.Float ? ParseFloat32 : DecodeFloat32;
+        default:
+            throw new Error("Unsupported pixelType " + pixelType + " for " + header.compression);
+    }
+}
+
 /**
  * Create a decoder for the exr file
  * @param header header of the exr file
@@ -85,6 +96,7 @@ import { ExrLoaderGlobalConfiguration, EXROutputType } from "./exrLoader.configu
  * @returns a promise that resolves with the decoder
  */
 export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView, offset: DataCursor, outputType: EXROutputType): Promise<IEXRDecoder> {
+    const channelGetters: NonNullable<IEXRDecoder["channelGetters"]> = {};
     const decoder: IEXRDecoder = {
         size: 0,
         viewer: dataView,
@@ -101,8 +113,10 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
         scanlineBlockSize: 0,
         inputSize: null,
         type: 0,
+        inputChannels: header.channels,
         uncompress: null,
         getter: () => 0,
+        channelGetters,
         format: Constants.TEXTUREFORMAT_RGBA,
         outputChannels: 0,
         decodeChannels: {},
@@ -156,17 +170,19 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
         [key: string]: boolean;
     } = {};
     for (const channel of header.channels) {
+        if (channel.pixelType === 0) {
+            continue; // UINT channels are not part of the texture, even if they are named like a color
+        }
+
         switch (channel.name) {
             case "R":
             case "G":
             case "B":
             case "A":
                 channels[channel.name] = true;
-                decoder.type = channel.pixelType;
                 break;
             case "Y":
                 channels[channel.name] = true;
-                decoder.type = channel.pixelType;
                 // Note: 'Y' is deprecated in OpenGL 3.0+; prefer 'R' for single-channel EXRs.
                 break;
             default:
@@ -184,7 +200,7 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
     } else if (channels.R && channels.G && channels.B) {
         fillAlpha = true;
         decoder.outputChannels = 4;
-        decoder.decodeChannels = { R: 0, G: 1, B: 2, A: 3 };
+        decoder.decodeChannels = { R: 0, G: 1, B: 2 };
     } else if (channels.R && channels.G) {
         decoder.outputChannels = 2;
         decoder.decodeChannels = { R: 0, G: 1 };
@@ -197,35 +213,6 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
         // Note: Supporting 'Y' channel for legacy compatibility; prefer 'R' in new EXRs.
     } else {
         throw new Error("EXRLoader.parse: file contains unsupported data channels.");
-    }
-
-    if (decoder.type === 1) {
-        // half
-        switch (outputType) {
-            case EXROutputType.Float:
-                decoder.getter = ParseFloat16;
-                decoder.inputSize = INT16_SIZE;
-                break;
-
-            case EXROutputType.HalfFloat:
-                decoder.getter = ParseUint16;
-                decoder.inputSize = INT16_SIZE;
-                break;
-        }
-    } else if (decoder.type === 2) {
-        // float
-        switch (outputType) {
-            case EXROutputType.Float:
-                decoder.getter = ParseFloat32;
-                decoder.inputSize = FLOAT32_SIZE;
-                break;
-
-            case EXROutputType.HalfFloat:
-                decoder.getter = DecodeFloat32;
-                decoder.inputSize = FLOAT32_SIZE;
-        }
-    } else {
-        throw new Error("Unsupported pixelType " + decoder.type + " for " + header.compression);
     }
 
     decoder.blockCount = decoder.height / decoder.scanlineBlockSize;
@@ -267,9 +254,13 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
     for (const channel of header.channels) {
         if (decoder.decodeChannels[channel.name] !== undefined) {
             decoder.channelLineOffsets[channel.name] = byteOffset * decoder.width;
+            decoder.type = channel.pixelType;
+            decoder.inputSize = GetBytesPerValue(channel.pixelType);
+            decoder.getter = GetGetter(channel.pixelType, header, outputType);
+            channelGetters[channel.name] = decoder.getter;
         }
 
-        byteOffset += channel.pixelType * 2;
+        byteOffset += GetBytesPerValue(channel.pixelType);
     }
 
     decoder.bytesPerLine = decoder.width * byteOffset;
@@ -338,12 +329,13 @@ export function ScanData(decoder: IEXRDecoder, header: IEXRHeader, dataView: Dat
                     continue;
                 }
 
+                const getter = decoder.channelGetters?.[name] ?? decoder.getter;
                 tmpOffset.value = lineOffset + lOff;
 
                 for (let x = 0; x < decoder.width; x++) {
                     const outIndex = outLineOffset + x * decoder.outputChannels + cOff;
                     if (decoder.byteArray) {
-                        decoder.byteArray[outIndex] = decoder.getter(viewer, tmpOffset);
+                        decoder.byteArray[outIndex] = getter(viewer, tmpOffset);
                     }
                 }
             }
