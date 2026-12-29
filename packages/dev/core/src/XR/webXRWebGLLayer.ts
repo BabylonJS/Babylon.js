@@ -1,3 +1,4 @@
+import { type WebGLRenderTargetWrapper } from "../Engines/WebGL/webGLRenderTargetWrapper";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture";
 import { type Viewport } from "../Maths/math.viewport";
 import { type Scene } from "../scene";
@@ -33,7 +34,6 @@ export class WebXRWebGLLayerRenderTargetTextureProvider extends WebXRWebGLRender
     // The dimensions will always be defined in this class.
     protected override _framebufferDimensions: { framebufferWidth: number; framebufferHeight: number };
     private _rtt: Nullable<RenderTargetTexture>;
-    private _framebuffer: WebGLFramebuffer;
     private _layer: XRWebGLLayer;
 
     constructor(
@@ -50,11 +50,11 @@ export class WebXRWebGLLayerRenderTargetTextureProvider extends WebXRWebGLRender
 
     public trySetViewportForView(viewport: Viewport, view: XRView): boolean {
         const xrViewport = this._layer.getViewport(view);
-        if (!xrViewport) {
-            return false;
-        }
         const framebufferWidth = this._framebufferDimensions.framebufferWidth;
         const framebufferHeight = this._framebufferDimensions.framebufferHeight;
+        if (!xrViewport || !framebufferWidth || !framebufferHeight) {
+            return false;
+        }
         viewport.x = xrViewport.x / framebufferWidth;
         viewport.y = xrViewport.y / framebufferHeight;
         viewport.width = xrViewport.width / framebufferWidth;
@@ -66,18 +66,26 @@ export class WebXRWebGLLayerRenderTargetTextureProvider extends WebXRWebGLRender
     public getRenderTargetTextureForEye(eye: XREye): Nullable<RenderTargetTexture> {
         const layerWidth = this._layer.framebufferWidth;
         const layerHeight = this._layer.framebufferHeight;
+        // A lost WebGL context can report a zero-sized drawing buffer while XR callbacks continue.
+        if (!layerWidth || !layerHeight) {
+            return null;
+        }
         const framebuffer = this._layer.framebuffer;
 
         if (
             !this._rtt ||
             layerWidth !== this._framebufferDimensions.framebufferWidth ||
             layerHeight !== this._framebufferDimensions.framebufferHeight ||
-            framebuffer !== this._framebuffer
+            // Context restoration may have rebuilt the wrapper with its own framebuffer at the same size.
+            framebuffer !== (this._rtt.renderTarget as Nullable<WebGLRenderTargetWrapper>)?._framebuffer
         ) {
+            const previous = this._rtt;
             this._rtt = this._createRenderTargetTexture(layerWidth, layerHeight, framebuffer);
+            if (previous) {
+                this._destroyRenderTargetTexture(previous);
+            }
             this._framebufferDimensions.framebufferWidth = layerWidth;
             this._framebufferDimensions.framebufferHeight = layerHeight;
-            this._framebuffer = framebuffer;
         }
 
         return this._rtt;

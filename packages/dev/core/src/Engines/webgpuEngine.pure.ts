@@ -5364,13 +5364,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private _framesInFlightDevice: Nullable<GPUDevice> = null;
     private _framesInFlightDone: Nullable<() => void> = null;
 
-    protected override _processFrame(timestamp?: number) {
+    protected override _processFrame(timestamp?: number, suppressRendering = false) {
         if (this.maxFramesInFlight > 0 && this._framesInFlightDevice === this._device && this._framesInFlight >= this.maxFramesInFlight) {
             // nothing of the frame has started and maxFPS has not counted it
             this._frameHandler = 0;
             return;
         }
-        super._processFrame(timestamp);
+        super._processFrame(timestamp, suppressRendering);
     }
 
     /**
