@@ -409,8 +409,7 @@ export class SpotLight extends ShadowLight {
         }
 
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
-            effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(this.direction, this._iesProfileTexture.getSize().width));
-            effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
+            this._bindIESProfileTexture(effect, lightIndex, this._iesProfileTexture, this.direction);
         }
         return this;
     }

@@ -4,6 +4,8 @@ import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type Effect } from "core/Materials/effect";
 import { SpotLight } from "core/Lights/spotLight";
+import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
@@ -96,7 +98,7 @@ describe("SpotLight IES profile frame", () => {
         const texture = new Texture(null, scene);
         vi.spyOn(texture, "isReady").mockReturnValue(true);
         light.iesProfileTexture = texture;
-        const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
+        const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0", "iesLightTexture2"] };
 
         light.transferTexturesToEffect(effect as unknown as Effect, "2");
 
@@ -118,7 +120,7 @@ describe("SpotLight IES profile frame", () => {
         const getSize = vi.spyOn(texture, "getSize").mockReturnValue({ width: 184, height: 360 } as ReturnType<Texture["getSize"]>);
         light.iesProfileTexture = texture;
         const bind = () => {
-            const effect = { setMatrix: vi.fn(), setTexture: vi.fn() };
+            const effect = { setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0", "iesLightTexture2"] };
             light.transferTexturesToEffect(effect as unknown as Effect, "0");
             const matrix = effect.setMatrix.mock.calls[0][1] as Matrix;
             return { matrix, updateFlag: matrix.updateFlag };
@@ -149,5 +151,35 @@ describe("SpotLight IES profile frame", () => {
 
         getSize.mockReturnValue({ width: 256, height: 512 } as ReturnType<Texture["getSize"]>);
         expect(bind().matrix.m[15]).toBe(256);
+    });
+
+    it("keeps the anisotropic filtering of a texture shared with a material, and binds the profile without it on WebGL1 only", () => {
+        const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, 0, 1), Math.PI, 1, scene);
+        const texture = new Texture(null, scene);
+        texture.anisotropicFilteringLevel = 8;
+        vi.spyOn(texture, "isReady").mockReturnValue(true);
+        const internalTexture = {} as InternalTexture;
+        vi.spyOn(texture, "getInternalTexture").mockReturnValue(internalTexture);
+        const material = new StandardMaterial("material", scene);
+        material.diffuseTexture = texture;
+        const setAnisotropicLevel = vi.spyOn(engine as unknown as { _setAnisotropicLevel: () => void }, "_setAnisotropicLevel").mockImplementation(() => {});
+        vi.spyOn(engine as unknown as { _getTextureTarget: () => number }, "_getTextureTarget").mockReturnValue(3553);
+        const version = vi.spyOn(engine, "version", "get");
+        const bind = () => light.transferTexturesToEffect({ setMatrix: vi.fn(), setTexture: vi.fn(), getSamplers: () => ["iesLightTexture0"] } as unknown as Effect, "0");
+
+        light.iesProfileTexture = texture;
+        expect(texture.anisotropicFilteringLevel, "after the assignment").toBe(8);
+
+        version.mockReturnValue(2);
+        bind();
+        expect(setAnisotropicLevel, "WebGL2 samples the profile at an explicit level of detail").not.toHaveBeenCalled();
+        version.mockReturnValue(1);
+        bind();
+        expect(setAnisotropicLevel).toHaveBeenCalledWith(3553, internalTexture, 1);
+        expect(texture.anisotropicFilteringLevel, "after a WebGL1 binding").toBe(8);
+
+        light.iesProfileTexture = null;
+        expect(texture.anisotropicFilteringLevel, "after the profile is cleared").toBe(8);
+        expect(material.diffuseTexture.anisotropicFilteringLevel).toBe(8);
     });
 });

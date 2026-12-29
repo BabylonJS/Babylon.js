@@ -228,8 +228,7 @@ export class PointLight extends ShadowLight {
      */
     public override transferTexturesToEffect(effect: Effect, lightIndex: string): Light {
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
-            effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(Vector3.DownReadOnly, this._iesProfileTexture.getSize().width));
-            effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
+            this._bindIESProfileTexture(effect, lightIndex, this._iesProfileTexture, Vector3.DownReadOnly);
         }
         return this;
     }
