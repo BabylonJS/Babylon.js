@@ -16,6 +16,7 @@ import { RegisterDepthRendererSceneComponent } from "../Rendering/depthRendererS
 
 import { type Color3 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
+import { type Observer } from "../Misc/observable";
 import { RegisterClass } from "../Misc/typeStore";
 import { Logger } from "../Misc/logger";
 
@@ -119,19 +120,44 @@ export class SelectionOutlineLayer extends EffectLayer {
     }
 
     public set outlineMethod(value: number) {
-        const maskFormat = this._mainTexture ? this._getMainTextureFormat() : undefined;
         this._thinEffectLayer.outlineMethod = value;
         this._options.outlineMethod = value;
         this._warnIfMaskFormatReplaced();
-        if (!this._mainTexture) {
+        this._updateMaskTextureBeforeNextRender();
+    }
+
+    private _maskTextureUpdateObserver: Nullable<Observer<Scene>> = null;
+    private _maskTextureFormat: number | undefined;
+
+    /**
+     * The mask may need another format or sample count. It may be rendering right now (outlineMethod can be set from a render
+     * callback), so it is changed when the scene next starts rendering, before the mask renders.
+     */
+    private _updateMaskTextureBeforeNextRender(): void {
+        if (this._maskTextureUpdateObserver || !this._mainTexture) {
             return;
         }
-        if (this._getMainTextureFormat() !== maskFormat) {
-            // The mask texture is created with its format: create it again
-            this._recreateTextureAndPostProcesses();
-        } else {
-            this._mainTexture.samples = this._getMaskSamples();
-        }
+        this._maskTextureUpdateObserver = this._scene.onBeforeRenderObservable.addOnce(() => {
+            this._maskTextureUpdateObserver = null;
+            if (!this._mainTexture) {
+                return;
+            }
+            if (this._getMainTextureFormat() !== this._maskTextureFormat) {
+                // The mask texture is created with its format: create it again
+                this._recreateTextureAndPostProcesses();
+            } else if (this._mainTexture.samples !== this._getMaskSamples()) {
+                this._mainTexture.samples = this._getMaskSamples();
+            }
+        });
+    }
+
+    /**
+     * Disposes the layer and stops waiting to update its mask.
+     */
+    public override dispose(): void {
+        this._scene.onBeforeRenderObservable.remove(this._maskTextureUpdateObserver);
+        this._maskTextureUpdateObserver = null;
+        super.dispose();
     }
 
     /**
@@ -145,9 +171,9 @@ export class SelectionOutlineLayer extends EffectLayer {
 
     private _warnIfMaskFormatReplaced(): void {
         const requested = this._options.mainTextureFormat;
-        if (this._thinEffectLayer._getCompatibleMaskTextureFormat(requested) !== requested) {
+        if (this._thinEffectLayer._isMaskDepthChannelMissing(requested)) {
             Logger.Warn(
-                `SelectionOutlineLayer "${this.name}": mainTextureFormat ${requested} has no green channel for the depth this outline method needs; using TEXTUREFORMAT_RG.`
+                `SelectionOutlineLayer "${this.name}": mainTextureFormat ${requested} has no green channel for the depth this outline method needs; using ${this._thinEffectLayer._getCompatibleMaskTextureFormat(requested)}.`
             );
         }
     }
@@ -293,6 +319,7 @@ export class SelectionOutlineLayer extends EffectLayer {
      */
     protected override _createMainTexture(): void {
         super._createMainTexture();
+        this._maskTextureFormat = this._getMainTextureFormat();
         // set the render list for selective rendering
         this._mainTexture.renderList = this._thinEffectLayer._selection;
     }

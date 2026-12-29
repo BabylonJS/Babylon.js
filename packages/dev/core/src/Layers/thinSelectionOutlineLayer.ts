@@ -160,21 +160,61 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         }
         // The antialiased outline reads exact selection ids, which a multisample resolve averages, and the depth in the green
         // channel to decide which of two touching selections is in front
-        return samples === 1 && ThinSelectionOutlineLayer._HasGreenChannel(format);
+        return samples === 1 && !this._isMaskDepthChannelMissing(format);
     }
 
     /**
      * Gets a mask texture format that can hold this layer's mask
      * @param format the format asked for
-     * @returns the format asked for if it can hold the mask, otherwise one that can
+     * @returns the format asked for if it can hold the mask, otherwise the two-channel format of the same kind (normalized,
+     * signed normalized, integer or not)
      * @internal
      */
     public _getCompatibleMaskTextureFormat(format: number): number {
-        return this._isMaskTextureCompatible(1, format) ? format : Constants.TEXTUREFORMAT_RG;
+        if (this._isMaskTextureCompatible(1, format)) {
+            return format;
+        }
+        switch (format) {
+            case Constants.TEXTUREFORMAT_R16_UNORM:
+                return Constants.TEXTUREFORMAT_RG16_UNORM;
+            case Constants.TEXTUREFORMAT_R16_SNORM:
+                return Constants.TEXTUREFORMAT_RG16_SNORM;
+            case Constants.TEXTUREFORMAT_R_INTEGER:
+                return Constants.TEXTUREFORMAT_RG_INTEGER;
+            default:
+                return Constants.TEXTUREFORMAT_RG;
+        }
+    }
+
+    /**
+     * Whether a mask format lacks the green channel the antialiased outline keeps the depth in
+     * @param format the format of the mask texture
+     * @returns true if this layer's outline method needs a green channel and the format has none
+     * @internal
+     */
+    public _isMaskDepthChannelMissing(format: number): boolean {
+        return this._isAntialiased && !ThinSelectionOutlineLayer._HasGreenChannel(format);
     }
 
     private static _HasGreenChannel(format: number): boolean {
-        return format === Constants.TEXTUREFORMAT_RG || format === Constants.TEXTUREFORMAT_RGB || format === Constants.TEXTUREFORMAT_RGBA;
+        switch (format) {
+            case Constants.TEXTUREFORMAT_RG:
+            case Constants.TEXTUREFORMAT_RGB:
+            case Constants.TEXTUREFORMAT_RGBA:
+            case Constants.TEXTUREFORMAT_BGRA:
+            case Constants.TEXTUREFORMAT_RG16_UNORM:
+            case Constants.TEXTUREFORMAT_RGB16_UNORM:
+            case Constants.TEXTUREFORMAT_RGBA16_UNORM:
+            case Constants.TEXTUREFORMAT_RG16_SNORM:
+            case Constants.TEXTUREFORMAT_RGB16_SNORM:
+            case Constants.TEXTUREFORMAT_RGBA16_SNORM:
+            case Constants.TEXTUREFORMAT_RG_INTEGER:
+            case Constants.TEXTUREFORMAT_RGB_INTEGER:
+            case Constants.TEXTUREFORMAT_RGBA_INTEGER:
+                return true;
+            default:
+                return false;
+        }
     }
 
     /** @internal */
@@ -801,18 +841,37 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
     /**
      * Whether a fragment with zero alpha leaves the destination unchanged when compose blends it. Pixels without outline
-     * output the outline color with zero alpha, so only then can the pass leave them out. It is decided from the alpha
-     * mode the layer composes with and the blend equation the engine was last asked for (which an onBeforeComposeObservable
-     * callback may change), not from the engine's blend state, which not every engine tracks (Babylon Native does not).
-     * @returns true for an alpha mode that weights the source by its alpha and keeps the destination, with an additive equation
+     * output the outline color with zero alpha, so only then can the pass leave them out.
+     *
+     * Engines that track their blend state in alphaState (WebGL, WebGPU) are judged on that effective state, which includes
+     * changes an onBeforeComposeObservable callback makes to it directly. Babylon Native does not update alphaState, which
+     * then reads as blending off: there it is decided from the alpha mode and the blend equations the engine cached.
+     * @returns true if the source is weighted by its alpha (or zero) and the destination kept, with an additive equation
      */
     private _isZeroAlphaNoOp(): boolean {
+        const engine = this._engine;
         const mode = this._options.alphaBlendingMode;
-        if (mode !== Constants.ALPHA_COMBINE && mode !== Constants.ALPHA_ADD) {
+        const modeKeepsDestination = mode === Constants.ALPHA_COMBINE || mode === Constants.ALPHA_ADD;
+        const alphaState = engine.alphaState;
+
+        if (!alphaState.alphaBlend) {
+            // Native applies an equation to every target but caches it for one: every cached equation must be additive
+            return modeKeepsDestination && engine._alphaEquation.every((equation) => equation === -1 || equation === Constants.ALPHA_EQUATION_ADD);
+        }
+
+        const isAdd = (equation: Nullable<number> | undefined) => equation === null || equation === undefined || equation === Constants.GL_ALPHA_EQUATION_ADD;
+        if (!isAdd(alphaState._blendEquationParameters[0]) || !isAdd(alphaState._blendEquationParameters[1])) {
             return false;
         }
-        const equation = this._engine._alphaEquation[0];
-        return equation === -1 || equation === Constants.ALPHA_EQUATION_ADD;
+
+        const [sourceRGB, destinationRGB, , destinationAlpha] = alphaState._blendFunctionParameters;
+        if (sourceRGB === null || sourceRGB === undefined) {
+            // An engine that does not record the blend factors (the null engine): the alpha mode sets them
+            return modeKeepsDestination;
+        }
+        const zeroWithSourceAlpha = (factor: Nullable<number> | undefined) => factor === 0 || factor === Constants.GL_ALPHA_FUNCTION_SRC_ALPHA;
+        const oneWithSourceAlpha = (factor: Nullable<number> | undefined) => factor === 1 || factor === Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA;
+        return zeroWithSourceAlpha(sourceRGB) && oneWithSourceAlpha(destinationRGB) && oneWithSourceAlpha(destinationAlpha);
     }
 
     /**

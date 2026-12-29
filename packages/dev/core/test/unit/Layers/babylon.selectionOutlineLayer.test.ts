@@ -317,13 +317,17 @@ describe("SelectionOutlineLayer", () => {
         expect(disposeMergeEffects).toHaveBeenCalledTimes(1);
         expect(getMergeEffectOptions(layer).defines).toContain("#define OUTLINELAYER_SAMPLING_ANTIALIASED");
         expect(getMergeEffectOptions(layer).uniformsNames).toContain("mergeBounds");
-        // A multisample resolve would average the selection ids the antialiased outline reads
+        // A multisample resolve would average the selection ids the antialiased outline reads. The mask changes when the
+        // scene next starts rendering.
+        expect(layer.mainTexture.samples).toBe(4);
+        scene.onBeforeRenderObservable.notifyObservers(scene);
         expect(layer.mainTexture.samples).toBe(1);
         expect(thinLayer._tracksMergeBounds).toBe(true);
 
         layer.outlineMethod = Constants.OUTLINELAYER_SAMPLING_OCTADIRECTIONAL;
         expect(disposeMergeEffects).toHaveBeenCalledTimes(2);
         expect(getMergeEffectOptions(layer).defines).not.toContain("ANTIALIASED");
+        scene.onBeforeRenderObservable.notifyObservers(scene);
         expect(layer.mainTexture.samples).toBe(4);
         expect(thinLayer._tracksMergeBounds).toBe(false);
 
@@ -350,12 +354,81 @@ describe("SelectionOutlineLayer", () => {
         const plain = new SelectionOutlineLayer("plain", scene, { mainTextureFormat: Constants.TEXTUREFORMAT_R });
         expect(createdFormats.slice(1)).toEqual([Constants.TEXTUREFORMAT_R]);
         plain.outlineMethod = Antialiased;
+        scene.onBeforeRenderObservable.notifyObservers(scene);
         expect(createdFormats.slice(2)).toEqual([Constants.TEXTUREFORMAT_RG]);
         expect(plain.mainTexture.renderList).toBe((getThinLayer(plain) as unknown as { _selection: unknown })._selection);
         expect(warn).toHaveBeenCalledTimes(2);
         plain.outlineMethod = Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL;
+        scene.onBeforeRenderObservable.notifyObservers(scene);
         expect(createdFormats.slice(3)).toEqual([Constants.TEXTUREFORMAT_R]);
         layer.dispose();
+    });
+
+    it("should keep a normalized format with a green channel, and replace a normalized one without by its two-channel form", () => {
+        const createdFormats: number[] = [];
+        const createRenderTargetTexture = engine.createRenderTargetTexture.bind(engine);
+        vi.spyOn(engine, "createRenderTargetTexture").mockImplementation((size, options) => {
+            createdFormats.push((options as { format: number }).format);
+            return createRenderTargetTexture(size, options);
+        });
+        const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const options = { outlineMethod: Antialiased, mainTextureType: Constants.TEXTURETYPE_UNSIGNED_SHORT };
+
+        for (const format of [Constants.TEXTUREFORMAT_RG16_UNORM, Constants.TEXTUREFORMAT_RGBA16_UNORM, Constants.TEXTUREFORMAT_BGRA]) {
+            new SelectionOutlineLayer("outline", scene, { ...options, mainTextureFormat: format });
+        }
+        expect(createdFormats).toEqual([Constants.TEXTUREFORMAT_RG16_UNORM, Constants.TEXTUREFORMAT_RGBA16_UNORM, Constants.TEXTUREFORMAT_BGRA]);
+        expect(warn).not.toHaveBeenCalled();
+
+        // A 16-bit normalized single channel becomes 16-bit normalized RG, which suits the same unsigned short type
+        new SelectionOutlineLayer("outline", scene, { ...options, mainTextureFormat: Constants.TEXTUREFORMAT_R16_UNORM });
+        expect(createdFormats.slice(3)).toEqual([Constants.TEXTUREFORMAT_RG16_UNORM]);
+        expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it("should change the mask for a new outline method before the next render, also when switched while the mask renders", async () => {
+        const camera = new FreeCamera("maskCamera", new Vector3(0, 0, -10), scene);
+        camera.setTarget(Vector3.Zero());
+        scene.activeCamera = camera;
+        const createdFormats: number[] = [];
+        const createRenderTargetTexture = engine.createRenderTargetTexture.bind(engine);
+        vi.spyOn(engine, "createRenderTargetTexture").mockImplementation((size, options) => {
+            createdFormats.push((options as { format: number }).format);
+            return createRenderTargetTexture(size, options);
+        });
+        vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false, mainTextureFormat: Constants.TEXTUREFORMAT_R });
+        const box = MeshBuilder.CreateBox("box", {}, scene);
+        box.material = new StandardMaterial("boxMaterial", scene);
+        layer.addSelection(box);
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+            await vi.dynamicImportSettled();
+        }
+
+        // Switch from a callback of the mask render: the mask being rendered is the one compose samples
+        let renderedMask: unknown = null;
+        let composedMask: unknown = null;
+        const switchObserver = layer.onBeforeRenderMeshToEffect.addOnce(() => {
+            layer.outlineMethod = Antialiased;
+            renderedMask = layer.mainTexture;
+        });
+        const composeObserver = layer.onBeforeComposeObservable.add(() => (composedMask = layer.mainTexture));
+        const dispose = vi.spyOn(layer.mainTexture, "dispose");
+        scene.render();
+        expect(renderedMask).not.toBeNull();
+        expect(composedMask).toBe(renderedMask);
+        expect(dispose).not.toHaveBeenCalled();
+        expect(layer.mainTexture).toBe(renderedMask);
+
+        // Before the next mask render, the mask is created again for the antialiased outline, which needs the green channel
+        scene.render();
+        expect(dispose).toHaveBeenCalledTimes(1);
+        expect(layer.mainTexture).not.toBe(renderedMask);
+        expect(createdFormats.at(-1)).toBe(Constants.TEXTUREFORMAT_RG);
+        expect(composedMask).toBe(layer.mainTexture);
+        layer.onBeforeRenderMeshToEffect.remove(switchObserver);
+        layer.onBeforeComposeObservable.remove(composeObserver);
     });
 
     it("should compare camera space depths by sign, in the scene's handedness, also when it changes, for the antialiased outline", () => {
@@ -567,6 +640,26 @@ describe("SelectionOutlineLayer", () => {
             expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
             layer.onBeforeComposeObservable.remove(observer);
             engine.setAlphaEquation(Constants.ALPHA_EQUATION_ADD);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+
+            // Native applies an equation to every target but caches it for the one given: any cached MIN gets the whole screen
+            engine.setAlphaEquation(Constants.ALPHA_EQUATION_MIN, 1);
+            expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
+            engine.setAlphaEquation(Constants.ALPHA_EQUATION_ADD, 1);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+        });
+
+        it("should draw the outline over the whole screen when a callback sets a MIN blend equation in the engine's blend state", async () => {
+            const { layer } = await createSelectedBox(2);
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+
+            // Set on the blend state directly, so the engine's cached equation stays ADD
+            const observer = layer.onBeforeComposeObservable.add(() =>
+                engine.alphaState.setAlphaEquationParameters(Constants.GL_ALPHA_EQUATION_MIN, Constants.GL_ALPHA_EQUATION_MIN)
+            );
+            expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
+            layer.onBeforeComposeObservable.remove(observer);
+            engine.alphaState.setAlphaEquationParameters(Constants.GL_ALPHA_EQUATION_ADD, Constants.GL_ALPHA_EQUATION_ADD);
             expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
         });
 
