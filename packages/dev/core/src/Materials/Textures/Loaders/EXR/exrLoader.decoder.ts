@@ -282,7 +282,9 @@ export async function CreateDecoderAsync(header: IEXRHeader, dataView: DataView,
     if (header.lineOrder === "INCREASING_Y") {
         decoder.scanOrder = (y) => y;
     } else {
-        decoder.scanOrder = (y) => decoder.height - 1 - y;
+        // The blocks are stored from the last one to the first one, but the lines in a block are still in the usual order
+        const lastBlockStart = decoder.height - 1 - ((decoder.height - 1) % decoder.scanlineBlockSize);
+        decoder.scanOrder = (y) => lastBlockStart - y;
     }
 
     switch (decoder.outputChannels) {

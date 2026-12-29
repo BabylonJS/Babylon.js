@@ -39,6 +39,16 @@ const DwaaImage =
 const DwabImage =
     "di8xAQIAAABjaGFubmVscwBjaGxpc3QAPQAAAERlcHRoLlIAAAAAAAAAAAABAAAAAQAAAEcAAgAAAAAAAAABAAAAAQAAAFIAAgAAAAAAAAABAAAAAQAAAABjb21wcmVzc2lvbgBjb21wcmVzc2lvbgABAAAACWRhdGFXaW5kb3cAYm94MmkAEAAAAAAAAAAAAAAABwAAACcAAABkaXNwbGF5V2luZG93AGJveDJpABAAAAAAAAAAAAAAAAcAAAAnAAAAbGluZU9yZGVyAGxpbmVPcmRlcgABAAAAAHBpeGVsQXNwZWN0UmF0aW8AZmxvYXQABAAAAAAAgD9zY3JlZW5XaW5kb3dDZW50ZXIAdjJmAAgAAAAAAAAAAAAAAHNjcmVlbldpbmRvd1dpZHRoAGZsb2F0AAQAAAAAAIA/dHlwZQBzdHJpbmcADQAAAHNjYW5saW5laW1hZ2UAZAEAAAAAAAAAAAAAigEAAAIAAAAAAAAAAAUAAAAAAACBAAAAAAAAAIgAAAAAAAAAHwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABiAAAAAAAAAAoAAAAAAAAAAQAAAAAAAAAKAFIAFAJHACQCeNqFw5sagwAAhuGd186D4WA4GA4Hw8FwMBwMwyAMwiDsAsIgDMIgDIMwCIMw6A7+732edwT+MIe3se7DDn4negovU92FDXzP9Bie5roNK/hc6CE0lroJC3g39AD28LfSM3hd6x5s4WejJ/C81R1Yw9dOj+Bxr1uwhI+DPgDABaZpeNo9jMENwjAMRZ+AHtiAERijIzFCR+iBA6pCFFBAOTYB7h2ih25jHCMqy1/W+0+G06cLjYTEeS/cEOjeXBvhR4KRF+rwpP+TQ6lO+zDiKjlmBiVxJTpLWQq+u+MnNektL6DbE3b2K+WUcW3ATdEcS7B16nhkHueRQa+BuBFibbdirUO+nhVMxHheARQA6/9gljnfzyNDmNfJy4GBgIBjmYSAgHD7Csk=";
 
+// Images with Y = 0.5 + y / 64 that OpenEXR wrote from the last line to the first one. Blocks have 32 lines with PIZ and DWAA, and 256 with DWAB
+const DecreasingLines = {
+    // 1x40 pixels
+    PIZ: "di8xAQIAAABjaGFubmVscwBjaGxpc3QAEwAAAFkAAQAAAAAAAAABAAAAAQAAAABjb21wcmVzc2lvbgBjb21wcmVzc2lvbgABAAAABGRhdGFXaW5kb3cAYm94MmkAEAAAAAAAAAAAAAAAAAAAACcAAABkaXNwbGF5V2luZG93AGJveDJpABAAAAAAAAAAAAAAAAAAAAAnAAAAbGluZU9yZGVyAGxpbmVPcmRlcgABAAAAAXBpeGVsQXNwZWN0UmF0aW8AZmxvYXQABAAAAAAAgD9zY3JlZW5XaW5kb3dDZW50ZXIAdjJmAAgAAAAAAAAAAAAAAHNjcmVlbldpbmRvd1dpZHRoAGZsb2F0AAQAAAAAAIA/dHlwZQBzdHJpbmcADQAAAHNjYW5saW5laW1hZ2UAWgEAAAAAAABCAQAAAAAAACAAAAAQAAAAADwQPCA8MDxAPFA8YDxwPAAAAABAAAAAADggOEA4YDiAOKA4wDjgOAA5IDlAOWA5gDmgOcA54DkAOiA6QDpgOoA6oDrAOuA6ADsgO0A7YDuAO6A7wDvgOw==",
+    // 16x56 pixels
+    DWAA: "di8xAQIAAABjaGFubmVscwBjaGxpc3QAEwAAAFkAAQAAAAAAAAABAAAAAQAAAABjb21wcmVzc2lvbgBjb21wcmVzc2lvbgABAAAACGRhdGFXaW5kb3cAYm94MmkAEAAAAAAAAAAAAAAADwAAADcAAABkaXNwbGF5V2luZG93AGJveDJpABAAAAAAAAAAAAAAAA8AAAA3AAAAbGluZU9yZGVyAGxpbmVPcmRlcgABAAAAAXBpeGVsQXNwZWN0UmF0aW8AZmxvYXQABAAAAAAAgD9zY3JlZW5XaW5kb3dDZW50ZXIAdjJmAAgAAAAAAAAAAAAAAHNjcmVlbldpbmRvd1dpZHRoAGZsb2F0AAQAAAAAAIA/dHlwZQBzdHJpbmcADQAAAHNjYW5saW5laW1hZ2UAtAMAAAAAAABCAQAAAAAAACAAAABqAgAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9QEAAAAAAAAXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAYAWQAEAQAAAAAL/wAAyQEAAMAAAAAAAAAAD//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////OBP///////+oX////////qE////QX///9Bf//////////lF/+RP////////////////////////////x0X+ZF/2Rf////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////mA/Q/BAxQIYGZHDYYGZHDYVc3Wwq5uthEw+KwiYfFXheAQwA8/8YgLWAr4BMgICAgIAkfgXJAAAAAH4CAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAgAAAAAAABsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQgAAAAAAAAAIAAAAAAAAAAAAAAAAAAAABgBZAAQBAAAAAAv/AADPAQAACgEAAAAAAAAP/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////84F////////6hf///////+oT////////qE/+Rf/kX//////////5Rf/kX85F/eRf//////////////////////////Uhf1EX9xF/iRf///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9IP0PwUQUq355Hqt+eR6qDzAYLVQeYDBapflmNUvyzGqH5JjVD8kxgHheARAA7/8egBiACYD+gAmAgICBgICAM+QGyA==",
+    // 8x40 pixels
+    DWAB: "di8xAQIAAABjaGFubmVscwBjaGxpc3QAEwAAAFkAAQAAAAAAAAABAAAAAQAAAABjb21wcmVzc2lvbgBjb21wcmVzc2lvbgABAAAACWRhdGFXaW5kb3cAYm94MmkAEAAAAAAAAAAAAAAABwAAACcAAABkaXNwbGF5V2luZG93AGJveDJpABAAAAAAAAAAAAAAAAcAAAAnAAAAbGluZU9yZGVyAGxpbmVPcmRlcgABAAAAAXBpeGVsQXNwZWN0UmF0aW8AZmxvYXQABAAAAAAAgD9zY3JlZW5XaW5kb3dDZW50ZXIAdjJmAAgAAAAAAAAAAAAAAHNjcmVlbldpbmRvd1dpZHRoAGZsb2F0AAQAAAAAAIA/dHlwZQBzdHJpbmcADQAAAHNjYW5saW5laW1hZ2UAOgEAAAAAAAAAAAAAbwIAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwBAAAAAAAAFQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAqAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAGAFkABAEAAAAAC/8AANEBAACyAAAAAAAAAA//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////zgX////////qF////////6hP///0G////QX/5G/+Rv///////+ob/5G/+RvzkX95F////////////////////////+cX9pF/URf3EX+JF////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0g/Q/BBBax+eQtVk5hwDqp+LJdUvxJLqgnDHAGAeF4BCgD1/x4YCf7broCBgIEW1ATJ",
+};
+
 /**
  * Builds an uncompressed EXR file with one row of pixels.
  * @param channels defines the values of each channel, a Uint32Array is stored as UINT and the others as HALF. The names must be in alphabetical order
@@ -181,6 +191,15 @@ describe("EXR texture loader", () => {
         expect(data).toHaveLength(pixels.length);
         // The compression is lossy
         expect(Math.max(...pixels.map((value, i) => Math.abs(value - data![i])))).toBeLessThan(0.01);
+    });
+
+    it.each(Object.entries(DecreasingLines))("reads %s blocks that are stored from the bottom up", async (_compression, base64) => {
+        const { width, height, data } = await ReadExrDataAsync(decodeFile(base64).buffer);
+
+        const pixels = createPixels(width, height, (_x, y) => [0.5 + y / 64]);
+        expect(data).toHaveLength(pixels.length);
+        // DWA compression is lossy, but a pixel must be closer to its own line than to the next one
+        expect(Math.max(...pixels.map((value, i) => Math.abs(value - data![i])))).toBeLessThan(1 / 128);
     });
 
     it.each([
