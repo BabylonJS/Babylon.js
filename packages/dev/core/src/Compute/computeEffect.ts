@@ -7,6 +7,7 @@ import { Finalize, Initialize, PreProcess } from "../Engines/Processors/shaderPr
 import { type _IProcessingOptions } from "../Engines/Processors/shaderProcessingOptions";
 import { ShaderStore } from "../Engines/shaderStore";
 import { ShaderLanguage } from "../Materials/shaderLanguage";
+import { _GetErrorText } from "../Materials/effect.functions";
 
 import { type AbstractEngine } from "../Engines/abstractEngine";
 import { type ComputeCompilationMessages } from "../Engines/Extensions/engine.computeShader";
@@ -445,7 +446,7 @@ export class ComputeEffect {
         } catch (e) {
             let err = "" + e;
             if (e instanceof Error && e.stack) {
-                err = e.stack;
+                err = _GetErrorText(e);
             }
             this._processCompilationErrors(err, previousPipelineContext);
         }

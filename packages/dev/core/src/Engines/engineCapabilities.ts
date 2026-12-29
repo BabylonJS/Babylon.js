@@ -51,6 +51,8 @@ export interface EngineCapabilities {
     astc: any; //WEBGL_compressed_texture_astc;
     /** Defines if bptc texture compression is supported */
     bptc: any; //EXT_texture_compression_bptc;
+    /** Defines if rgtc (BC4 and BC5) texture compression is supported */
+    rgtc?: any; //EXT_texture_compression_rgtc;
     /** Defines if float textures are supported */
     textureFloat: boolean;
     /** Defines if vertex array objects are supported */

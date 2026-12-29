@@ -295,8 +295,8 @@ export class InputManager {
         if (canvas) {
             canvas.tabIndex = engine.canvasTabIndex;
 
-            // Restore pointer
-            if (!scene.doNotHandleCursors) {
+            // Restore pointer (an OffscreenCanvas has no style)
+            if (!scene.doNotHandleCursors && canvas.style) {
                 canvas.style.cursor = scene.defaultCursor;
             }
         }
@@ -486,7 +486,7 @@ export class InputManager {
         if (pickResult?.pickedMesh) {
             this.setPointerOverMesh(pickResult.pickedMesh, evt.pointerId, pickResult, evt);
 
-            if (!scene.doNotHandleCursors && canvas && this._pointerOverMesh) {
+            if (!scene.doNotHandleCursors && canvas?.style && this._pointerOverMesh) {
                 const actionManager = this._pointerOverMesh._getActionManagerForTrigger();
                 if (actionManager && actionManager.hasPointerTriggers) {
                     canvas.style.cursor = actionManager.hoverCursor || scene.hoverCursor;
@@ -2042,8 +2042,8 @@ export class InputManager {
             this._deviceSourceManager!.dispose();
             this._deviceSourceManager = null;
 
-            // Cursor
-            if (this._alreadyAttachedTo && !this._scene.doNotHandleCursors) {
+            // Cursor (an OffscreenCanvas has no style)
+            if (this._alreadyAttachedTo?.style && !this._scene.doNotHandleCursors) {
                 this._alreadyAttachedTo.style.cursor = this._scene.defaultCursor;
             }
 

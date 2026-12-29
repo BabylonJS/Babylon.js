@@ -631,6 +631,7 @@ export class ThinEngine extends AbstractEngine {
             maxAnisotropy: 1,
             astc: this._gl.getExtension("WEBGL_compressed_texture_astc") || this._gl.getExtension("WEBKIT_WEBGL_compressed_texture_astc"),
             bptc: this._gl.getExtension("EXT_texture_compression_bptc") || this._gl.getExtension("WEBKIT_EXT_texture_compression_bptc"),
+            rgtc: this._gl.getExtension("EXT_texture_compression_rgtc"),
             s3tc: this._gl.getExtension("WEBGL_compressed_texture_s3tc") || this._gl.getExtension("WEBKIT_WEBGL_compressed_texture_s3tc"),
             // eslint-disable-next-line @typescript-eslint/naming-convention
             s3tc_srgb: this._gl.getExtension("WEBGL_compressed_texture_s3tc_srgb") || this._gl.getExtension("WEBKIT_WEBGL_compressed_texture_s3tc_srgb"),
@@ -3725,7 +3726,8 @@ export class ThinEngine extends AbstractEngine {
 
         texture._uploadedCompressedFormat = internalFormat;
 
-        if (texture.generateMipMaps) {
+        // texStorage2D is WebGL 2 only: WebGL 1 allocates each level when it is uploaded
+        if (texture.generateMipMaps && this.webGLVersion > 1) {
             const webGLHardwareTexture = texture._hardwareTexture as WebGLHardwareTexture;
             if (!webGLHardwareTexture.memoryAllocated) {
                 gl.texStorage2D(

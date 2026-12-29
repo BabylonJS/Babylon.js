@@ -23,6 +23,7 @@ import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
 import {
     type IPipelineGenerationOptions,
+    _GetErrorText,
     _ProcessShaderCode,
     getCachedPipeline,
     createAndPreparePipelineContext,
@@ -1505,7 +1506,7 @@ export class Effect implements IDisposable {
 
     /** @internal */
     public _processCompilationErrors(e: any, previousPipelineContext: Nullable<IPipelineContext> = null, allowFallbacks = true, unpreparedDefines?: string) {
-        this._compilationError = typeof e?.stack === "string" ? e.stack : (e?.message ?? String(e));
+        this._compilationError = _GetErrorText(e);
         const attributesNames = this._attributesNames;
         const fallbacks = this._fallbacks;
         const preparation = this._preparation;

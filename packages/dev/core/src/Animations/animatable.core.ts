@@ -298,8 +298,15 @@ export class Animatable {
 
         if (runtimeAnimations[0]) {
             const fps = runtimeAnimations[0].animation.framePerSecond;
-            this._frameToSyncFromJump = this._frameToSyncFromJump ?? runtimeAnimations[0].currentFrame;
-            const delay = this.speedRatio === 0 ? 0 : (((frame - this._frameToSyncFromJump) / fps) * 1000) / this.speedRatio;
+            let jump: number;
+            if (this._localDelayOffset === null) {
+                // Before the first step the clock is at the start of the range, and currentFrame is not set yet
+                jump = runtimeAnimations[0]._getJumpFromStart(frame, this.fromFrame, this.toFrame, this.speedRatio);
+            } else {
+                this._frameToSyncFromJump = this._frameToSyncFromJump ?? runtimeAnimations[0].currentFrame;
+                jump = frame - this._frameToSyncFromJump;
+            }
+            const delay = this.speedRatio === 0 ? 0 : ((jump / fps) * 1000) / this.speedRatio;
             this._manualJumpDelay = -delay;
         }
 
@@ -439,7 +446,7 @@ export class Animatable {
         }
 
         if (this._manualJumpDelay !== null) {
-            this._localDelayOffset += this.speedRatio < 0 ? -this._manualJumpDelay : this._manualJumpDelay;
+            this._localDelayOffset += this._manualJumpDelay;
             this._manualJumpDelay = null;
             this._frameToSyncFromJump = null;
         }

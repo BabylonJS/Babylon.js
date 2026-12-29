@@ -321,9 +321,14 @@
             // The refraction samples the reflection texture, so it maps the refracted direction as the reflection maps its own.
             #ifdef DISPERSION
                 for (var i: i32 = 0; i < 3; i++) {
-                    let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, refractedViewVectors[i]);
+                    let iblRefractionDirection: vec3f = refractedViewVectors[i];
             #else
-                let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, refractedViewVector);
+                let iblRefractionDirection: vec3f = refractedViewVector;
+            #endif
+            #ifdef REFLECTIONMAP_3D
+                let iblRefractionCoords: vec3f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, iblRefractionDirection);
+            #else
+                let iblRefractionCoords: vec2f = createReflectionCoordsFromDirection(fragmentInputs.vPositionW, iblRefractionDirection);
             #endif
             #ifdef DISPERSION
                 forwardScatteredEnvironmentLight[i] = sampleRadiance(transmission_roughness_alpha, uniforms.vReflectionMicrosurfaceInfos.rgb, uniforms.vReflectionInfos

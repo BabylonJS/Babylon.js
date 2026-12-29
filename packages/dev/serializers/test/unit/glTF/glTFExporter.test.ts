@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { VertexBuffer } from "core/Buffers/buffer";
+import { Camera } from "core/Cameras/camera";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -186,6 +189,89 @@ describe("glTF exporter", () => {
             expect(rows.sort(byPosition)).toEqual(expectedRows.sort(byPosition));
         });
 
+        describe("quantized attributes", () => {
+            const formats = [
+                { name: "SHORT normalized", componentType: 5122, normalized: true, createArray: (values: number[]) => new Int16Array(values), one: 32767 },
+                { name: "UNSIGNED_SHORT normalized", componentType: 5123, normalized: true, createArray: (values: number[]) => new Uint16Array(values), one: 65535 },
+                { name: "UNSIGNED_SHORT", componentType: 5123, normalized: false, createArray: (values: number[]) => new Uint16Array(values), one: 1000 },
+                { name: "UNSIGNED_BYTE", componentType: 5121, normalized: false, createArray: (values: number[]) => new Uint8Array(values), one: 100 },
+                { name: "SHORT", componentType: 5122, normalized: false, createArray: (values: number[]) => new Int16Array(values), one: 32767 },
+                { name: "SHORT normalized with the minimum in", componentType: 5122, normalized: true, createArray: (values: number[]) => new Int16Array(values), one: -32768 },
+                { name: "SHORT with the minimum in", componentType: 5122, normalized: false, createArray: (values: number[]) => new Int16Array(values), one: -32768 },
+                { name: "BYTE with the minimum in", componentType: 5120, normalized: false, createArray: (values: number[]) => new Int8Array(values), one: -128 },
+            ];
+
+            const getBounds = (one: number) => ({ min: [Math.min(0, one), Math.min(0, one), 0], max: [Math.max(0, one), Math.max(0, one), 0] });
+
+            /** A triangle whose positions, scaled by the node, have the given format. */
+            const createQuantizedGltf = ({ componentType, normalized, createArray, one }: (typeof formats)[number]) => {
+                const gltf = CreateTriangleGltf();
+                const positions = createArray([0, 0, 0, 0, one, 0, 0, 0, 0, one, 0, 0]);
+                gltf.buffers.push({ byteLength: positions.byteLength, uri: ToDataUri(positions) });
+                gltf.bufferViews.push({ buffer: 1, byteOffset: 0, byteLength: positions.byteLength, byteStride: positions.byteLength / 3 });
+                gltf.accessors.push({ bufferView: 3, componentType, normalized, count: 3, type: "VEC3" as IAccessor["type"], ...getBounds(one) });
+                gltf.meshes[0].primitives[0].attributes.POSITION = 3;
+                const scale = normalized ? 1 : 1 / Math.abs(one);
+                gltf.nodes[0].scale = [scale, scale, scale];
+                gltf.extensionsUsed = ["KHR_mesh_quantization"];
+                gltf.extensionsRequired = ["KHR_mesh_quantization"];
+                return gltf;
+            };
+
+            it.each(formats)("round trips $name positions with their bounds and KHR_mesh_quantization", async (format) => {
+                const { gltf, bin } = await RoundTripGltfWithBinaryAsync(testScene.scene, createQuantizedGltf(format));
+
+                const accessorIndex = gltf.meshes[0].primitives[0].attributes.POSITION;
+                const { componentType, normalized, one } = format;
+                expect(gltf.accessors[accessorIndex]).toMatchObject({ componentType, normalized, ...getBounds(one) });
+                expect(ReadAccessor(gltf, bin, accessorIndex)).toEqual([0, 0, 0, one, 0, 0, 0, one, 0]);
+                expect(gltf.extensionsUsed).toEqual(["KHR_mesh_quantization"]);
+                expect(gltf.extensionsRequired).toEqual(["KHR_mesh_quantization"]);
+            });
+
+            it.each(formats)("keeps $name positions in place when the root of a left-handed scene is moved", async (format) => {
+                const { scene } = testScene;
+                await ImportGltfAsync(scene, createQuantizedGltf(format));
+                // The root node is exported now, so the exporter mirrors the vertices.
+                scene.getMeshByName("__root__")!.position.x = 5;
+
+                const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+                const imported = CreateTestScene();
+                try {
+                    gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+                    await ImportGltfAsync(imported.scene, gltf);
+                    const getWorldGeometry = (mesh: AbstractMesh) => {
+                        const world = mesh.computeWorldMatrix(true);
+                        const { minimumWorld, maximumWorld } = mesh.getBoundingInfo().boundingBox;
+                        const positions = mesh.getVerticesData(VertexBuffer.PositionKind)!;
+                        const corners = [0, 3, 6].map((offset) => Vector3.TransformCoordinates(Vector3.FromArray(positions, offset), world));
+                        return [minimumWorld, maximumWorld, ...corners].flatMap((vector) => vector.asArray());
+                    };
+                    const expected = getWorldGeometry(scene.getMeshByName("triangle")!);
+                    const actual = getWorldGeometry(imported.scene.getMeshByName("triangle")!);
+                    actual.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 4));
+                } finally {
+                    imported.dispose();
+                }
+            });
+
+            it.each([
+                { type: "SHORT", normalized: true, needsExtension: true },
+                { type: "UNSIGNED_SHORT", normalized: false, needsExtension: true },
+                { type: "UNSIGNED_SHORT", normalized: true, needsExtension: false },
+            ] as const)("requires KHR_mesh_quantization for $type texture coordinates (normalized: $normalized): $needsExtension", async ({ type, normalized, needsExtension }) => {
+                const { engine, scene } = testScene;
+                const box = CreateBox("box", {}, scene);
+                const uvs = new (type === "SHORT" ? Int16Array : Uint16Array)(48).fill(1);
+                box.setVerticesBuffer(new VertexBuffer(engine, uvs, VertexBuffer.UVKind, { type: VertexBuffer[type], normalized, size: 2, updatable: false }));
+
+                const gltf = await ExportGltfAsync(scene, { exportUnusedUVs: true });
+
+                expect(gltf.extensionsRequired).toEqual(needsExtension ? ["KHR_mesh_quantization"] : undefined);
+            });
+        });
+
         it("omits texture coordinates that no texture uses unless exportUnusedUVs is set", async () => {
             const box = CreateBox("box", {}, testScene.scene);
             expect(box.isVerticesDataPresent("uv")).toBe(true);
@@ -308,6 +394,53 @@ describe("glTF exporter", () => {
             expect(persp.perspective.zfar).toBeCloseTo(50);
             expect(ortho.orthographic).toMatchObject({ znear: 0.5, zfar: 20 });
             expect(ortho.orthographic.xmag / ortho.orthographic.ymag).toBeCloseTo(2);
+        });
+
+        it.each([
+            { name: "a horizontal field of view", fov: 1.2, fovMode: Camera.FOVMODE_HORIZONTAL_FIXED, maxZ: 100 },
+            { name: "a wide horizontal field of view", fov: 2.5, fovMode: Camera.FOVMODE_HORIZONTAL_FIXED, maxZ: 100 },
+            { name: "a vertical field of view and no far plane", fov: 0.8, fovMode: Camera.FOVMODE_VERTICAL_FIXED, maxZ: 0 },
+        ])("keeps the projection of a camera with $name", async ({ fov, fovMode, maxZ }) => {
+            const { scene } = testScene;
+            const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+            camera.fov = fov;
+            camera.fovMode = fovMode;
+            camera.maxZ = maxZ;
+
+            const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+            expect("zfar" in gltf.cameras![0].perspective!).toBe(maxZ !== 0);
+            const imported = CreateTestScene();
+            try {
+                gltf.buffers = [{ byteLength: bin.byteLength, uri: ToDataUri(new Uint8Array(bin)) }];
+                await ImportGltfAsync(imported.scene, gltf);
+                const projection = imported.scene.cameras[0].getProjectionMatrix().asArray();
+                camera
+                    .getProjectionMatrix()
+                    .asArray()
+                    .forEach((value, index) => expect(projection[index]).toBeCloseTo(value, 5));
+            } finally {
+                imported.dispose();
+            }
+        });
+
+        it.each([
+            { left: 0, right: 10, bottom: 0, top: 4, xmag: 5, ymag: 2 },
+            { left: -10, right: 0, bottom: -4, top: 0, xmag: 5, ymag: 2 },
+            // Bounds that are not set are the ones of the 512x256 canvas.
+            { left: null, right: null, bottom: null, top: null, xmag: 256, ymag: 128 },
+            { left: null, right: 100, bottom: -64, top: null, xmag: 178, ymag: 96 },
+        ])("exports the size of an orthographic camera from $left to $right and from $bottom to $top", async ({ left, right, bottom, top, xmag, ymag }) => {
+            const camera = new FreeCamera("camera", Vector3.Zero(), testScene.scene);
+            camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
+            camera.orthoLeft = left;
+            camera.orthoRight = right;
+            camera.orthoBottom = bottom;
+            camera.orthoTop = top;
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            expect(gltf.cameras![0].orthographic).toMatchObject({ xmag, ymag });
         });
     });
 

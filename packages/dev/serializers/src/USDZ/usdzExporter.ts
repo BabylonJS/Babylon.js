@@ -10,13 +10,14 @@ import { type Texture } from "core/Materials/Textures/texture";
 import { Color3 } from "core/Maths/math.color";
 import { Matrix, Vector2 } from "core/Maths/math.vector";
 import { type Geometry } from "core/Meshes/geometry";
+import { type InstancedMesh } from "core/Meshes/instancedMesh";
 import { type Mesh } from "core/Meshes/mesh";
 import { DumpTools } from "core/Misc/dumpTools";
 import { GetMimeType } from "core/Misc/fileTools";
 import { Tools } from "core/Misc/tools";
 import { type Scene } from "core/scene";
 import { type FloatArray, type Nullable } from "core/types";
-import { IsNoopNode } from "../exportUtils";
+import { ConvertHandednessMatrix, IsNoopNode } from "../exportUtils";
 import { GetTextureDataAsync } from "core/Misc/textureTools";
 import { ImageMimeType } from "babylonjs-gltf2interface";
 import { GetCachedImageAsync } from "../exportImageUtils";
@@ -250,12 +251,12 @@ function BuildMatrixRow(array: number[], offset: number) {
     return `(${array[offset + 0]}, ${array[offset + 1]}, ${array[offset + 2]}, ${array[offset + 3]})`;
 }
 
-function BuildXform(mesh: Mesh, matrix: Matrix) {
+function BuildXform(mesh: Mesh, matrix: Matrix, geometryFileName: string) {
     const name = "Object_" + mesh.uniqueId;
     const transform = BuildMatrix(matrix);
 
     return `def Xform "${name}" (
-	prepend references = @./geometries/Geometry_${mesh.geometry!.uniqueId}.usda@</Geometry>
+	prepend references = @./${geometryFileName}@</Geometry>
 	prepend apiSchemas = ["MaterialBindingAPI"]
 )
 {
@@ -603,9 +604,24 @@ ${samplers.join("\n")}
 `;
 }
 
+/**
+ * Converts a transform of a left-handed scene to the right-handed system of USD.
+ * The vertices are mirrored on the X-axis, so the positions and rotations have to be mirrored too. Otherwise the meshes would be right on their own,
+ * but not where they are relative to each other.
+ * @param matrix The world matrix in the scene
+ * @returns The transform in USD, for mirrored vertices
+ */
+function ConvertTransformToRightHanded(matrix: Matrix) {
+    return ConvertHandednessMatrix.multiply(matrix).multiply(ConvertHandednessMatrix);
+}
+
 function BuildCamera(camera: Camera, options: IUSDZExportOptions) {
     const name = "Camera_" + camera.uniqueId;
-    const matrix = Matrix.RotationY(Math.PI).multiply(camera.getWorldMatrix()); // work towards positive z
+    let matrix = camera.getWorldMatrix();
+    if (!camera.getScene().useRightHandedSystem) {
+        // A camera of a left-handed scene looks towards positive z, in USD towards negative z
+        matrix = Matrix.RotationY(Math.PI).multiply(ConvertTransformToRightHanded(matrix));
+    }
 
     const transform = BuildMatrix(matrix);
 
@@ -642,11 +658,12 @@ function BuildCamera(camera: Camera, options: IUSDZExportOptions) {
     }
 }
 
-function ExtractMeshInformations(mesh: Mesh) {
+function ExtractMeshInformations(mesh: Mesh | InstancedMesh) {
     mesh.computeWorldMatrix(true);
-    const matrix = mesh.getWorldMatrix().clone();
+    let matrix = mesh.getWorldMatrix().clone();
     const sceneIsRightHanded = mesh.getScene().useRightHandedSystem;
-    let sideOrientation = mesh.material?._getEffectiveOrientation(mesh) ?? mesh.sideOrientation;
+    const sourceMesh = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : (mesh as Mesh);
+    let sideOrientation = mesh.material?._getEffectiveOrientation(sourceMesh) ?? sourceMesh.sideOrientation;
     let convertToRightHanded = !sceneIsRightHanded;
 
     // Search for a root conversion node from the glTF loader in the mesh's ancestors.
@@ -662,6 +679,10 @@ function ExtractMeshInformations(mesh: Mesh) {
             break;
         }
         current = current.parent;
+    }
+
+    if (convertToRightHanded) {
+        matrix = ConvertTransformToRightHanded(matrix);
     }
 
     if (matrix.determinant() < 0) {
@@ -731,8 +752,9 @@ export async function USDZExportAsync(scene: Scene, options: Partial<IUSDZExport
         const supportedMaterials = ["StandardMaterial", "PBRMaterial", "PBRMetallicRoughnessMaterial"];
 
         if (supportedMaterials.indexOf(material.getClassName()) !== -1) {
-            const geometryFileName = "geometries/Geometry_" + geometry.uniqueId + ".usda";
             const { matrix, windingOrder, convertToRightHanded } = ExtractMeshInformations(mesh);
+            // The winding order and the conversion can differ between meshes with the same geometry, like a clone that was moved out of a loaded asset
+            const geometryFileName = `geometries/Geometry_${geometry.uniqueId}_${windingOrder}${convertToRightHanded ? "_converted" : ""}.usda`;
 
             if (!(geometryFileName in files)) {
                 const meshObject = BuildMeshObject(geometry, localOptions, windingOrder, convertToRightHanded);
@@ -743,7 +765,7 @@ export async function USDZExportAsync(scene: Scene, options: Partial<IUSDZExport
                 materialToExports[material.uniqueId] = material;
             }
 
-            output += BuildXform(mesh, matrix);
+            output += BuildXform(mesh, matrix, geometryFileName);
         } else {
             Tools.Warn("USDZExportAsync does not support this material type: " + material.getClassName());
         }

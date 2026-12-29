@@ -3,17 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
-import { _ExrTextureLoader } from "core/Materials/Textures/Loaders/exrTextureLoader";
+import { CompressionCodes } from "core/Materials/Textures/Loaders/EXR/exrLoader.core";
+import { _ExrTextureLoader, ReadExrDataAsync } from "core/Materials/Textures/Loaders/exrTextureLoader";
 import { FromHalfFloat, ToHalfFloat } from "core/Misc/halfFloat";
+import { Logger } from "core/Misc/logger";
 
 const HalfPixelType = 1;
 
 /**
  * Builds an uncompressed EXR file with one row of half float pixels.
  * @param channels defines the values of each channel, the names must be in alphabetical order
+ * @param compression defines the compression named in the header, the pixels are never compressed
  * @returns the content of the file
  */
-function createExr(channels: Record<string, number[]>): Uint8Array {
+function createExr(channels: Record<string, number[]>, compression = CompressionCodes.NO_COMPRESSION): Uint8Array {
     const names = Object.keys(channels);
     const width = channels[names[0]].length;
     const bytes: number[] = [];
@@ -36,7 +39,7 @@ function createExr(channels: Record<string, number[]>): Uint8Array {
     bytes.push(0);
 
     attribute("compression", "compression", 1);
-    bytes.push(0);
+    bytes.push(compression);
 
     attribute("dataWindow", "box2i", 16);
     int32(0, 0, width - 1, 0);
@@ -83,6 +86,34 @@ describe("EXR texture loader", () => {
         expect(texture.type).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
         expect(texture._gammaSpace).toBe(false);
         expect(Array.from(upload.mock.calls[0][1] as Uint16Array).map(FromHalfFloat)).toEqual(pixels);
+        engine.dispose();
+    });
+
+    it("reports files it can't decode", async () => {
+        const engine = new NullEngine();
+        const texture = new InternalTexture(engine, InternalTextureSource.Url);
+        const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+        const file = createExr({ R: [0.25, 4] }, CompressionCodes.DWAA_COMPRESSION);
+
+        const failedLoading = await new Promise((resolve) => {
+            new _ExrTextureLoader().loadData(file, texture, (_width, _height, _loadMipmap, _isCompressed, _done, failed) => resolve(failed));
+        });
+
+        expect(failedLoading).toBe(true);
+        expect(logError).toHaveBeenLastCalledWith([expect.any(String), new Error("DWAA_COMPRESSION is unsupported")]);
+
+        expect((await ReadExrDataAsync(file.buffer as ArrayBuffer)).data).toBeNull();
+        expect(logError).toHaveBeenCalledTimes(2);
+        expect(logError).toHaveBeenLastCalledWith([expect.any(String), new Error("DWAA_COMPRESSION is unsupported")]);
+        engine.dispose();
+    });
+
+    it("rejects files that end within their header", () => {
+        const engine = new NullEngine();
+        const texture = new InternalTexture(engine, InternalTextureSource.Url);
+        const file = createExr({ R: [0.25, 4] }).slice(0, 12);
+
+        expect(() => new _ExrTextureLoader().loadData(file, texture, vi.fn())).toThrow();
         engine.dispose();
     });
 });

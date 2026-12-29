@@ -10,6 +10,7 @@ import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { type ExternalTexture } from "../../Materials/Textures/externalTexture";
 import { type WebGPUDrawContext } from "./webgpuDrawContext";
 import { type DataBuffer } from "../../Buffers/dataBuffer";
+import { type Nullable } from "../../types";
 
 /**
  * Sampler hash codes are 19 bits long, so using a start value of 2^20 for buffer ids will ensure we can't have any collision with the sampler hash codes
@@ -146,9 +147,9 @@ export class WebGPUCacheBindGroups {
      * @param webgpuPipelineContext
      * @param drawContext
      * @param materialContext
-     * @returns a bind group array
+     * @returns a bind group array, or null if an external texture can't be imported (its video has no frame, for example)
      */
-    public getBindGroups(webgpuPipelineContext: WebGPUPipelineContext, drawContext: WebGPUDrawContext, materialContext: WebGPUMaterialContext): GPUBindGroup[] {
+    public getBindGroups(webgpuPipelineContext: WebGPUPipelineContext, drawContext: WebGPUDrawContext, materialContext: WebGPUMaterialContext): Nullable<GPUBindGroup[]> {
         let bindGroups: GPUBindGroup[] | undefined = undefined;
         let node = WebGPUCacheBindGroups._Cache;
 
@@ -314,7 +315,14 @@ export class WebGPUCacheBindGroups {
                             continue;
                         }
 
-                        entries[j].resource = this._device.importExternalTexture({ source: externalTexture });
+                        try {
+                            entries[j].resource = this._device.importExternalTexture({ source: externalTexture });
+                        } catch (e) {
+                            // Only the import tells if the video has a frame: readyState is too low during a seek, when the last frame can still be imported,
+                            // and high enough for a stream that was never played, which has none
+                            Logger.Warn(`External texture "${name}" can't be imported, the draws that use it are skipped until it can be. ${e}`, 1);
+                            return null;
+                        }
                     } else {
                         Logger.Error(
                             `External texture "${name}" not found in the material context. Make sure you bound it. entry=${JSON.stringify(entry)}, materialContext=${JSON.stringify(

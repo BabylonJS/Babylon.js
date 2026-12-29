@@ -6,8 +6,12 @@ import "core/Animations/animatable";
 import { AnimationKeyInterpolation } from "core/Animations/animationKey";
 import { CubicEase, PowerEase, QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Logger } from "core/Misc/logger";
+import { MorphTarget } from "core/Morph/morphTarget";
+import { MorphTargetManager } from "core/Morph/morphTargetManager";
+import { type Scene } from "core/scene";
 import { AnimationChannelTargetPath, type IAccessor, type IAnimationChannelTarget, type IAnimationSampler } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
 import { _GLTFAnimation } from "serializers/glTF/2.0/glTFAnimation";
@@ -642,6 +646,235 @@ describe("glTF Exporter - animations", () => {
         expect(dependent._key).toBe(dependentPlaybackKey);
     });
 
+    it.each([
+        { handedness: "left", useRightHandedSystem: false },
+        { handedness: "right", useRightHandedSystem: true },
+    ])("keeps the curves between spline keys of a $handedness-handed scene", async ({ useRightHandedSystem }) => {
+        const { scene } = testScene;
+        scene.useRightHandedSystem = useRightHandedSystem;
+        const node = CreateBox("animated", {}, scene);
+        const group = new AnimationGroup("group", scene);
+
+        const move = new Animation("move", "position", 30, Animation.ANIMATIONTYPE_VECTOR3);
+        move.setKeys([
+            { frame: 0, value: Vector3.Zero(), inTangent: Vector3.Zero(), outTangent: new Vector3(0.2, 0.3, 0) },
+            { frame: 30, value: new Vector3(1, 0, 0), inTangent: new Vector3(0, 0.3, 0.1), outTangent: Vector3.Zero() },
+        ]);
+        group.addTargetedAnimation(move, node);
+
+        // Two thirds of a turn between keys, at a constant speed. The scalar part changes its sign on the way.
+        const spin = new Animation("spin", "rotationQuaternion", 30, Animation.ANIMATIONTYPE_QUATERNION);
+        const speed = (Math.PI * 4) / 3 / 10;
+        spin.setKeys(
+            [0, 10, 20, 30].map((frame) => {
+                const halfAngle = (frame * speed) / 2;
+                const tangent = new Quaternion(0, Math.cos(halfAngle), 0, -Math.sin(halfAngle)).scale(speed / 2);
+                return { frame, value: new Quaternion(0, Math.sin(halfAngle), 0, Math.cos(halfAngle)), inTangent: tangent, outTangent: tangent };
+            })
+        );
+        group.addTargetedAnimation(spin, node);
+
+        const stretch = new Animation("stretch", "scaling.y", 30, Animation.ANIMATIONTYPE_FLOAT);
+        stretch.setKeys([
+            { frame: 0, value: 1, inTangent: 0, outTangent: 0 },
+            { frame: 30, value: 2, inTangent: 0.2, outTangent: 0 },
+        ]);
+        group.addTargetedAnimation(stretch, node);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+        expect(gltf.animations![0].samplers.map((sampler) => sampler.interpolation)).toEqual(["CUBICSPLINE", "CUBICSPLINE", "CUBICSPLINE"]);
+
+        const getCorner = (animatedScene: Scene, time: number, x: number) => {
+            const animationGroup = animatedScene.animationGroups[0];
+            animationGroup.start();
+            animationGroup.pause();
+            animationGroup.goToFrame(time * animationGroup.targetedAnimations[0].animation.framePerSecond);
+            return Vector3.TransformCoordinates(new Vector3(x, 2, 3), animatedScene.getNodeByName("animated")!.computeWorldMatrix(true));
+        };
+        const imported = CreateTestScene();
+        try {
+            imported.scene.useRightHandedSystem = useRightHandedSystem;
+            gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+            await ImportGltfAsync(imported.scene, gltf);
+            for (const time of [0, 0.1, 0.25, 0.4, 0.5, 0.75, 0.9, 1]) {
+                const expected = getCorner(scene, time, 1);
+                // The exporter mirrors the geometry of a left-handed scene.
+                const actual = getCorner(imported.scene, time, useRightHandedSystem ? 1 : -1);
+                expect(Vector3.Distance(actual, expected), `at ${time} s`).toBeLessThan(1e-4);
+            }
+        } finally {
+            imported.dispose();
+        }
+    });
+
+    it.each([
+        {
+            label: "linear, as the second key has no in-tangent",
+            keys: [
+                { frame: 0, value: 0, outTangent: 0 },
+                { frame: 30, value: 3 },
+            ],
+            interpolation: "LINEAR",
+            inputs: [0, 1],
+        },
+        {
+            label: "stepped, whatever the tangents are",
+            keys: [
+                { frame: 0, value: 1, inTangent: 0, outTangent: 0, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 30, value: 3, inTangent: 0, outTangent: 0 },
+            ],
+            interpolation: "STEP",
+            inputs: [0, 1],
+        },
+        {
+            label: "stepped, then linear",
+            keys: [
+                { frame: 0, value: 1, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 15, value: 3 },
+                { frame: 30, value: 2 },
+            ],
+            interpolation: "LINEAR",
+            inputs: [0, 0.5 - 2 ** -25, 0.5, 1],
+        },
+        {
+            label: "a spline, then linear and stepped",
+            keys: [
+                { frame: 0, value: 0, outTangent: 0.4 },
+                { frame: 15, value: 1, inTangent: -0.2 },
+                { frame: 45, value: 3, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 60, value: 2 },
+            ],
+            interpolation: "LINEAR",
+            inputs: [0, 0.125, 0.25, 0.375, 0.5, 1.5, 2 - 2 ** -23, 2],
+        },
+    ])("exports the segments of a track as they are played: $label", async ({ keys, interpolation, inputs }) => {
+        const { scene } = testScene;
+        scene.useRightHandedSystem = true;
+        const animation = new Animation("move", "position.x", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys(keys);
+        new AnimationGroup("group", scene).addTargetedAnimation(animation, new TransformNode("animated", scene));
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.125 });
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe(interpolation);
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual(inputs);
+
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(scene, gltf);
+        const { animation: loaded } = scene.animationGroups[1].targetedAnimations[0];
+        // 0.125 s are 3.75 frames: the samples of the spline and points inside of the other segments
+        for (let frame = 0; frame < keys[keys.length - 1].frame; frame += 3.75) {
+            expect(loaded.evaluate((frame / 30) * loaded.framePerSecond).x, `at frame ${frame}`).toBeCloseTo(animation.evaluate(frame), 5);
+        }
+    });
+
+    it.each([
+        { label: "linear track", tangent: undefined, base: Quaternion.Identity() },
+        { label: "spline track with flat tangents", tangent: 0, base: new Quaternion(0.5, 0.5, 0.5, 0.5) },
+        { label: "spline track over a quaternion that is not normalized", tangent: 0.05, base: new Quaternion(0.6, 0, 0, 1) },
+    ])("exports one unit quaternion per key for a single component: $label", async ({ tangent, base }) => {
+        const { scene } = testScene;
+        scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", scene);
+        node.rotationQuaternion = base.clone();
+        const animation = new Animation("turn", "rotationQuaternion.x", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: -0.5, inTangent: tangent, outTangent: tangent },
+            { frame: 30, value: 1, inTangent: tangent, outTangent: tangent },
+        ]);
+        new AnimationGroup("group", scene).addTargetedAnimation(animation, node);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.1 });
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe("LINEAR");
+        expect(gltf.accessors[sampler.output].count).toBe(gltf.accessors[sampler.input].count);
+
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(scene, gltf);
+        const { animation: loaded } = scene.animationGroups[1].targetedAnimations[0];
+        for (let frame = 0; frame <= 30; frame += 3) {
+            const expected = new Quaternion(animation.evaluate(frame), base.y, base.z, base.w).normalize();
+            expect(Math.abs(Quaternion.Dot(loaded.evaluate((frame / 30) * loaded.framePerSecond), expected)), `at frame ${frame}`).toBeCloseTo(1, 6);
+        }
+    });
+
+    it.each([
+        { source: "group", interpolation: "CUBICSPLINE" },
+        { source: "group", interpolation: "STEP" },
+        { source: "target", interpolation: "CUBICSPLINE" },
+        { source: "target", interpolation: "STEP" },
+    ])("keeps the $interpolation interpolation of a morph target from the $source next to one that is not animated", async ({ source, interpolation }) => {
+        const { scene } = testScene;
+        const mesh = CreateBox("morphed", {}, scene);
+        const targets = new MorphTargetManager(scene);
+        mesh.morphTargetManager = targets;
+        for (const name of ["still", "animated"]) {
+            const target = new MorphTarget(name, 0, scene);
+            target.setPositions(mesh.getVerticesData("position")!);
+            targets.addTarget(target);
+        }
+        const animation = new Animation("weight", "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys(
+            interpolation === "STEP"
+                ? [
+                      { frame: 0, value: 0.25, interpolation: AnimationKeyInterpolation.STEP },
+                      { frame: 30, value: 0.5 },
+                  ]
+                : [
+                      { frame: 0, value: 0.25, outTangent: 0 },
+                      { frame: 30, value: 0.5, inTangent: 0.25 },
+                  ]
+        );
+        if (source === "group") {
+            new AnimationGroup("weights", scene).addTargetedAnimation(animation, targets.getTarget(1));
+        } else {
+            targets.getTarget(1).animations.push(animation);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe(interpolation);
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual(interpolation === "STEP" ? [0, 0.25, 0, 0.5] : [0, 0, 0, 0.25, 0, 0, 0, 7.5, 0, 0.5, 0, 0]);
+    });
+
+    it("writes the spline tangents and weights of several morph targets in the glTF order", async () => {
+        const { scene } = testScene;
+        const mesh = CreateBox("morphed", {}, scene);
+        const targets = new MorphTargetManager(scene);
+        mesh.morphTargetManager = targets;
+        const group = new AnimationGroup("weights", scene);
+        const keys = [
+            [
+                { frame: 0, value: 0.25, inTangent: 0, outTangent: 0 },
+                { frame: 30, value: 0.5, inTangent: 0.25, outTangent: 0.5 },
+            ],
+            [
+                { frame: 0, value: 0.75, inTangent: 1, outTangent: 2 },
+                { frame: 30, value: 1, inTangent: 3, outTangent: 4 },
+            ],
+        ];
+        for (const targetKeys of keys) {
+            const target = new MorphTarget("target", 0, scene);
+            target.setPositions(mesh.getVerticesData("position")!);
+            targets.addTarget(target);
+            const animation = new Animation("weight", "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys(targetKeys);
+            group.addTargetedAnimation(animation, target);
+        }
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+
+        const sampler = gltf.animations![0].samplers[0];
+        expect(sampler.interpolation).toBe("CUBICSPLINE");
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1]);
+        // For each keyframe the in-tangents, the values and the out-tangents of both targets, with tangents per second
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 30, 0.25, 0.75, 0, 60, 7.5, 90, 0.5, 1, 15, 120]);
+    });
+
     // https://forum.babylonjs.com/t/the-function-call-is-missing-parameter-shouldexportanimation/55466
     it("exports only animation-group channels accepted by shouldExportAnimation", async () => {
         const node = new TransformNode("animated", testScene.scene);
@@ -705,6 +938,22 @@ describe("glTF Exporter - animations", () => {
         }
     });
 
+    it("holds a stepped Euler rotation until the next key", async () => {
+        testScene.scene.useRightHandedSystem = true;
+        const node = new TransformNode("animated", testScene.scene);
+        const animation = new Animation("rotate", "rotation.y", 30, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: 0, interpolation: AnimationKeyInterpolation.STEP },
+            { frame: 30, value: Math.PI },
+        ]);
+        node.animations.push(animation);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const sampler = gltf.animations![0].samplers[0];
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1 - 2 ** -24, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output).slice(0, 8)).toEqual([0, 0, 0, 1, 0, 0, 0, 1]);
+    });
+
     it("preserves an Euler rotation hold before the first moving segment", async () => {
         testScene.scene.useRightHandedSystem = true;
         const node = new TransformNode("animated", testScene.scene);
@@ -723,5 +972,139 @@ describe("glTF Exporter - animations", () => {
         }
         expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
         expect(ReadAccessor(gltf, bin, sampler.output).slice(0, 12)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    });
+
+    describe("animations of single components of a property", () => {
+        const createAnimation = (targetProperty: string, valuesByFrame: Record<number, number>, framePerSecond = 30, interpolation?: AnimationKeyInterpolation) => {
+            const animation = new Animation(targetProperty, targetProperty, framePerSecond, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys(Object.entries(valuesByFrame).map(([frame, value]) => ({ frame: Number(frame), value, interpolation })));
+            return animation;
+        };
+        const exportChannelsAsync = async (animations: Animation[], source = "an animation group", rotationQuaternion: Quaternion | null = null) => {
+            const { scene } = testScene;
+            scene.useRightHandedSystem = true;
+            const node = new TransformNode("animated", scene);
+            node.position.set(7, 8, 9);
+            node.rotationQuaternion = rotationQuaternion?.clone() ?? null;
+            if (source === "running animations") {
+                node.animations.push(...animations);
+                scene.beginAnimation(node, 0, 30);
+            } else {
+                const group = new AnimationGroup("group", scene);
+                animations.forEach((animation) => group.addTargetedAnimation(animation, node));
+            }
+
+            const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
+            expect(gltf.animations).toHaveLength(1);
+            const { channels, samplers } = gltf.animations![0];
+            return channels.map(({ target, sampler }) => ({
+                path: target.path,
+                interpolation: samplers[sampler].interpolation,
+                input: ReadAccessor(gltf, bin, samplers[sampler].input),
+                output: ReadAccessor(gltf, bin, samplers[sampler].output),
+            }));
+        };
+
+        it.each(["an animation group", "running animations"])("merges linear tracks of %s with other keys and frame rates", async (source) => {
+            const animations = [
+                createAnimation("position.x", { 0: 0, 30: 4 }),
+                createAnimation("scaling.y", { 0: 1, 30: 2 }),
+                createAnimation("position.z", { 15: 1, 30: 2, 120: 5 }, 60),
+            ];
+
+            expect(await exportChannelsAsync(animations, source)).toEqual([
+                { path: "translation", interpolation: "LINEAR", input: [0, 0.25, 0.5, 1, 2], output: [0, 8, 1, 1, 8, 1, 2, 8, 2, 4, 8, 3, 4, 8, 5] },
+                { path: "scale", interpolation: "LINEAR", input: [0, 1], output: [1, 1, 1, 1, 2, 1] },
+            ]);
+        });
+
+        it("keeps the keys of tracks that hold their values until the next key", async () => {
+            const animations = [
+                createAnimation("scaling.x", { 0: 1, 30: 2 }, 30, AnimationKeyInterpolation.STEP),
+                createAnimation("scaling.y", { 0: 1, 30: 2, 60: 3 }, 60, AnimationKeyInterpolation.STEP),
+            ];
+
+            expect(await exportChannelsAsync(animations)).toEqual([{ path: "scale", interpolation: "STEP", input: [0, 0.5, 1], output: [1, 1, 1, 1, 2, 1, 2, 3, 1] }]);
+        });
+
+        it.each([
+            { curve: "eased", input: [0, 0.25, 0.5, 0.75, 1], values: [0, 1, 4, 9, 16] },
+            { curve: "spline", input: [0, 0.25, 0.5, 0.75, 1], values: [0, 9, 8, 3, 0] },
+            // The third time is the last one before the value changes.
+            { curve: "held", input: [0, 0.25, 0.5 - 2 ** -25, 0.5, 0.75, 1], values: [1, 1, 1, 2, 2, 2] },
+            { curve: "held until the last key", input: [0, 0.25, 0.5, 0.75, 1 - 2 ** -24, 1], values: [1, 1, 1, 1, 1, 2] },
+        ])("samples the curve of the $curve track merged with a linear one", async ({ curve, input, values }) => {
+            const valuesByCurve: Record<string, Record<number, number>> = {
+                eased: { 0: 0, 30: 16 },
+                spline: { 0: 0, 30: 0 },
+                held: { 0: 1, 15: 2, 30: 2 },
+                "held until the last key": { 0: 1, 30: 2 },
+            };
+            const animation = createAnimation("scaling.x", valuesByCurve[curve]);
+            const keys = animation.getKeys();
+            if (curve === "eased") {
+                animation.setEasingFunction(new QuadraticEase());
+            } else if (curve === "spline") {
+                keys[0].outTangent = 64 / 30;
+                keys[1].inTangent = 0;
+            } else {
+                keys[0].interpolation = AnimationKeyInterpolation.STEP;
+            }
+
+            const channels = await exportChannelsAsync([animation, createAnimation("scaling.z", { 0: 0, 30: 1 })]);
+
+            expect(channels).toHaveLength(1);
+            expect(channels[0]).toMatchObject({ path: "scale", interpolation: "LINEAR" });
+            const samples = input.map((time, index) => [time, values[index], 1, time]);
+            const { input: times, output } = channels[0];
+            expect(times).toHaveLength(input.length);
+            times.forEach((time, index) => [time, ...output.slice(index * 3, index * 3 + 3)].forEach((value, i) => expect(value).toBeCloseTo(samples[index][i], 5)));
+        });
+
+        it.each(["an animation group", "running animations"])("merges the quaternion components of %s with the ones that are not animated", async (source) => {
+            const base = new Quaternion(0, 0.5, 0, 1);
+            const animations = [
+                createAnimation("rotationQuaternion.x", { 0: 0, 30: 1 }),
+                createAnimation("rotationQuaternion.w", { 0: 1, 30: 0.5, 60: -1 }, 60),
+                createAnimation("rotationQuaternion.z", { 0: 0, 15: 1, 30: -1 }, 30, AnimationKeyInterpolation.STEP),
+            ];
+
+            const channels = await exportChannelsAsync(animations, source, base);
+
+            expect(channels).toHaveLength(1);
+            const { path, interpolation, input, output } = channels[0];
+            expect(path).toBe("rotation");
+            expect(interpolation).toBe("LINEAR");
+            expect(input).toEqual([0, 0.25, 0.5 - 2 ** -25, 0.5, 0.75, 1 - 2 ** -24, 1]);
+            input.forEach((time, index) => {
+                const [x, w, z] = animations.map((animation) => animation.evaluate(time * animation.framePerSecond));
+                const expected = new Quaternion(x, base.y, z, w).normalize().asArray();
+                output.slice(index * 4, index * 4 + 4).forEach((value, component) => expect(value).toBeCloseTo(expected[component], 6));
+            });
+        });
+
+        it.each(["an animation group", "running animations"])("keeps the keys of quaternion components of %s that hold their values", async (source) => {
+            const animations = [
+                createAnimation("rotationQuaternion.w", { 0: 1, 30: 0 }, 30, AnimationKeyInterpolation.STEP),
+                createAnimation("rotationQuaternion.x", { 0: 0, 15: 1, 30: -1 }, 30, AnimationKeyInterpolation.STEP),
+            ];
+
+            const half = Math.fround(Math.SQRT1_2);
+            expect(await exportChannelsAsync(animations, source, Quaternion.Identity())).toEqual([
+                { path: "rotation", interpolation: "STEP", input: [0, 0.5, 1], output: [0, 0, 0, 1, half, 0, 0, half, -1, 0, 0, 0] },
+            ]);
+        });
+
+        it("merges Euler angles before it converts them to quaternions", async () => {
+            const channels = await exportChannelsAsync([createAnimation("rotation.x", { 0: 0, 30: 1 }), createAnimation("rotation.y", { 0: 0, 30: 2 })]);
+
+            const times = [0, 0.25, 0.5, 0.75, 1];
+            const output = times.flatMap((time) =>
+                Quaternion.FromEulerAngles(time, time * 2, 0)
+                    .asArray()
+                    .map(Math.fround)
+            );
+            expect(channels).toEqual([{ path: "rotation", interpolation: "LINEAR", input: times, output }]);
+        });
     });
 });

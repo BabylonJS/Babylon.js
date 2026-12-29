@@ -48,7 +48,12 @@ export function RegisterBufferAlign(): void {
 
     VertexBuffer.prototype._rebuild = function (): void {
         this._buffer?._rebuild();
-        this._alignedBuffer?._rebuild();
+        if (this._alignedBuffer) {
+            this._alignedBuffer._rebuild();
+            if (this._buffer) {
+                this._buffer._stateVersion++;
+            }
+        }
     };
 
     VertexBuffer.prototype.dispose = function (): void {
@@ -56,8 +61,13 @@ export function RegisterBufferAlign(): void {
             this._buffer.dispose();
         }
 
-        this._alignedBuffer?.dispose();
-        this._alignedBuffer = undefined;
+        if (this._alignedBuffer) {
+            this._alignedBuffer.dispose();
+            this._alignedBuffer = undefined;
+            if (this._buffer) {
+                this._buffer._stateVersion++;
+            }
+        }
 
         this._isDisposed = true;
     };
@@ -159,5 +169,6 @@ export function RegisterBufferAlign(): void {
             this.instanceDivisor,
             (this._label ?? "VertexBuffer") + "_aligned"
         );
+        this._buffer._stateVersion++;
     };
 }

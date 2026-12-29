@@ -1794,15 +1794,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             return false;
         }
 
-        if (!super.isReady(completeCheck)) {
+        if (!completeCheck) {
+            return this._nodeDataStorage._isReady;
+        }
+
+        if (!super.isReady(true)) {
             return false;
         }
 
         if (!this.subMeshes || this.subMeshes.length === 0) {
-            return true;
-        }
-
-        if (!completeCheck) {
             return true;
         }
 
@@ -5011,9 +5011,25 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return normals;
     }
 
+    private _getDrawnIndices(forceCopy = false): IndicesArray {
+        const indices = this.getIndices(false, forceCopy) ?? [];
+        if (indices.length === 0 && this.isUnIndexed) {
+            // The mesh has no index buffer (a glTF primitive without indices, for example): its vertices are drawn in the order of the buffers
+            return Array.from({ length: this.getTotalVertices() }, (_, index) => index);
+        }
+        return indices;
+    }
+
+    // The range of a sub mesh in the drawn indices
+    private _getDrawnRange(subMesh: SubMesh): { start: number; count: number } {
+        return this.isUnIndexed && !this.getTotalIndices()
+            ? { start: subMesh.verticesStart, count: subMesh.verticesCount }
+            : { start: subMesh.indexStart, count: subMesh.indexCount };
+    }
+
     private _convertToUnIndexedMesh(flattenNormals: boolean = false): Mesh {
         const kinds = this.getVerticesDataKinds().filter((kind) => !this.getVertexBuffer(kind)?.getIsInstanced());
-        const indices = this.getIndices(false, true)!;
+        const indices = this._getDrawnIndices(true);
         const data: { [kind: string]: FloatArray } = {};
 
         const separateVertices = (data: FloatArray, size: number): Float32Array => {
@@ -5032,7 +5048,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const hadCustomBoundingInfo = this._hasCustomBoundingInfo;
 
         // Save previous submeshes
-        const previousSubmeshes = this.geometry ? this.subMeshes.slice(0) : [];
+        const previousSubmeshes = this.geometry ? this.subMeshes.map((subMesh) => ({ subMesh, range: this._getDrawnRange(subMesh) })) : [];
 
         // Cache vertex data
         for (const kind of kinds) {
@@ -5093,9 +5109,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         // Update submeshes
         this.releaseSubMeshes();
-        for (const previousOne of previousSubmeshes) {
+        for (const { subMesh: previousOne, range } of previousSubmeshes) {
             const boundingInfo = previousOne.getBoundingInfo();
-            const subMesh = SubMesh.AddToMesh(previousOne.materialIndex, previousOne.indexStart, previousOne.indexCount, previousOne.indexStart, previousOne.indexCount, this);
+            const subMesh = SubMesh.AddToMesh(previousOne.materialIndex, range.start, range.count, range.start, range.count, this);
             subMesh.setBoundingInfo(boundingInfo);
             subMesh._hasCustomBoundingInfo = previousOne._hasCustomBoundingInfo;
         }
@@ -6655,6 +6671,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Merge
         const indiceArray: Array<{ start: number; count: number }> = new Array<{ start: number; count: number }>();
         const currentsideOrientation = meshes[0].sideOrientation;
+        let indexOffset = 0;
 
         for (index = 0; index < meshes.length; index++) {
             const mesh = meshes[index];
@@ -6669,9 +6686,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             }
 
             if (subdivideWithSubMeshes || multiMultiMaterials) {
-                const indexOffset = indiceArray.reduce((accumulator, currentValue) => {
-                    return Math.max(accumulator, currentValue.start + currentValue.count);
-                }, 0);
+                const totalIndices = mesh.getTotalIndices() || (mesh.isUnIndexed ? mesh.getTotalVertices() : 0);
 
                 if (multiMultiMaterials) {
                     if (mesh.material) {
@@ -6684,7 +6699,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                             }
                             for (let subIndex = 0; subIndex < mesh.subMeshes.length; subIndex++) {
                                 materialIndexArray.push(materialArray.indexOf(<Material>material.subMaterials[mesh.subMeshes[subIndex].materialIndex]));
-                                indiceArray.push({ start: indexOffset + mesh.subMeshes[subIndex].indexStart, count: mesh.subMeshes[subIndex].indexCount });
+                                const { start, count } = mesh._getDrawnRange(mesh.subMeshes[subIndex]);
+                                indiceArray.push({ start: indexOffset + start, count });
                             }
                         } else {
                             if (materialArray.indexOf(material) < 0) {
@@ -6692,18 +6708,21 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                             }
                             for (let subIndex = 0; subIndex < mesh.subMeshes.length; subIndex++) {
                                 materialIndexArray.push(materialArray.indexOf(material));
-                                indiceArray.push({ start: indexOffset + mesh.subMeshes[subIndex].indexStart, count: mesh.subMeshes[subIndex].indexCount });
+                                const { start, count } = mesh._getDrawnRange(mesh.subMeshes[subIndex]);
+                                indiceArray.push({ start: indexOffset + start, count });
                             }
                         }
                     } else {
                         for (let subIndex = 0; subIndex < mesh.subMeshes.length; subIndex++) {
                             materialIndexArray.push(0);
-                            indiceArray.push({ start: indexOffset + mesh.subMeshes[subIndex].indexStart, count: mesh.subMeshes[subIndex].indexCount });
+                            const { start, count } = mesh._getDrawnRange(mesh.subMeshes[subIndex]);
+                            indiceArray.push({ start: indexOffset + start, count });
                         }
                     }
                 } else {
-                    indiceArray.push({ start: indexOffset, count: mesh.getTotalIndices() });
+                    indiceArray.push({ start: indexOffset, count: totalIndices });
                 }
+                indexOffset += totalIndices;
             }
         }
 
@@ -6732,6 +6751,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const getVertexDataFromMesh = (mesh: Mesh) => {
             const wm = mesh.computeWorldMatrix(true);
             const vertexData = VertexData.ExtractFromMesh(mesh, false, false);
+            vertexData.indices = mesh._getDrawnIndices();
             return { vertexData, transform: wm };
         };
 
