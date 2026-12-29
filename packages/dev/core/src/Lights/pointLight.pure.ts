@@ -27,6 +27,9 @@ export class PointLight extends ShadowLight {
      * up, and its v coordinate the horizontal angle, from 0 to 360 degrees; a texture one texel high has the same profile at
      * every horizontal angle. The horizontal angle 0 is along the local X axis, and the angle 90 is counterclockwise from it
      * seen from above, so the parent's rotation orients the profile.
+     * On WebGL1, set the anisotropicFilteringLevel of a profile texture you build yourself (a RawTexture, for example) to 1:
+     * WebGL1 filters the profile's lookup anisotropically, which blurs it at the poles. A texture loaded from an .ies file
+     * already samples without anisotropic filtering.
      */
     @serializeAsTexture()
     public get iesProfileTexture(): Nullable<BaseTexture> {
