@@ -181,7 +181,7 @@ class GaussianSplattingDepthMaterial extends ShaderMaterial {
     }
 
     public override dispose(forceDisposeEffect?: boolean, forceDisposeTextures?: boolean, notBoundToMesh?: boolean): void {
-        // The splat material disposes it too: the scene or an asset container can then dispose it again
+        // Its creator, the scene and an asset container can each dispose it, also from an observer of its disposal
         if (this._isDisposed) {
             return;
         }
