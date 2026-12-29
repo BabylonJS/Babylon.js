@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Grid } from "../../src/2D/controls/grid";
+import { Rectangle } from "../../src/2D/controls/rectangle";
 
 function getDefinitions(grid: Grid, width: number, height: number) {
     grid._currentMeasure.copyFromFloats(0, 0, width, height);
@@ -73,5 +74,42 @@ describe("Grid", () => {
         expect(heights[1]).toBeGreaterThanOrEqual(0);
         // Each row starts where the previous one ends.
         expect(tops[1]).toBe(tops[0] + heights[0]);
+    });
+
+    it("keeps a control in its cell when its zIndex changes", () => {
+        const grid = new Grid("grid");
+        grid.addRowDefinition(0.5);
+        grid.addRowDefinition(0.5);
+        grid.addColumnDefinition(0.5);
+        grid.addColumnDefinition(0.5);
+
+        const first = new Rectangle("first");
+        const second = new Rectangle("second");
+        grid.addControl(first, 1, 1);
+        grid.addControl(second, 1, 1);
+
+        const getCellNames = () => grid.getChildrenAt(1, 1)?.map((control) => control.name);
+
+        first.zIndex = 5;
+
+        expect(getCellNames()).toEqual(["second", "first"]);
+        expect(grid.getChildCellInfo(first)).toBe("1:1");
+        expect(grid.children.map((control) => control.name)).toEqual(["first", "second"]);
+        expect(first.parent).toBe(grid);
+
+        // The grid itself draws the containers of its cells only
+        expect(grid._children).toHaveLength(1);
+        expect(grid._children[0]).toBe(grid.cells["1:1"]);
+
+        // The parent is still the grid, so a second change has to work as well
+        first.zIndex = -1;
+
+        expect(getCellNames()).toEqual(["first", "second"]);
+
+        grid.removeControl(first);
+
+        expect(getCellNames()).toEqual(["second"]);
+        expect(grid.children.map((control) => control.name)).toEqual(["second"]);
+        expect(first.parent).toBeNull();
     });
 });
