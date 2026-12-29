@@ -93,6 +93,27 @@ export class FrameGraph implements IDisposable {
      */
     public pausedExecution = false;
 
+    private _rebuildRequested = false;
+
+    /**
+     * Asks for the graph to be built again before it next executes. Unlike buildAsync, it is safe to call while the graph
+     * executes, for example from a render callback: the textures in use are released only at the start of the next
+     * execute, which then starts the build instead of running the passes. Several requests make one build, and a request made
+     * while a build runs starts another one after it.
+     * @internal
+     */
+    public _requestRebuild(): void {
+        this._rebuildRequested = true;
+    }
+
+    private async _rebuildAsync(): Promise<void> {
+        try {
+            await this.buildAsync();
+        } catch (e) {
+            Logger.Error(`FrameGraph "${this.name}": the requested rebuild failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+    }
+
     /**
      * Gets the node render graph linked to the frame graph (if any)
      * @returns the linked node render graph or null if none
@@ -270,6 +291,8 @@ export class FrameGraph implements IDisposable {
      * @param waitForReadiness If true, the method will wait for the frame graph to be ready before returning (default is true)
      */
     public async buildAsync(waitForReadiness = true): Promise<void> {
+        // This build records the tasks as they are now, which a pending rebuild request asked for
+        this._rebuildRequested = false;
         this.textureManager._releaseTextures(false);
 
         this.pausedExecution = true;
@@ -397,6 +420,12 @@ export class FrameGraph implements IDisposable {
      */
     public execute(): void {
         if (this.pausedExecution) {
+            return;
+        }
+
+        if (this._rebuildRequested) {
+            // A safe point: no pass of this frame has run yet. buildAsync pauses execution until it is done.
+            void this._rebuildAsync();
             return;
         }
 

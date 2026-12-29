@@ -240,6 +240,14 @@ export class FrameGraphBaseLayerTask extends FrameGraphTask {
     }
 
     /**
+     * Gets the format of the layer texture the task creates when no layerTexture is given.
+     * @returns the texture format
+     */
+    protected _getLayerTextureFormat(): number {
+        return this.layer._options.mainTextureFormat;
+    }
+
+    /**
      * Records the layer task into the frame graph.
      * @param _skipCreationOfDisabledPasses defines whether disabled passes should be skipped
      * @param additionalComposeBindings defines an optional callback used to bind extra compose resources
@@ -278,7 +286,7 @@ export class FrameGraphBaseLayerTask extends FrameGraphTask {
                 options: {
                     createMipMaps: false,
                     types: [this.layer._options.mainTextureType],
-                    formats: [this.layer._options.mainTextureFormat],
+                    formats: [this._getLayerTextureFormat()],
                     samples: 1,
                     useSRGBBuffers: [false],
                     creationFlags: [0],

@@ -37,15 +37,21 @@ export class FrameGraphSelectionOutlineLayerTask extends FrameGraphBaseLayerTask
             spriteManagers: [],
         };
 
-        // The mask texture is chosen when the graph is recorded: record again when the layer needs another one
+        // The mask texture is chosen when the graph is recorded: record again, before the graph next executes, when the
+        // layer needs another one
         this.layer._onMaskRequirementsChangedObservable.add(() => {
             if (this._recorded) {
-                void this._frameGraph.buildAsync();
+                this._frameGraph._requestRebuild();
             }
         });
     }
 
     private _recorded = false;
+
+    protected override _getLayerTextureFormat(): number {
+        // The texture the task creates for the mask must suit the layer's outline method too
+        return this.layer._getCompatibleMaskTextureFormat(super._getLayerTextureFormat());
+    }
 
     public override getClassName(): string {
         return "FrameGraphSelectionOutlineLayerTask";
