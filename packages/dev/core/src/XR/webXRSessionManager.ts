@@ -755,14 +755,11 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     // The drawing buffer can disappear before webglcontextlost reaches the engine.
                     // Keep the frame loop alive without asking the XR cameras to bind a missing target.
                     const layer = this._baseLayerWrapper;
-                    if (layer instanceof WebXRWebGLLayerWrapper && (layer.getWidth() === 0 || layer.getHeight() === 0)) {
+                    if (!this._baseLayerNotInEffect && layer instanceof WebXRWebGLLayerWrapper && (layer.getWidth() === 0 || layer.getHeight() === 0)) {
                         const engine = this._engine;
-                        const skip = engine.skipFrameRender;
-                        engine.skipFrameRender = true;
                         try {
-                            engine._renderLoop();
+                            engine._renderLoop(undefined, true);
                         } finally {
-                            engine.skipFrameRender = skip;
                             engine.framebufferDimensionsObject = null;
                             this.inXRFrameLoop = false;
                         }

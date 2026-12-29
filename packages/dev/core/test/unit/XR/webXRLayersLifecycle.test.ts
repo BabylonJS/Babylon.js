@@ -714,6 +714,70 @@ describe("WebXRLayers lifecycle", () => {
         await sessionManager.exitXRAsync();
     });
 
+    it("does not suppress a frame when the session replaces an unavailable WebGL layer", async () => {
+        const harness = createHarness("WebGL", "void");
+        await sessionManager.initializeSessionAsync("immersive-vr");
+        const layer = { framebufferWidth: 0, framebufferHeight: 512 } as XRWebGLLayer;
+        sessionManager.updateRenderState({ baseLayer: layer });
+        const onFrame = vi.fn();
+        sessionManager.onXRFrameObservable.add(onFrame);
+        sessionManager.runXRRenderLoop();
+        const render = vi.fn();
+        engine.customAnimationFrameRequester!.requestAnimationFrame = () => 42;
+        engine.runRenderLoop(render);
+        harness.frame(true);
+        expect(onFrame).not.toHaveBeenCalled();
+        expect(render).not.toHaveBeenCalled();
+
+        sessionManager.session.updateRenderState({ baseLayer: { framebufferWidth: 512, framebufferHeight: 512 } as XRWebGLLayer });
+        harness.frame(true);
+        expect(onFrame).toHaveBeenCalledTimes(1);
+        expect(render).toHaveBeenCalledTimes(1);
+
+        sessionManager.session.updateRenderState({ baseLayer: layer });
+        harness.frame(true);
+        expect(onFrame).toHaveBeenCalledTimes(1);
+        expect(render).toHaveBeenCalledTimes(1);
+        engine.stopRenderLoop(render);
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+    });
+
+    it("preserves observer changes to skipFrameRender without drawing through a missing buffer", async () => {
+        const harness = createHarness("WebGL", "void");
+        await sessionManager.initializeSessionAsync("immersive-vr");
+        const layer = { framebufferWidth: 512, framebufferHeight: 0 };
+        sessionManager.updateRenderState({ baseLayer: layer as XRWebGLLayer });
+        sessionManager.runXRRenderLoop();
+        const render = vi.fn();
+        engine.customAnimationFrameRequester!.requestAnimationFrame = () => 42;
+        engine.runRenderLoop(render);
+
+        engine.skipFrameRender = true;
+        engine.onBeginFrameObservable.addOnce(() => {
+            engine.skipFrameRender = false;
+        });
+        harness.frame(true);
+        expect(render).not.toHaveBeenCalled();
+        expect(engine.skipFrameRender).toBe(false);
+
+        engine.onEndFrameObservable.addOnce(() => {
+            engine.skipFrameRender = true;
+        });
+        harness.frame(true);
+        expect(engine.skipFrameRender).toBe(true);
+        layer.framebufferHeight = 512;
+        harness.frame(true);
+        expect(render).not.toHaveBeenCalled();
+
+        engine.skipFrameRender = false;
+        harness.frame(true);
+        expect(render).toHaveBeenCalledTimes(1);
+        engine.stopRenderLoop(render);
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+    });
+
     const baseLayerApiCases = rejectingHosts.flatMap((host) =>
         (["updateRenderState", "updateRenderStateAsync"] as const).flatMap((api) =>
             [false, true].flatMap((throughRenderLoop) => [true, false].map((accepted) => ({ host, api, throughRenderLoop, accepted })))
