@@ -338,15 +338,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     public override dispose(): void {
         this._scene.onBeforeCameraRenderObservable.remove(this._beforeCameraRenderObserver);
         this._beforeCameraRenderObserver = null;
-        this._disposePostProcesses();
-
         // every history is released below, in one sweep: the detach does not look for the ones of each camera first
-        this._detachKeepsHistories = true;
-        try {
-            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
-        } finally {
-            this._detachKeepsHistories = false;
-        }
+        this._disposePostProcesses();
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
@@ -450,12 +443,12 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
     /**
      * Detaches the cameras to attach them again: to rebuild the effects, or until the pipeline is enabled again. Unlike the cameras
-     * detached for good (see _detachCameras), they keep their histories
+     * detached for good (see _detachCameras), they keep their histories, which dispose() releases itself
      */
     private _detachCamerasToAttachAgain(): void {
         this._detachKeepsHistories = true;
         try {
-            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+            this._detachCameras(this._cameras.slice());
         } finally {
             this._detachKeepsHistories = false;
         }
@@ -490,7 +483,6 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
         this._disposePostProcesses();
         if (this._cameras !== null) {
-            this._detachCamerasToAttachAgain();
             // get back cameras to be used to reattach pipeline
             this._cameras = this._camerasToBeAttached.slice();
         }
@@ -527,13 +519,12 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     }
 
     private _disposePostProcesses(): void {
-        for (let i = 0; i < this._cameras.length; i++) {
-            const camera = this._cameras[i];
-
-            this._taaPostProcess?.dispose(camera);
-            this._passPostProcess?.dispose(camera);
-        }
+        // The cameras share the post-processes: dispose each one once, even if no camera is attached, then detach all the cameras
+        const camera = this._cameras[0];
+        this._taaPostProcess?.dispose(camera);
+        this._passPostProcess?.dispose(camera);
         this._restoreProjections();
+        this._detachCamerasToAttachAgain();
 
         this._taaPostProcess = null;
         this._passPostProcess = null;
