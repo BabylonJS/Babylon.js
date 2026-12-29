@@ -250,7 +250,7 @@ describe("glTF Exporter - skins and morph targets", () => {
         expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, midpoint, 0, 0, 0]);
     });
 
-    it("keeps one weight per morph target at each key when a group mixes spline and linear tracks", async () => {
+    it("samples the weight of every morph target when a group mixes spline and linear tracks", async () => {
         const { scene } = testScene;
         const mesh = new Mesh("morphed", scene);
         mesh.setVerticesData(VertexBuffer.PositionKind, TrianglePositions);
@@ -270,7 +270,7 @@ describe("glTF Exporter - skins and morph targets", () => {
             group.addTargetedAnimation(animation, target);
         }
 
-        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.25 });
         const animation = gltf.animations?.[0];
         if (!animation) {
             throw new Error("Expected exported morph weights");
@@ -278,8 +278,60 @@ describe("glTF Exporter - skins and morph targets", () => {
         expect(animation.channels[0].target.path).toBe("weights");
         const sampler = animation.samplers[animation.channels[0].sampler];
         expect(sampler.interpolation).toBe("LINEAR");
-        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 1]);
-        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 0.25, 1, 0.75]);
+        expect(ReadAccessor(gltf, bin, sampler.input)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+        expect(ReadAccessor(gltf, bin, sampler.output)).toEqual([0, 0.25, 0.859375, 0.375, 0.5, 0.5, 0.140625, 0.625, 1, 0.75]);
+    });
+
+    it.each([{ withLinear: true }, { withLinear: false }])("plays stepped and spline tracks of one mesh as before (with a linear one: $withLinear)", async ({ withLinear }) => {
+        const { scene } = testScene;
+        const mesh = new Mesh("morphed", scene);
+        mesh.setVerticesData(VertexBuffer.PositionKind, TrianglePositions);
+        mesh.setIndices([0, 1, 2]);
+        mesh.morphTargetManager = new MorphTargetManager(scene);
+        const group = new AnimationGroup("weights", scene);
+        const tracks = [
+            [
+                { frame: 0, value: 0.75, interpolation: AnimationKeyInterpolation.STEP },
+                { frame: 30, value: 0.25 },
+            ],
+            [
+                { frame: 0, value: 0, outTangent: 0.1 },
+                { frame: 30, value: 1, inTangent: -0.05 },
+            ],
+            ...(withLinear
+                ? [
+                      [
+                          { frame: 0, value: 1 },
+                          { frame: 12, value: 0 },
+                          { frame: 30, value: 0.5 },
+                      ],
+                  ]
+                : []),
+        ];
+        const animations = tracks.map((keys, index) => {
+            const target = new MorphTarget(`target${index}`, 0, scene);
+            target.setPositions(TrianglePositions);
+            mesh.morphTargetManager!.addTarget(target);
+            const animation = new Animation(target.name, "influence", 30, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys(keys);
+            group.addTargetedAnimation(animation, target);
+            return animation;
+        });
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(scene, { animationSampleRate: 0.1 });
+        gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+        await ImportGltfAsync(scene, gltf);
+
+        const loaded = scene.animationGroups[1].targetedAnimations.map(({ animation }) => animation);
+        const evaluate = (animation: Animation, frame: number) => animation.evaluate((frame / 30) * animation.framePerSecond) as number;
+        for (let frame = 0; frame <= 30; frame += 3) {
+            expectValuesClose(
+                loaded.map((animation) => evaluate(animation, frame)),
+                animations.map((animation) => evaluate(animation, frame))
+            );
+        }
+        // Held until the end
+        expect(evaluate(loaded[0], 29.99)).toBeCloseTo(0.75);
     });
 
     interface ITrack {

@@ -146,7 +146,7 @@ export class _GLTFAnimation {
                 keyFrames.some((key, index) => index + 1 < keyFrames.length && key.interpolation !== AnimationKeyInterpolation.STEP && (key.easingFunction ?? easingFunction));
             const { interpolationType, shouldBakeAnimation } = bakeEasing
                 ? { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true }
-                : _GLTFAnimation._DeduceInterpolation(keyFrames, animationChannelTargetPath, useQuaternion);
+                : _GLTFAnimation._DeduceInterpolation(animation, animationChannelTargetPath, useQuaternion, morphAnimationChannels);
             // Interleaved morph keys are packed weight rows, not an interpolable scalar curve.
             const bakeAnimation = shouldBakeAnimation && morphAnimationChannels <= 1;
 
@@ -159,11 +159,10 @@ export class _GLTFAnimation {
                     inputs,
                     outputs,
                     useQuaternion,
-                    bakeEasing,
                     convertToRightHanded
                 );
             } else if (interpolationType === AnimationSamplerInterpolation.CUBICSPLINE) {
-                _GLTFAnimation._CreateCubicSplineAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion);
+                _GLTFAnimation._CreateCubicSplineAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion, morphAnimationChannels);
             } else {
                 _GLTFAnimation._CreateLinearOrStepAnimation(babylonTransformNode, animation, animationChannelTargetPath, inputs, outputs, useQuaternion);
             }
@@ -450,7 +449,7 @@ export class _GLTFAnimation {
                         let exportAnimation = animation;
                         if (morphTargetManager.numTargets > 1) {
                             const combinedAnimationKeys: IAnimationKey[] = [];
-                            for (const animationKey of _GLTFAnimation._AlignMorphKeys([animation], animation.framePerSecond).get(animation)!) {
+                            for (const animationKey of _GLTFAnimation._AlignMorphKeys([animation], animation.framePerSecond, bakeContext).get(animation)!) {
                                 for (let k = 0; k < morphTargetManager.numTargets; ++k) {
                                     combinedAnimationKeys.push(k === i ? animationKey : _GLTFAnimation._CreateConstantMorphKey(animationKey, 0));
                                 }
@@ -603,7 +602,7 @@ export class _GLTFAnimation {
                     let exportAnimation = sampleAnimations.get(mesh)!;
                     if (morphTargetManager.numTargets > 1) {
                         const animationsByMorphTarget = morphAnimations.get(mesh)!;
-                        const keysByAnimation = _GLTFAnimation._AlignMorphKeys(Array.from(animationsByMorphTarget.values()), exportAnimation.framePerSecond);
+                        const keysByAnimation = _GLTFAnimation._AlignMorphKeys(Array.from(animationsByMorphTarget.values()), exportAnimation.framePerSecond, bakeContext);
                         const sampleAnimationKeys = keysByAnimation.get(exportAnimation)!;
                         const numAnimationKeys = sampleAnimationKeys.length;
                         let combinedAnimation: Nullable<Animation> = null;
@@ -662,36 +661,51 @@ export class _GLTFAnimation {
     /**
      * Gets the keys of the animations of the morph targets of a mesh, all at the same frames, as glTF writes the weights
      * of every target at each keyframe, with one interpolation for all of them.
-     * When stepped keys are mixed with other ones the interpolation is linear, and a stepped value is repeated right before the next key.
+     * When the interpolation is not the same everywhere it is linear: a stepped value is repeated right before the next key, and a spline is sampled.
      * @param animations The animations
      * @param framePerSecond The frame rate of the returned keys
+     * @param bakeContext The sampling interval and remaining sample budget for this export
      * @returns The keys of each animation
      */
-    private static _AlignMorphKeys(animations: Animation[], framePerSecond: number): Map<Animation, IAnimationKey[]> {
+    private static _AlignMorphKeys(animations: Animation[], framePerSecond: number, bakeContext: IAnimationBakeContext): Map<Animation, IAnimationKey[]> {
         const firstKeys = animations[0].getKeys();
         const areAligned = animations.every((animation) => {
             const keys = animation.getKeys();
             return animation.framePerSecond === framePerSecond && keys.length === firstKeys.length && keys.every((key, index) => key.frame === firstKeys[index].frame);
         });
-        // The interpolation of the last key is not used
-        const areSteps = animations.flatMap((animation) => animation.getKeys().slice(0, -1)).map((key) => key.interpolation === AnimationKeyInterpolation.STEP);
-        const isStep = areSteps.every((isStepKey) => isStepKey);
-        if (areAligned && (isStep || !areSteps.includes(true))) {
+        const interpolations = new Set(
+            animations.flatMap((animation) => {
+                const keys = animation.getKeys();
+                return keys.slice(1).map((key, index) => _GLTFAnimation._GetSegmentInterpolation(keys[index], key));
+            })
+        );
+        if (areAligned && interpolations.size <= 1) {
             return new Map(animations.map((animation) => [animation, animation.getKeys()]));
         }
 
         // Take the times of the keys of all the animations, as they are written, and the value each animation has there
+        const isStep = !interpolations.has(AnimationSamplerInterpolation.LINEAR) && !interpolations.has(AnimationSamplerInterpolation.CUBICSPLINE);
         const times = new Set<number>();
         const keyFrames = animations.map((animation) => {
             const framesByTime = new Map<number, number>();
+            const frameStep = bakeContext.sampleInterval * animation.framePerSecond;
             let previousKey: IAnimationKey | undefined;
             let previousTime = 0;
             for (const key of animation.getKeys()) {
                 const time = Math.fround(key.frame / animation.framePerSecond);
                 times.add(time);
                 framesByTime.set(time, key.frame);
-                if (!isStep && previousKey?.interpolation === AnimationKeyInterpolation.STEP && time > previousTime) {
-                    times.add(_GLTFAnimation._PreviousFloat32(time));
+                if (!isStep && previousKey && time > previousTime) {
+                    const interpolation = _GLTFAnimation._GetSegmentInterpolation(previousKey, key);
+                    if (interpolation === AnimationSamplerInterpolation.STEP) {
+                        times.add(_GLTFAnimation._PreviousFloat32(time));
+                    } else if (interpolation === AnimationSamplerInterpolation.CUBICSPLINE) {
+                        const sampleCount = Math.ceil((key.frame - previousKey.frame) / frameStep);
+                        _GLTFAnimation._ReserveSamples(bakeContext, sampleCount);
+                        for (let i = 1; i < sampleCount; ++i) {
+                            times.add(Math.fround((previousKey.frame + i * frameStep) / animation.framePerSecond));
+                        }
+                    }
                 }
                 previousKey = key;
                 previousTime = time;
@@ -792,7 +806,13 @@ export class _GLTFAnimation {
                         }
 
                         if (convertToRightHanded) {
-                            ConvertToRightHandedRotation(rotationQuaternion);
+                            if (animationData.samplerInterpolation === AnimationSamplerInterpolation.CUBICSPLINE) {
+                                // ConvertToRightHandedRotation may negate a quaternion, but a spline needs its values and tangents to keep their signs.
+                                rotationQuaternion.y *= -1;
+                                rotationQuaternion.z *= -1;
+                            } else {
+                                ConvertToRightHandedRotation(rotationQuaternion);
+                            }
                             if (isCamera) {
                                 Rotate180Y(rotationQuaternion);
                             }
@@ -839,7 +859,6 @@ export class _GLTFAnimation {
      * @param inputs input key frames of the animation
      * @param outputs output key frame data of the animation
      * @param useQuaternion specifies if quaternions should be used
-     * @param bakeEasing whether the track has an eased segment
      * @param convertToRightHanded whether rotations will be converted before packing
      */
     private static _CreateBakedAnimation(
@@ -850,7 +869,6 @@ export class _GLTFAnimation {
         inputs: number[],
         outputs: number[][],
         useQuaternion: boolean,
-        bakeEasing: boolean,
         convertToRightHanded: boolean
     ) {
         const fps = animation.framePerSecond;
@@ -877,12 +895,11 @@ export class _GLTFAnimation {
             index + 1 < keyFrames.length && keyFrames[index].interpolation !== AnimationKeyInterpolation.STEP && !!(keyFrames[index].easingFunction ?? easingFunction);
         const sharesPackedTime = (index: number, neighbor: number) =>
             keyFrames[neighbor] !== undefined && Math.fround(keyFrames[index].frame / fps) === Math.fround(keyFrames[neighbor].frame / fps);
-        const needsStepHold = (index: number) => bakeEasing && index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
+        const needsStepHold = (index: number) => index + 1 < keyFrames.length && keyFrames[index].interpolation === AnimationKeyInterpolation.STEP;
         const getSparseSpan = (index: number): "endpoints" | "midpoint" | "checkEasedEnd" | undefined => {
             const startKey = keyFrames[index];
             const endKey = keyFrames[index + 1];
             if (
-                !bakeEasing ||
                 !endKey ||
                 startKey.interpolation === AnimationKeyInterpolation.STEP ||
                 hasEasing(index) ||
@@ -913,7 +930,7 @@ export class _GLTFAnimation {
             }
             return undefined;
         };
-        const mayStartWithJump = (index: number) => bakeEasing && index > 0 && hasEasing(index) && !needsStepHold(index - 1);
+        const mayStartWithJump = (index: number) => index > 0 && hasEasing(index) && !needsStepHold(index - 1);
         const getSampleCount = (index: number, sparseSpan: ReturnType<typeof getSparseSpan>) => {
             if (sparseSpan !== undefined || needsStepHold(index)) {
                 return sparseSpan === "midpoint" ? 2 : 1;
@@ -922,16 +939,9 @@ export class _GLTFAnimation {
             return Math.max(1, Math.ceil(((keyFrames[index + 1]?.frame ?? startFrame) - startFrame) / frameStep));
         };
 
-        let remainingSamples = bakeContext.remainingSamples;
-        const reserveSamples = (count: number) => {
-            remainingSamples -= count;
-            if (!(remainingSamples >= 0)) {
-                throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
-            }
-        };
         // Check the known budget before evaluating any samples, including user-supplied easing.
         for (let i = 0; i < keyFrames.length; ++i) {
-            reserveSamples(getSampleCount(i, getSparseSpan(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0));
+            _GLTFAnimation._ReserveSamples(bakeContext, getSampleCount(i, getSparseSpan(i)) + (needsStepHold(i) || mayStartWithJump(i) ? 1 : 0));
         }
 
         const quaternionCache = Quaternion.Identity();
@@ -957,18 +967,7 @@ export class _GLTFAnimation {
             return startsWithJump ? Math.min(previousTime * fps, leftFrame) : undefined;
         };
         const writeSample = (value: number | Vector3 | Quaternion, time: number) => {
-            _GLTFAnimation._SetInterpolatedValue(
-                babylonTransformNode,
-                value,
-                time,
-                animation,
-                animationChannelTargetPath,
-                quaternionCache,
-                inputs,
-                outputs,
-                useQuaternion,
-                bakeEasing
-            );
+            _GLTFAnimation._SetInterpolatedValue(babylonTransformNode, value, time, animation, animationChannelTargetPath, quaternionCache, inputs, outputs, useQuaternion);
         };
 
         let nextBoundary: Quaternion | undefined;
@@ -1003,7 +1002,7 @@ export class _GLTFAnimation {
                 if (_GLTFAnimation._PackedQuaternionChangesArc(start, incomingEnd, sourceFlip !== endNegated, convertToRightHanded, isCamera)) {
                     interiorTime = getInteriorTime(startTime, preJump?.time ?? endTime);
                     if (interiorTime !== undefined) {
-                        reserveSamples(1);
+                        _GLTFAnimation._ReserveSamples(bakeContext, 1);
                         sparseSpan = "midpoint";
                     }
                 }
@@ -1046,7 +1045,6 @@ export class _GLTFAnimation {
                 }
             }
         }
-        bakeContext.remainingSamples = remainingSamples;
     }
 
     private static _PackedQuaternionChangesArc(start: Quaternion, end: Quaternion, flip: boolean, convertToRightHanded: boolean, isCamera: boolean): boolean {
@@ -1076,6 +1074,13 @@ export class _GLTFAnimation {
         return flip !== packedDot < 0;
     }
 
+    private static _ReserveSamples(bakeContext: IAnimationBakeContext, count: number): void {
+        bakeContext.remainingSamples -= count;
+        if (!(bakeContext.remainingSamples >= 0)) {
+            throw new RangeError("glTF animation baking exceeded the export sample budget. Increase animationSampleRate or use shouldExportAnimation to export fewer tracks.");
+        }
+    }
+
     private static _PreviousFloat32(value: number): number {
         const float = new Float32Array([value]);
         const bits = new Uint32Array(float.buffer);
@@ -1094,7 +1099,7 @@ export class _GLTFAnimation {
         // handles single component x, y, z or w component animation by using a base property and animating over a component.
         const property = animation.targetProperty.split(".");
         const componentName = property ? property[1] : ""; // x, y, z, or w component
-        const value = useQuaternion ? Quaternion.FromArray(basePositionRotationOrScale).normalize() : Vector3.FromArray(basePositionRotationOrScale);
+        const value = useQuaternion ? Quaternion.FromArray(basePositionRotationOrScale) : Vector3.FromArray(basePositionRotationOrScale);
 
         switch (componentName) {
             case "x":
@@ -1124,8 +1129,7 @@ export class _GLTFAnimation {
         quaternionCache: Quaternion,
         inputs: number[],
         outputs: number[][],
-        useQuaternion: boolean,
-        normalizeQuaternion: boolean
+        useQuaternion: boolean
     ) {
         let cacheValue: Vector3 | Quaternion | number;
         inputs.push(time);
@@ -1141,7 +1145,7 @@ export class _GLTFAnimation {
 
         if (animationChannelTargetPath === AnimationChannelTargetPath.ROTATION) {
             if (useQuaternion) {
-                quaternionCache = normalizeQuaternion ? quaternionCache.copyFrom(value as Quaternion).normalize() : (value as Quaternion);
+                quaternionCache.copyFrom(value as Quaternion).normalize();
             } else {
                 cacheValue = value as Vector3;
                 Quaternion.RotationYawPitchRollToRef(cacheValue.y, cacheValue.x, cacheValue.z, quaternionCache);
@@ -1185,6 +1189,7 @@ export class _GLTFAnimation {
      * @param inputs Array to store the key frame times
      * @param outputs Array to store the key frame data
      * @param useQuaternion Specifies if quaternions are used in the animation
+     * @param morphAnimationChannels The number of consecutive keys that hold the weights of one keyframe
      */
     private static _CreateCubicSplineAnimation(
         babylonTransformNode: Node,
@@ -1192,15 +1197,24 @@ export class _GLTFAnimation {
         animationChannelTargetPath: AnimationChannelTargetPath,
         inputs: number[],
         outputs: number[][],
-        useQuaternion: boolean
+        useQuaternion: boolean,
+        morphAnimationChannels: number
     ) {
-        animation.getKeys().forEach(function (keyFrame) {
-            inputs.push(keyFrame.frame / animation.framePerSecond); // keyframes in seconds.
-            _GLTFAnimation._AddSplineTangent(_TangentType.INTANGENT, outputs, animationChannelTargetPath, AnimationSamplerInterpolation.CUBICSPLINE, keyFrame, useQuaternion);
-            _GLTFAnimation._AddKeyframeValue(keyFrame, animation, outputs, animationChannelTargetPath, babylonTransformNode, useQuaternion);
-
-            _GLTFAnimation._AddSplineTangent(_TangentType.OUTTANGENT, outputs, animationChannelTargetPath, AnimationSamplerInterpolation.CUBICSPLINE, keyFrame, useQuaternion);
-        });
+        const keyFrames = animation.getKeys();
+        for (let i = 0; i < keyFrames.length; i += morphAnimationChannels) {
+            // glTF stores the in-tangents of all the weights of a keyframe, then their values, then their out-tangents.
+            const keyframe = keyFrames.slice(i, i + morphAnimationChannels);
+            for (const key of keyframe) {
+                inputs.push(key.frame / animation.framePerSecond); // keyframes in seconds.
+                _GLTFAnimation._AddSplineTangent(_TangentType.INTANGENT, animation, outputs, animationChannelTargetPath, key);
+            }
+            for (const key of keyframe) {
+                _GLTFAnimation._AddKeyframeValue(key, animation, outputs, animationChannelTargetPath, babylonTransformNode, useQuaternion);
+            }
+            for (const key of keyframe) {
+                _GLTFAnimation._AddSplineTangent(_TangentType.OUTTANGENT, animation, outputs, animationChannelTargetPath, key);
+            }
+        }
     }
 
     private static _GetBasePositionRotationOrScale(babylonTransformNode: Node, animationChannelTargetPath: AnimationChannelTargetPath, useQuaternion: boolean) {
@@ -1263,15 +1277,7 @@ export class _GLTFAnimation {
                     animationChannelTargetPath,
                     useQuaternion
                 );
-                if (newPositionRotationOrScale) {
-                    if (animationChannelTargetPath === AnimationChannelTargetPath.ROTATION) {
-                        const posRotScale = useQuaternion
-                            ? (newPositionRotationOrScale as Quaternion)
-                            : Quaternion.RotationYawPitchRoll(newPositionRotationOrScale.y, newPositionRotationOrScale.x, newPositionRotationOrScale.z).normalize();
-                        outputs.push(posRotScale.asArray());
-                    }
-                    outputs.push(newPositionRotationOrScale.asArray());
-                }
+                outputs.push(newPositionRotationOrScale.asArray());
             }
         } else if (animationType === Animation.ANIMATIONTYPE_QUATERNION) {
             outputs.push((keyFrame.value as Quaternion).normalize().asArray());
@@ -1281,111 +1287,80 @@ export class _GLTFAnimation {
     }
 
     /**
+     * Gets the interpolation between a key and the next one, with the same rules as when the animation is played
+     * @param startKey The key
+     * @param endKey The next key
+     * @returns The interpolation
+     */
+    private static _GetSegmentInterpolation(startKey: IAnimationKey, endKey: IAnimationKey): AnimationSamplerInterpolation {
+        if (startKey.interpolation === AnimationKeyInterpolation.STEP) {
+            return AnimationSamplerInterpolation.STEP;
+        }
+        return startKey.outTangent !== undefined && endKey.inTangent !== undefined ? AnimationSamplerInterpolation.CUBICSPLINE : AnimationSamplerInterpolation.LINEAR;
+    }
+
+    /**
      * @internal
      * Determine the interpolation based on the key frames
-     * @param keyFrames
+     * @param animation
      * @param animationChannelTargetPath
      * @param useQuaternion
+     * @param morphAnimationChannels The number of consecutive keys that hold the weights of one keyframe
      */
     private static _DeduceInterpolation(
-        keyFrames: IAnimationKey[],
+        animation: Animation,
         animationChannelTargetPath: AnimationChannelTargetPath,
-        useQuaternion: boolean
+        useQuaternion: boolean,
+        morphAnimationChannels: number
     ): { interpolationType: AnimationSamplerInterpolation; shouldBakeAnimation: boolean } {
-        let interpolationType: AnimationSamplerInterpolation | undefined;
-        let shouldBakeAnimation = false;
-        let key: IAnimationKey;
-
-        if (animationChannelTargetPath === AnimationChannelTargetPath.ROTATION && !useQuaternion) {
+        // glTF only interpolates between whole quaternions, not between Euler angles or single components of a quaternion.
+        if (animationChannelTargetPath === AnimationChannelTargetPath.ROTATION && (!useQuaternion || animation.dataType === Animation.ANIMATIONTYPE_FLOAT)) {
             return { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true };
         }
 
-        for (let i = 0, length = keyFrames.length; i < length; ++i) {
-            key = keyFrames[i];
-            if (key.inTangent || key.outTangent) {
-                if (interpolationType) {
-                    if (interpolationType !== AnimationSamplerInterpolation.CUBICSPLINE) {
-                        interpolationType = AnimationSamplerInterpolation.LINEAR;
-                        shouldBakeAnimation = true;
-                        break;
-                    }
-                } else {
-                    interpolationType = AnimationSamplerInterpolation.CUBICSPLINE;
-                }
-            } else {
-                if (interpolationType) {
-                    if (
-                        interpolationType === AnimationSamplerInterpolation.CUBICSPLINE ||
-                        (key.interpolation && key.interpolation === AnimationKeyInterpolation.STEP && interpolationType !== AnimationSamplerInterpolation.STEP)
-                    ) {
-                        interpolationType = AnimationSamplerInterpolation.LINEAR;
-                        shouldBakeAnimation = true;
-                        break;
-                    }
-                } else {
-                    if (key.interpolation && key.interpolation === AnimationKeyInterpolation.STEP) {
-                        interpolationType = AnimationSamplerInterpolation.STEP;
-                    } else {
-                        interpolationType = AnimationSamplerInterpolation.LINEAR;
-                    }
-                }
+        const keyFrames = animation.getKeys();
+        let interpolationType: AnimationSamplerInterpolation | undefined;
+        for (let i = morphAnimationChannels; i < keyFrames.length; ++i) {
+            const segmentInterpolation = _GLTFAnimation._GetSegmentInterpolation(keyFrames[i - morphAnimationChannels], keyFrames[i]);
+            interpolationType ??= segmentInterpolation;
+            if (interpolationType !== segmentInterpolation) {
+                return { interpolationType: AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: true };
             }
         }
-        if (!interpolationType) {
-            interpolationType = AnimationSamplerInterpolation.LINEAR;
-        }
-
-        return { interpolationType: interpolationType, shouldBakeAnimation: shouldBakeAnimation };
+        return { interpolationType: interpolationType ?? AnimationSamplerInterpolation.LINEAR, shouldBakeAnimation: false };
     }
 
     /**
      * Adds an input tangent or output tangent to the output data
      * If an input tangent or output tangent is missing, it uses the zero vector or zero quaternion
      * @param tangentType Specifies which type of tangent to handle (inTangent or outTangent)
+     * @param animation The animation the key frame belongs to
      * @param outputs The animation data by keyframe
      * @param animationChannelTargetPath The target animation channel
-     * @param interpolation The interpolation type
      * @param keyFrame The key frame with the animation data
-     * @param useQuaternion Specifies if quaternions are used
      */
     private static _AddSplineTangent(
         tangentType: _TangentType,
+        animation: Animation,
         outputs: number[][],
         animationChannelTargetPath: AnimationChannelTargetPath,
-        interpolation: AnimationSamplerInterpolation,
-        keyFrame: IAnimationKey,
-        useQuaternion: boolean
+        keyFrame: IAnimationKey
     ) {
+        const tangentValue: Vector3 | Quaternion | number | undefined = tangentType === _TangentType.INTANGENT ? keyFrame.inTangent : keyFrame.outTangent;
         let tangent: number[];
-        const tangentValue: Vector3 | Quaternion | number = tangentType === _TangentType.INTANGENT ? keyFrame.inTangent : keyFrame.outTangent;
-        if (interpolation === AnimationSamplerInterpolation.CUBICSPLINE) {
-            if (animationChannelTargetPath === AnimationChannelTargetPath.ROTATION) {
-                if (tangentValue) {
-                    if (useQuaternion) {
-                        tangent = (tangentValue as Quaternion).asArray();
-                    } else {
-                        const array = tangentValue as Vector3;
-                        tangent = Quaternion.RotationYawPitchRoll(array.y, array.x, array.z).asArray();
-                    }
-                } else {
-                    tangent = [0, 0, 0, 0];
-                }
-            } else if (animationChannelTargetPath === AnimationChannelTargetPath.WEIGHTS) {
-                if (tangentValue) {
-                    tangent = [tangentValue as number];
-                } else {
-                    tangent = [0];
-                }
-            } else {
-                if (tangentValue) {
-                    tangent = (tangentValue as Vector3).asArray();
-                } else {
-                    tangent = [0, 0, 0];
-                }
-            }
-
-            outputs.push(tangent);
+        if (animationChannelTargetPath === AnimationChannelTargetPath.WEIGHTS) {
+            tangent = [(tangentValue as number | undefined) ?? 0];
+        } else if (tangentValue === undefined || typeof tangentValue === "number") {
+            // The animation of a single component keeps the other components constant.
+            const component = animation.targetProperty.split(".")[1];
+            const components = animationChannelTargetPath === AnimationChannelTargetPath.ROTATION ? ["x", "y", "z", "w"] : ["x", "y", "z"];
+            tangent = components.map((name) => (name === component ? (tangentValue ?? 0) : 0));
+        } else {
+            tangent = tangentValue.asArray();
         }
+
+        // Babylon tangents are per frame, glTF tangents are per second.
+        outputs.push(tangent.map((value) => value * animation.framePerSecond));
     }
 
     /**
