@@ -15,6 +15,11 @@ export function RegisterEnginesWebGPUExtensionsEngineAlpha(): void {
     _Registered = true;
 
     ThinWebGPUEngine.prototype.setAlphaMode = function (mode: number, noDepthWriteChange: boolean = false, targetIndex: number = 0): void {
+        if (mode === -1) {
+            // No mode was set when it was saved (see AbstractEngine._resetAlphaMode): blending was off
+            mode = Constants.ALPHA_DISABLE;
+        }
+
         const alphaBlend = this._alphaState._alphaBlend[targetIndex];
 
         if (this._alphaMode[targetIndex] === mode && ((mode === Constants.ALPHA_DISABLE && !alphaBlend) || (mode !== Constants.ALPHA_DISABLE && alphaBlend))) {

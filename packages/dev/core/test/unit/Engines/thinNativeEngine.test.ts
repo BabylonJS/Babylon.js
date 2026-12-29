@@ -1,6 +1,7 @@
 import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
 import { NativeEngine, RegisterNativeEngine } from "core/Engines/nativeEngine.pure";
 import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTargetWrapper";
+import { DepthCullingState } from "core/States/depthCullingState";
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
@@ -306,6 +307,81 @@ describe("ThinNativeEngine", () => {
             expect(() => engine.setAlphaMode(mode)).toThrow(`Unsupported alpha mode: ${mode}`);
             expect(startEncodingCommand).not.toHaveBeenCalled();
             expect(engine._alphaMode[0]).toBeUndefined();
+        });
+
+        it("turns the depth write on again when it restores that no mode was set", () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const encodeCommandArgAsUInt32 = vi.fn();
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETBLENDMODE: 100, ALPHA_DISABLE: 0, ALPHA_COMBINE: 2 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [-1];
+            engine._commandBufferEncoder = { startEncodingCommand: () => {}, encodeCommandArgAsUInt32, finishEncodingCommand: () => {} };
+            const setDepthWrite = vi.spyOn(engine, "setDepthWrite").mockImplementation(() => {});
+
+            engine.setAlphaMode(Constants.ALPHA_COMBINE);
+            engine.setAlphaMode(-1);
+
+            expect(encodeCommandArgAsUInt32.mock.calls).toEqual([[2], [0]]);
+            expect(setDepthWrite.mock.calls).toEqual([[false], [true]]);
+        });
+
+        const createEngineWithBlendingOff = () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _depthWrite: boolean;
+                _depthCullingState: DepthCullingState;
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number, noDepthWriteChange?: boolean) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const commands: number[][] = [];
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETDEPTHWRITE: 103 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [Constants.ALPHA_DISABLE];
+            engine._depthCullingState = new DepthCullingState();
+            engine._commandBufferEncoder = {
+                startEncodingCommand: (command: number) => commands.push([command]),
+                encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                finishEncodingCommand: () => {},
+            };
+            return { engine, commands };
+        };
+
+        it("turns the depth write on again when it restores that no mode was set while blending is already off", () => {
+            const { engine, commands } = createEngineWithBlendingOff();
+            engine.setDepthWrite(false);
+
+            engine.setAlphaMode(-1, true);
+            expect(commands).toEqual([[103, 0]]);
+
+            engine.setAlphaMode(-1);
+            expect(commands).toEqual([
+                [103, 0],
+                [103, 1],
+            ]);
+            expect(engine._depthWrite).toBe(true);
+            expect(engine._depthCullingState.depthMask).toBe(true);
+        });
+
+        it("keeps the depth write of a full-screen pass off when blending is already off", () => {
+            const { engine, commands } = createEngineWithBlendingOff();
+
+            // The order of PostProcess.apply. Native can write depth without a depth test, so the pass would overwrite the depth of its target
+            engine.setDepthWrite(false);
+            engine.setAlphaMode(Constants.ALPHA_DISABLE);
+
+            expect(commands).toEqual([[103, 0]]);
+            expect(engine._depthWrite).toBe(false);
+            expect(engine._depthCullingState.depthMask).toBe(false);
         });
     });
 

@@ -413,11 +413,9 @@ async function ReadPixelsUsingRTT(
             try {
                 scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
             } finally {
-                // A state the engine has not set since its caches were reset (an alpha mode of -1, or null) is left as the
-                // draw set it, which the GPU then has: setting it back would turn blending on, or apply a null enum
-                if (alphaMode !== -1) {
-                    engine.setAlphaMode(alphaMode, true);
-                }
+                engine.setAlphaMode(alphaMode, true);
+                // A state the engine has not set since its caches were reset (null) is left as the draw set it, which the GPU
+                // then has: setting it back would apply a null enum
                 Object.assign(
                     depthCullingState,
                     { depthTest, depthMask, zOffset, zOffsetUnits },
