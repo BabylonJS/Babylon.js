@@ -17,6 +17,7 @@ import { RegisterDepthRendererSceneComponent } from "../Rendering/depthRendererS
 import { Color3 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
 import { RegisterClass } from "../Misc/typeStore";
+import { Logger } from "../Misc/logger";
 
 /**
  * Selection outline layer options. This helps customizing the behaviour
@@ -126,10 +127,39 @@ export class SelectionOutlineLayer extends EffectLayer {
     }
 
     public set outlineMethod(value: number) {
+        const maskFormat = this._mainTexture ? this._getMainTextureFormat() : undefined;
         this._thinEffectLayer.outlineMethod = value;
         this._options.outlineMethod = value;
-        if (this._mainTexture) {
+        this._warnIfMaskFormatReplaced();
+        if (!this._mainTexture) {
+            return;
+        }
+        if (this._getMainTextureFormat() !== maskFormat) {
+            // The mask texture is created with its format: create it again
+            this._recreateTextureAndPostProcesses();
+        } else {
             this._mainTexture.samples = this._getMaskSamples();
+        }
+    }
+
+    /**
+     * Gets the format of the mask texture: the antialiased outline keeps each selection's depth in the green channel, so
+     * a format without one is replaced by TEXTUREFORMAT_RG, and once a selection has a color the mask needs the blue channel
+     * for the color indices too, so it is RGBA.
+     * @returns the texture format the mask is created with
+     */
+    protected override _getMainTextureFormat(): number {
+        return this._thinEffectLayer._getCompatibleMaskTextureFormat(super._getMainTextureFormat());
+    }
+
+    private _warnIfMaskFormatReplaced(): void {
+        const requested = this._options.mainTextureFormat;
+        // Only a format without green is a mistake; the switch to RGBA for colors is expected
+        const hasGreen = requested === Constants.TEXTUREFORMAT_RG || requested === Constants.TEXTUREFORMAT_RGB || requested === Constants.TEXTUREFORMAT_RGBA;
+        if (this._thinEffectLayer._isAntialiased && !hasGreen) {
+            Logger.Warn(
+                `SelectionOutlineLayer "${this.name}": mainTextureFormat ${requested} has no green channel for the depth this outline method needs; using TEXTUREFORMAT_RG.`
+            );
         }
     }
 
@@ -137,14 +167,6 @@ export class SelectionOutlineLayer extends EffectLayer {
         // The antialiased outline and the outline colors need the selection ids and color indices exactly, which a
         // multisample resolve would average
         return this._thinEffectLayer._isAntialiased || this._thinEffectLayer._usesSelectionColors ? 1 : this._options.mainTextureSamples;
-    }
-
-    /**
-     * Gets the format of the mask texture: it needs a channel for the color indices once a selection has a color.
-     * @returns the texture format the mask is created with
-     */
-    protected override _getMainTextureFormat(): number {
-        return this._thinEffectLayer._usesSelectionColors ? Constants.TEXTUREFORMAT_RGBA : super._getMainTextureFormat();
     }
 
     @serialize("options")
@@ -188,6 +210,7 @@ export class SelectionOutlineLayer extends EffectLayer {
         }
 
         // Initialize the layer
+        this._warnIfMaskFormatReplaced();
         this._init(this._options);
 
         // Do not render as long as no meshes have been added

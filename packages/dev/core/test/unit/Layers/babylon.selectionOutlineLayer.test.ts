@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, onTestFinished } from "vitest";
 import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
@@ -21,6 +21,7 @@ import { Logger } from "core/Misc/logger";
 import { ThinSelectionOutlineLayer } from "core/Layers/thinSelectionOutlineLayer";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { ShaderStore } from "core/Engines/shaderStore";
+import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
 
 import "core/Engines/AbstractEngine/abstractEngine.states";
 import "core/Engines/AbstractEngine/abstractEngine.alpha";
@@ -337,6 +338,32 @@ describe("SelectionOutlineLayer", () => {
         expect(SelectionOutlineLayer.Parse(layer.serialize(), scene, "").outlineMethod).toBe(Antialiased);
     });
 
+    it("should not create the antialiased outline's mask without a green channel, also after switching to that method", () => {
+        // The antialiased outline keeps each selection's depth in the green channel, to tell which of two touching ones is in front
+        const createdFormats: number[] = [];
+        const createRenderTargetTexture = engine.createRenderTargetTexture.bind(engine);
+        vi.spyOn(engine, "createRenderTargetTexture").mockImplementation((size, options) => {
+            createdFormats.push((options as { format: number }).format);
+            return createRenderTargetTexture(size, options);
+        });
+        const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+        const layer = new SelectionOutlineLayer("outline", scene, { outlineMethod: Antialiased, mainTextureFormat: Constants.TEXTUREFORMAT_R });
+        expect(createdFormats).toEqual([Constants.TEXTUREFORMAT_RG]);
+        expect(warn).toHaveBeenCalledTimes(1);
+
+        // The default method keeps the format asked for, and switching methods creates the mask again
+        const plain = new SelectionOutlineLayer("plain", scene, { mainTextureFormat: Constants.TEXTUREFORMAT_R });
+        expect(createdFormats.slice(1)).toEqual([Constants.TEXTUREFORMAT_R]);
+        plain.outlineMethod = Antialiased;
+        expect(createdFormats.slice(2)).toEqual([Constants.TEXTUREFORMAT_RG]);
+        expect(plain.mainTexture.renderList).toBe((getThinLayer(plain) as unknown as { _selection: unknown })._selection);
+        expect(warn).toHaveBeenCalledTimes(2);
+        plain.outlineMethod = Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL;
+        expect(createdFormats.slice(3)).toEqual([Constants.TEXTUREFORMAT_R]);
+        layer.dispose();
+    });
+
     it("should compare camera space depths by sign, in the scene's handedness, also when it changes, for the antialiased outline", () => {
         const layer = new SelectionOutlineLayer("outline", scene, { outlineMethod: Antialiased, storeCameraSpaceZ: true, useDepthOcclusion: true });
         layer.occlusionStrength = 0;
@@ -519,12 +546,33 @@ describe("SelectionOutlineLayer", () => {
             expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
         });
 
-        it("should bound the pass from the layer's alpha mode on an engine that does not track the blend state", async () => {
+        it("should bound the pass on Babylon Native, which tracks the alpha mode and equation but not the blend state", async () => {
             const { layer } = await createSelectedBox(2);
-            // Babylon Native sends blend commands without updating alphaState: it reads as blending off, with no factors
+            // The native engine's own setAlphaMode and setAlphaEquation, which encode commands and keep _alphaMode and
+            // _alphaEquation, but leave alphaState as it was: blending off, with no factors
+            vi.stubGlobal("_native", { Engine: new Proxy({}, { get: (_target, name) => String(name) }) });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            const native = engine as unknown as { _commandBufferEncoder: object };
+            native._commandBufferEncoder = { startEncodingCommand: () => {}, encodeCommandArgAsUInt32: () => {}, finishEncodingCommand: () => {} };
+            vi.spyOn(engine, "setAlphaMode").mockImplementation(function (this: Engine, mode: number, noDepthWriteChange?: boolean, targetIndex?: number) {
+                ThinNativeEngine.prototype.setAlphaMode.call(this, mode, noDepthWriteChange, targetIndex);
+            });
+            vi.spyOn(engine, "setAlphaEquation").mockImplementation(function (this: Engine, equation: number, targetIndex?: number) {
+                ThinNativeEngine.prototype.setAlphaEquation.call(this, equation, targetIndex);
+            });
             vi.spyOn(engine.alphaState, "alphaBlend", "get").mockReturnValue(false);
             engine.alphaState._blendFunctionParameters.fill(null);
             engine.alphaState._blendEquationParameters.fill(null);
+
+            expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
+
+            // A MIN equation set from a callback is tracked there too, and gets the whole screen
+            const observer = layer.onBeforeComposeObservable.add(() => engine.setAlphaEquation(Constants.ALPHA_EQUATION_MIN));
+            expect(renderAndCaptureCompose(layer).mergeBounds).toEqual([[0, 0, 0, 0]]);
+            layer.onBeforeComposeObservable.remove(observer);
+            engine.setAlphaEquation(Constants.ALPHA_EQUATION_ADD);
             expect(renderAndCaptureCompose(layer).mergeBounds[0][0]).toBeLessThan(0);
         });
 
