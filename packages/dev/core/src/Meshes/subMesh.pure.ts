@@ -103,8 +103,13 @@ export class SubMesh implements ICullable {
         if (disposeWrapper) {
             this._drawWrappers[passId]?.dispose(immediate);
         }
-        this._drawWrappers[passId] = undefined as any;
-        this._currentMaterials[passId] = undefined as any;
+        // Writing past the end would make the arrays longer. Render pass ids are never reused, so they would grow with each released pass
+        if (passId < this._drawWrappers.length) {
+            this._drawWrappers[passId] = undefined as any;
+        }
+        if (passId < this._currentMaterials.length) {
+            this._currentMaterials[passId] = undefined as any;
+        }
     }
 
     /**

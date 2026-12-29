@@ -3,7 +3,7 @@ import { MaterialDefines, MultiMaterial, StandardMaterial } from "core/Materials
 import { Mesh, SubMesh } from "core/Meshes";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 describe("Babylon SubMesh DrawWrapper Cache", () => {
     let subject: Engine;
@@ -49,6 +49,25 @@ describe("Babylon SubMesh DrawWrapper Cache", () => {
         subject.dispose();
     });
 
+    it("does not grow when a render pass it never drew in is released", () => {
+        const drawWrappers = subMesh._drawWrappers.length;
+        const unusedPassId = subject.createRenderPassId("unused");
+
+        subject.releaseRenderPassId(unusedPassId);
+
+        expect(unusedPassId).toBeGreaterThanOrEqual(drawWrappers);
+        expect(subMesh._drawWrappers.length).toBe(drawWrappers);
+        expect(mesh.subMeshes[0]._drawWrappers.length).toBeLessThanOrEqual(unusedPassId);
+    });
+    it("releases the draw wrapper of a render pass it drew in", () => {
+        const wrapper = subMesh._getDrawWrapper(passOneId, true)!;
+        const dispose = vi.spyOn(wrapper, "dispose");
+
+        subject.releaseRenderPassId(passOneId);
+
+        expect(dispose).toHaveBeenCalledOnce();
+        expect(subMesh._getDrawWrapper(passOneId)).toBeUndefined();
+    });
     it("Inactive Pass Dirty", async () => {
         subject.currentRenderPassId = passZeroId;
         expect(subMesh.getMaterial()).toBe(passZeroSubMaterial);
