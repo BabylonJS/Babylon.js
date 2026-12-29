@@ -27,11 +27,44 @@ const LightTexts: string[] = [];
 const OtherTexts: string[] = [];
 
 /**
+ * Packed per-draw boolean flags cached on {@link MaterialDefines._drawBindFlags} once defines are processed,
+ * avoiding repeated dictionary-mode property lookups in `bindForSubMesh` / `BindLights` / `BindLogDepth` / `BindIBLSamplers`.
+ * @internal
+ */
+export const enum MaterialDrawBindFlags {
+    Initialized = 1 << 0,
+    ObjectSpaceNormalMap = 1 << 1,
+    BentNormal = 1 << 2,
+    EnvironmentBrdf = 1 << 3,
+    Reflectance = 1 << 4,
+    PrePass = 1 << 5,
+    ClustLightBatch = 1 << 6,
+    HasMorphInfluencers = 1 << 7,
+    BakedVertexAnimationTexture = 1 << 8,
+    Instances = 1 << 9,
+    LogarithmicDepth = 1 << 10,
+    SpecularTerm = 1 << 11,
+    LodBasedMicrosurface = 1 << 12,
+    Multiview = 1 << 13,
+    ReflectionMapEyeLayers = 1 << 14,
+    UseIrradianceMap = 1 << 15,
+    AlphaTest = 1 << 16,
+    Fresnel = 1 << 17,
+}
+
+/**
  * Manages the defines for the Material
  */
 export class MaterialDefines {
     /** Defines if the vertex output should be invariant */
     public VERTEXOUTPUT_INVARIANT = false;
+
+    /**
+     * Packed {@link MaterialDrawBindFlags} bitmask populated lazily after {@link markAsProcessed}; 0 when unpopulated.
+     * Declared on the base class before external properties so it stays at a fixed inline property offset across subclasses.
+     * @internal
+     */
+    public _drawBindFlags = 0;
 
     /** @internal */
     protected _keys: string[] = [];
@@ -109,6 +142,7 @@ export class MaterialDefines {
         this._areMiscDirty = false;
         this._arePrePassDirty = false;
         this._areImageProcessingDirty = false;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -116,6 +150,7 @@ export class MaterialDefines {
      */
     public markAsUnprocessed() {
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -130,6 +165,7 @@ export class MaterialDefines {
         this._arePrePassDirty = true;
         this._areImageProcessingDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -138,6 +174,7 @@ export class MaterialDefines {
     public markAsImageProcessingDirty() {
         this._areImageProcessingDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -148,6 +185,7 @@ export class MaterialDefines {
         this._areLightsDirty = true;
         this._areLightsDisposed = this._areLightsDisposed || disposed;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -156,6 +194,7 @@ export class MaterialDefines {
     public markAsAttributesDirty() {
         this._areAttributesDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -164,6 +203,7 @@ export class MaterialDefines {
     public markAsTexturesDirty() {
         this._areTexturesDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -172,6 +212,7 @@ export class MaterialDefines {
     public markAsFresnelDirty() {
         this._areFresnelDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -180,6 +221,7 @@ export class MaterialDefines {
     public markAsMiscDirty() {
         this._areMiscDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -188,6 +230,7 @@ export class MaterialDefines {
     public markAsPrePassDirty() {
         this._arePrePassDirty = true;
         this._isDirty = true;
+        this._drawBindFlags = 0;
     }
 
     /**
@@ -206,6 +249,7 @@ export class MaterialDefines {
     public rebuild() {
         this._keys.length = 0;
         this._lightKeys = null;
+        this._drawBindFlags = 0;
 
         for (const key of Object.keys(this)) {
             if (key[0] === "_") {
@@ -260,6 +304,7 @@ export class MaterialDefines {
 
             (<any>other)[prop] = (<any>this)[prop];
         }
+        other._drawBindFlags = 0;
     }
 
     /**
@@ -269,6 +314,7 @@ export class MaterialDefines {
         for (const prop of this._keys) {
             this._setDefaultValue(prop);
         }
+        this._drawBindFlags = 0;
     }
 
     private _setDefaultValue(prop: string): void {
@@ -359,5 +405,40 @@ export class MaterialDefines {
             lightKeys.order.sort((a, b) => (keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1 : 0));
         }
         return lightKeys;
+    }
+
+    /**
+     * Returns the packed {@link MaterialDrawBindFlags} bitmask for this defines instance, caching it when `!isDirty`.
+     * @internal
+     */
+    public _getDrawBindFlags(): number {
+        const cached = this._drawBindFlags;
+        if (!this._isDirty && (cached & MaterialDrawBindFlags.Initialized) !== 0) {
+            return cached;
+        }
+        const self = this as Record<string, any>;
+        const flags =
+            MaterialDrawBindFlags.Initialized |
+            (self["OBJECTSPACE_NORMALMAP"] ? MaterialDrawBindFlags.ObjectSpaceNormalMap : 0) |
+            (self["BENTNORMAL"] ? MaterialDrawBindFlags.BentNormal : 0) |
+            (self["ENVIRONMENTBRDF"] ? MaterialDrawBindFlags.EnvironmentBrdf : 0) |
+            (self["REFLECTANCE"] ? MaterialDrawBindFlags.Reflectance : 0) |
+            (self["PREPASS"] ? MaterialDrawBindFlags.PrePass : 0) |
+            (self["CLUSTLIGHT_BATCH"] ? MaterialDrawBindFlags.ClustLightBatch : 0) |
+            (self["NUM_MORPH_INFLUENCERS"] ? MaterialDrawBindFlags.HasMorphInfluencers : 0) |
+            (self["BAKED_VERTEX_ANIMATION_TEXTURE"] ? MaterialDrawBindFlags.BakedVertexAnimationTexture : 0) |
+            (self["INSTANCES"] ? MaterialDrawBindFlags.Instances : 0) |
+            (self["LOGARITHMICDEPTH"] ? MaterialDrawBindFlags.LogarithmicDepth : 0) |
+            (self["SPECULARTERM"] ? MaterialDrawBindFlags.SpecularTerm : 0) |
+            (self["LODBASEDMICROSFURACE"] ? MaterialDrawBindFlags.LodBasedMicrosurface : 0) |
+            (self["MULTIVIEW"] ? MaterialDrawBindFlags.Multiview : 0) |
+            (self["REFLECTIONMAP_EYE_LAYERS"] ? MaterialDrawBindFlags.ReflectionMapEyeLayers : 0) |
+            (self["USEIRRADIANCEMAP"] ? MaterialDrawBindFlags.UseIrradianceMap : 0) |
+            (self["ALPHATEST"] ? MaterialDrawBindFlags.AlphaTest : 0) |
+            (self["FRESNEL"] ? MaterialDrawBindFlags.Fresnel : 0);
+        if (!this._isDirty) {
+            this._drawBindFlags = flags;
+        }
+        return flags;
     }
 }

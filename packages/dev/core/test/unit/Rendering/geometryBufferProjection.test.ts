@@ -3386,9 +3386,16 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             const alt1Storage = (alt1 as any)._instanceDataStorage.dataStorageRenderPass;
             expect(alt1Storage._packedInstances?.length ?? 0).toBe(0);
             expect(alt1Storage._packedEpoch).toBe(0);
+            expect(alt1Storage._packedCommitted).toBe(false);
             expect(isTracking(outerB, alt1)).toBe(false);
 
-            // Frame 4: throwing getter on a transparent RTT pass that never renders again must also clear _packedUnsortedInstances.
+            // Frame 4: the next draw must repack and restore alternate LOD tracking.
+            throwOnGetWorld = false;
+            scene1.render();
+            expect(alt1Storage._packedInstances).toEqual([outerB]);
+            expect(isTracking(outerB, alt1)).toBe(true);
+
+            // Frame 5: throwing getter on a transparent RTT pass that never renders again must also clear _packedUnsortedInstances.
             const prevSortTransparent = Mesh.INSTANCEDMESH_SORT_TRANSPARENT;
             Mesh.INSTANCEDMESH_SORT_TRANSPARENT = true;
             try {

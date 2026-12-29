@@ -25,11 +25,11 @@ class IncrementalIdFactory {
 
     /**
      * Creates an ID factory with the specified range and increment.
-     * @param from - Starting ID value
+     * @param from - Starting ID value (3MF doesn't allow 0)
      * @param to - Minimum bound for ID generation (throws if exceeded)
      * @param step - Increment value for each ID
      */
-    public constructor(from: number = 0, to: number = Number.MIN_SAFE_INTEGER, step: number = 1) {
+    public constructor(from: number = 1, to: number = Number.MIN_SAFE_INTEGER, step: number = 1) {
         this._from = from;
         this._to = to;
         this._step = step;
@@ -117,9 +117,9 @@ export class ThreeMfSerializer extends AbstractThreeMfSerializer<Mesh | Instance
      *
      * Important: this method should not allocate huge intermediate data unless needed.
      * Submesh extraction does allocate new position/index arrays for each exported submesh.
-     * @param builder
-     * @param meshes
-     * @returns
+     * @param builder The builder the objects and the build items are added to
+     * @param meshes The meshes to export, instances are exported when exportInstances is set
+     * @returns The 3MF model
      */
     public override toModel(builder: ThreeMfModelBuilder, ...meshes: Array<Mesh | InstancedMesh>): I3mfModel {
         // avoid parasits..

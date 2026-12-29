@@ -1180,7 +1180,7 @@ export abstract class AbstractEngine {
         return false;
     }
 
-    protected _processFrame(timestamp?: number) {
+    protected _processFrame(timestamp?: number, suppressRendering = false) {
         this._frameHandler = 0;
 
         if (!this._contextWasLost && !this._isOverFrameTime(timestamp)) {
@@ -1194,7 +1194,7 @@ export abstract class AbstractEngine {
                 this.beginFrame();
 
                 // Child canvases
-                if (!this.skipFrameRender && !this._renderViews()) {
+                if (!suppressRendering && !this.skipFrameRender && !this._renderViews()) {
                     // Main frame
                     this._renderFrame();
                 }
@@ -1206,8 +1206,8 @@ export abstract class AbstractEngine {
     }
 
     /** @internal */
-    public _renderLoop(timestamp?: number): void {
-        this._processFrame(timestamp);
+    public _renderLoop(timestamp?: number, suppressRendering = false): void {
+        this._processFrame(timestamp, suppressRendering);
 
         // The first condition prevents queuing another frame if we no longer have active render loops (e.g., if
         // `stopRenderLoop` is called mid frame). The second condition prevents queuing another frame if one has

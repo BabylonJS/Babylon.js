@@ -250,8 +250,8 @@ class _ThinInstanceDataStorage {
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
     public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
-    /** @internal the version of the matrices, increased each time they are given to the matrix buffer */
-    public matrixDataVersion = 0;
+    /** @internal CPU mutation version for picking, including staged edits that have not been uploaded */
+    public pickingMutationVersion = 0;
     /** @internal the automatic previous matrices: the matrices drawn in the last frame, and their version */
     public previousMatrixSnapshot: Nullable<Float32Array> = null;
     /** @internal */
@@ -351,7 +351,10 @@ class _ThinInstanceDataStorage {
 // when they changed, and uploaded only when the buffer does not hold them: a steady frame copies and uploads nothing, and allocates nothing
 function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, frameId: number): void {
     const buffer = storage.previousMatrixBuffer!;
-    const matrixData = storage.matrixData!;
+    // Velocity may have been enabled after the matrix buffer was created. From now on, only uploads change this copy.
+    const current = storage.matrixBuffer!.getBuffer()!;
+    const mirror = (current._dynamicUploadMirror ??= { data: new Float32Array(storage.matrixData!), dirty: true });
+    const matrixData = mirror.data;
     const instancesCount = Math.min(storage.instancesCount, Math.floor(matrixData.length / 16));
     let snapshot = storage.previousMatrixSnapshot;
     if (storage.previousMatrixHistoryBuffer !== buffer) {
@@ -373,7 +376,8 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
             if (instancesCount > 0) {
                 buffer.updateDirectly(matrixData, 0, instancesCount);
             }
-            storage.previousMatrixBufferVersion = storage.matrixDataVersion;
+            // The first draw seeds both buffers with the same matrices.
+            storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion + 1;
             storage.previousMatrixBufferUploadedCount = instancesCount;
         }
     } else if (storage.previousMatrixFrameId !== frameId) {
@@ -396,12 +400,13 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
             }
         }
     }
-    if (storage.previousMatrixSnapshotVersion !== storage.matrixDataVersion) {
+    if (mirror.dirty || !snapshot) {
         if (!snapshot || snapshot.length !== matrixData.length) {
             snapshot = storage.previousMatrixSnapshot = new Float32Array(matrixData.length);
         }
         snapshot.set(matrixData);
-        storage.previousMatrixSnapshotVersion = storage.matrixDataVersion;
+        storage.previousMatrixSnapshotVersion++;
+        mirror.dirty = false;
     }
 }
 
@@ -2590,6 +2595,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Fast path for unchanged frozen draws: once this batch revision and array have been validated against the GPU
         // buffer, avoid scanning instances on every submesh draw unless sort state or floating origin changed.
         if (
+            this._instanceDataStorage.isFrozen &&
             instanceStorage._packedValidatedRevision === instanceStorage._batchRevision &&
             instanceStorage._packedValidatedArray === visibleInstances &&
             instanceStorage._packedRenderSelf === renderSelf &&
@@ -2672,11 +2678,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     }
                 }
             }
-            instanceStorage._packedInFrozenMode = true;
+            if (this._instanceDataStorage.isFrozen) {
+                instanceStorage._packedInFrozenMode = true;
+            }
         }
 
-        instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
-        instanceStorage._packedValidatedArray = visibleInstances;
+        if (this._instanceDataStorage.isFrozen) {
+            instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
+            instanceStorage._packedValidatedArray = visibleInstances;
+        }
         return false;
     }
 
@@ -2722,13 +2732,28 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const needsTransparentSort = Boolean(
             visibleInstances && Mesh.INSTANCEDMESH_SORT_TRANSPARENT && this._scene.activeCamera && subMesh.getMaterial()?.needAlphaBlendingForMesh(subMesh.getRenderingMesh())
         );
-        const packedInputsChanged =
-            !this._instanceDataStorage.manualUpdate &&
-            instanceDataStorage.isFrozen &&
-            !needUpdateBuffer &&
-            this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
+        const canReusePackedInstances =
+            !this._instanceDataStorage.manualUpdate && !this._instanceDataStorage.forceMatrixUpdates && (instanceDataStorage.isFrozen || !trackPreviousMatrices);
+        let packedInputsChanged = false;
+        if (canReusePackedInstances && !needUpdateBuffer) {
+            try {
+                packedInputsChanged = this._havePackedInstanceInputsChanged(
+                    instanceStorage,
+                    renderSelf,
+                    visibleInstances,
+                    visibleInstanceCount,
+                    needsTransparentSort,
+                    floatingOriginOffset
+                );
+            } catch (error) {
+                // Checking for reuse can invoke the same user-defined matrix getters as packing.
+                this._clearPackedInstancesState(instanceStorage);
+                throw error;
+            }
+        }
 
-        const shouldPack = !this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer || packedInputsChanged);
+        const shouldPack = !instanceDataStorage.manualUpdate && (!canReusePackedInstances || needUpdateBuffer || packedInputsChanged);
+        const shouldUpload = instanceDataStorage.manualUpdate ? !instanceDataStorage.isFrozen || instanceDataStorage.forceMatrixUpdates : shouldPack;
         // the eye of a rig being rendered: the eyes after the first keep the previous world matrices of their own (see GetEyeIndex)
         const previousWorldEye = trackPreviousMatrices ? GetEyeIndex(this._scene.activeCamera) : 0;
         let submittedInstances = visibleInstances;
@@ -3103,7 +3128,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._invalidateInstanceVertexArrayObject();
                 this._invalidateVertexBufferBindings();
             } else {
-                if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) {
+                if (shouldUpload) {
                     instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                     if (trackPreviousMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
@@ -3112,6 +3137,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
                     }
                 }
+            }
+
+            if (instanceDataStorage.manualUpdate) {
+                // Automatic packing cannot reuse matrices supplied by the application.
+                instanceStorage._packedCommitted = false;
             }
 
             let hasCustomInstancedBuffers = false;
@@ -3227,7 +3257,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (
                 trackPreviousMatrices &&
                 this._instanceDataStorage.manualUpdate &&
-                (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) &&
+                shouldUpload &&
                 !this._instanceDataStorage.previousManualUpdate &&
                 instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()
             ) {
