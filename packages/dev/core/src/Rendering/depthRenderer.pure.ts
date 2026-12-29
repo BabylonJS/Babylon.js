@@ -5,7 +5,9 @@ import { Color4 } from "../Maths/math.color.pure";
 import { type Mesh } from "../Meshes/mesh.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { VertexBuffer } from "../Buffers/buffer.pure";
+import { type Observer } from "../Misc/observable";
 import { type SmartArray } from "../Misc/smartArray";
+import { type Node } from "../node";
 import { type Scene } from "../scene.pure";
 import { Texture } from "../Materials/Textures/texture.pure";
 import { RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
@@ -69,6 +71,8 @@ export class DepthRenderer {
     private _alphaBlendedDepth = false;
     private _alphaBlendedDepthMaterialCache: Map<number, boolean> = new Map();
     private _gaussianSplattingDepthMaterials = new WeakSet<Material>();
+    // The current depth material created by this renderer for each mesh, and the observer that disposes it with the mesh
+    private _ownedDepthMaterials: Map<AbstractMesh, { material: Material; meshObserver: Observer<Node> }> = new Map();
 
     /**
      * Enable or disable the alpha blending for depth rendering. When enabled,
@@ -136,9 +140,39 @@ export class DepthRenderer {
             this._gaussianSplattingDepthMaterials.add(renderingMaterial);
             this.setMaterialForRendering(mesh, renderingMaterial);
             this._alphaBlendedDepthMaterialCache.set(mesh.uniqueId, this.alphaBlendedDepth);
+            this._setOwnedDepthMaterial(mesh, renderingMaterial);
         }
 
         return renderingMaterial;
+    }
+
+    /**
+     * Records the GaussianSplatting depth material created by this renderer for the given mesh, and disposes the one it had created before.
+     * @param mesh the GaussianSplatting mesh
+     * @param material the new depth material. If undefined, the mesh has none anymore
+     */
+    private _setOwnedDepthMaterial(mesh: AbstractMesh, material?: Material): void {
+        const previous = this._ownedDepthMaterials.get(mesh);
+
+        // Updated before the previous material is disposed: its observers can dispose the mesh or this renderer
+        if (material) {
+            this._ownedDepthMaterials.set(mesh, { material, meshObserver: mesh.onDisposeObservable.add(() => this._setOwnedDepthMaterial(mesh)) });
+        } else {
+            this._ownedDepthMaterials.delete(mesh);
+            this._alphaBlendedDepthMaterialCache.delete(mesh.uniqueId);
+        }
+
+        if (!previous) {
+            return;
+        }
+        mesh.onDisposeObservable.remove(previous.meshObserver);
+        if (mesh._internalAbstractMeshDataInfo._materialForRenderPass?.[this._depthMap.renderPassId] === previous.material) {
+            this.setMaterialForRendering(mesh, undefined);
+        }
+        // Not disposed twice: the scene disposes its materials itself, and a material that is neither in the scene nor in a container is already disposed
+        if (!this._scene._isDisposing && (previous.material._indexInSceneMaterialArray !== -1 || previous.material._parentContainer)) {
+            previous.material.dispose();
+        }
     }
 
     /**
@@ -713,6 +747,10 @@ export class DepthRenderer {
      * Disposes of the depth renderer.
      */
     public dispose(): void {
+        for (const mesh of Array.from(this._ownedDepthMaterials.keys())) {
+            this._setOwnedDepthMaterial(mesh);
+        }
+
         const keysToDelete = [];
         for (const key in this._scene._depthRenderer) {
             const depthRenderer = this._scene._depthRenderer[key];

@@ -853,9 +853,13 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
                 }
             }
             this._depthRendererCamera = null;
-            this._depthRenderer.getDepthMap().dispose();
+            const depthRenderer = this._depthRenderer;
+            // Cleared first: disposing the depth renderer notifies observers, which can dispose this pipeline
+            this._depthRenderer = null;
+            depthRenderer.dispose();
+            // Not disposed by the depth renderer, which is not registered in the scene
+            depthRenderer.getDepthMap().dispose();
         }
-        this._depthRenderer = null;
     }
 
     private _disposeBlurPostProcesses(): void {
