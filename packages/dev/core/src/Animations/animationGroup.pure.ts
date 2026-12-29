@@ -1558,6 +1558,7 @@ export function AnimationGroupClipInPlace(animationGroup: AnimationGroup, start:
         }
 
         animation.setKeys(newKeys, true);
+        animation._clipEvents(startFrame, startFrame + newKeys[newKeys.length - 1].frame);
         targetedAnimation.animation = animation; // in case the animation has been cloned
     }
 
