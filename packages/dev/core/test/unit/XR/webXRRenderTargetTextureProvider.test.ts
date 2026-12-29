@@ -374,6 +374,37 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             expect(deletedTextures()).not.toContain(subImage.colorTexture);
         });
 
+        it("does not allocate a target while the layer has no drawing buffer", () => {
+            const layer = { framebufferWidth: 0, framebufferHeight: 0, framebuffer: null, getViewport: () => ({ x: 0, y: 0, width: 4, height: 4 }) } as unknown as XRWebGLLayer;
+            const provider = new WebXRWebGLLayerRenderTargetTextureProvider(scene, { layer } as WebXRWebGLLayerWrapper);
+            const texturesBefore = scene.textures.length;
+            expect(provider.getRenderTargetTextureForEye("left")).toBeNull();
+            expect(provider.trySetViewportForView({} as Viewport, {} as XRView)).toBe(false);
+            expect(scene.textures).toHaveLength(texturesBefore);
+
+            Object.assign(layer, { framebufferWidth: 4, framebufferHeight: 4 });
+            const target = provider.getRenderTargetTextureForEye("left");
+            expect(target).not.toBeNull();
+            expect(provider.getRenderTargetTextureForEye("right")).toBe(target);
+            provider.dispose();
+        });
+
+        it.each([null, { name: "XR framebuffer" }])("rebinds the layer after a same-size target rebuild with framebuffer %j", (framebuffer) => {
+            const layer = { framebufferWidth: 4, framebufferHeight: 4, framebuffer } as unknown as XRWebGLLayer;
+            const provider = new WebXRWebGLLayerRenderTargetTextureProvider(scene, { layer } as WebXRWebGLLayerWrapper);
+            const first = provider.getRenderTargetTextureForEye("left")!;
+            expect(provider.getRenderTargetTextureForEye("right")).toBe(first);
+
+            // Context restoration rebuilds the wrapper with its own framebuffer. The layer need not change.
+            (first.renderTarget as WebGLRenderTargetWrapper)._framebuffer = {} as WebGLFramebuffer;
+            const restored = provider.getRenderTargetTextureForEye("left")!;
+            expect((restored.renderTarget as WebGLRenderTargetWrapper)._framebuffer).toBe(framebuffer);
+            expect(provider.getRenderTargetTextureForEye("right")).toBe(restored);
+            expect(scene.textures).not.toContain(first);
+            provider.dispose();
+            expect(gl.deleteFramebuffer).not.toHaveBeenCalledWith(framebuffer);
+        });
+
         it("removes its render target from the scene without deleting the XRWebGLLayer's framebuffer", () => {
             const xrFramebuffer = { name: "XRWebGLLayer framebuffer" } as WebGLFramebuffer;
             const layer = { framebufferWidth: 4, framebufferHeight: 4, framebuffer: xrFramebuffer } as XRWebGLLayer;
