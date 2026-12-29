@@ -30,7 +30,7 @@ import { _MeshCollisionData } from "../Collisions/meshCollisionData";
 import { _WarnImport, _IsSideEffectImplemented, _MissingSideEffect, _MissingSideEffectProperty } from "../Misc/devTools";
 import { FromHalfFloat } from "../Misc/halfFloat";
 import { type RawTexture } from "../Materials/Textures/rawTexture";
-import { extractMinAndMax } from "../Maths/math.functions";
+import { extractMinAndMaxToRef } from "../Maths/math.functions";
 import { Color3, Color4 } from "../Maths/math.color.pure";
 import { Epsilon } from "../Maths/math.constants";
 import { type Plane } from "../Maths/math.plane";
@@ -479,6 +479,8 @@ class _InternalAbstractMeshDataInfo {
      * Bounding info that is unnafected by the addition of thin instances
      */
     public _rawBoundingInfo: Nullable<BoundingInfo> = null;
+    /** @internal */
+    public _ownedRawBoundingInfo: Nullable<BoundingInfo> = null;
     /** @internal
      * This value will indicate us that at some point, the mesh was specifically used with the opposite winding order
      * We use that as a clue to force the material to sideOrientation = null
@@ -2124,18 +2126,25 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public abstract refreshBoundingInfo(applySkeletonOrOptions: boolean | IMeshDataOptions, applyMorph: boolean): AbstractMesh;
 
+    private static readonly _RefreshBoundsPool: Array<{ minimum: Vector3; maximum: Vector3 }> = [];
+
     /**
      * @internal
      */
     public _refreshBoundingInfo(data: Nullable<FloatArray>, bias: Nullable<Vector2>, isRawGeometry = false): void {
         if (data) {
-            const extend = extractMinAndMax(data, 0, this.getTotalVertices(), bias);
-            if (this._boundingInfo) {
-                this._boundingInfo.reConstruct(extend.minimum, extend.maximum);
-            } else {
-                this._boundingInfo = new BoundingInfo(extend.minimum, extend.maximum);
+            const bounds = AbstractMesh._RefreshBoundsPool.pop() ?? { minimum: new Vector3(), maximum: new Vector3() };
+            try {
+                extractMinAndMaxToRef(data, 0, this.getTotalVertices(), bounds.minimum, bounds.maximum, bias);
+                if (this._boundingInfo) {
+                    this._boundingInfo.reConstruct(bounds.minimum, bounds.maximum);
+                } else {
+                    this._boundingInfo = new BoundingInfo(bounds.minimum, bounds.maximum);
+                }
+                this._hasCustomBoundingInfo = false;
+            } finally {
+                AbstractMesh._RefreshBoundsPool.push(bounds);
             }
-            this._hasCustomBoundingInfo = false;
         }
 
         if (this.subMeshes) {
