@@ -595,7 +595,7 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             camera.dispose();
         });
 
-        it("keeps staged thin instance transforms out of velocity history until upload", () => {
+        it.each(["mesh", "engine"])("keeps staged thin instance transforms out of velocity history until upload via %s", (upload) => {
             engine.getCaps().instancedArrays = true;
             scene.needsPreviousWorldMatrices = true;
             const held = TrackBuffers();
@@ -623,9 +623,69 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             mesh.thinInstanceSetMatrixAt(0, Matrix.Translation(5, 0, 0), false);
             drawFrame(1, 1);
             drawFrame(1, 1);
-            mesh.thinInstanceBufferUpdated("matrix");
+            if (upload === "engine") {
+                engine.updateDynamicVertexBuffer(storage.matrixBuffer!.getBuffer()!, storage.matrixData!, 0, 64);
+            } else {
+                mesh.thinInstanceBufferUpdated("matrix");
+            }
             drawFrame(1, 5);
             drawFrame(5, 5);
+        });
+
+        it.each(["range", "array", "engine"])("advances only uploaded thin instance matrices after a partial %s update", (upload) => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const held = TrackBuffers();
+            const matrices = new Float32Array(32);
+            Matrix.Translation(1, 0, 0).copyToArray(matrices, 0);
+            Matrix.Translation(2, 0, 0).copyToArray(matrices, 16);
+            mesh.thinInstanceSetBuffer("matrix", matrices, 16, false);
+            const storage = mesh._thinInstanceDataStorage;
+            const effect = recordingEffect();
+            vi.spyOn(mesh, "_bind").mockImplementation(() => mesh);
+            vi.spyOn(mesh, "_draw").mockImplementation(() => mesh);
+            const drawFrame = (previous: number[], current: number[]) => {
+                engine.beginFrame();
+                for (let eye = 0; eye < 2; eye++) {
+                    mesh._renderWithThinInstances(mesh.subMeshes[0], 0, effect, engine);
+                    const before = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+                    const now = held.get(storage.matrixBuffer!.getBuffer()!)!;
+                    expect([before[12], before[28]]).toEqual(previous);
+                    expect([now[12], now[28]]).toEqual(current);
+                }
+                engine.endFrame();
+            };
+
+            // The very first draw also has to use the initial upload, not the staged array.
+            mesh.thinInstanceSetMatrixAt(0, Matrix.Translation(5, 0, 0), false);
+            drawFrame([1, 2], [1, 2]);
+            if (upload === "range") {
+                mesh.thinInstanceSetMatrixAt(1, Matrix.Translation(6, 0, 0), false);
+                mesh.thinInstancePartialBufferUpdate("matrix", 1, 1);
+            } else {
+                // An external payload can differ from the CPU array and be reused immediately.
+                const patch = new Float32Array(32);
+                Matrix.Translation(6, 0, 0).copyToArray(patch, 0);
+                if (upload === "engine") {
+                    engine.updateDynamicVertexBuffer(storage.matrixBuffer!.getBuffer()!, patch, 64, 64);
+                } else {
+                    mesh.thinInstancePartialBufferUpdate("matrix", patch.subarray(0, 16), 16);
+                }
+                patch.fill(0);
+            }
+            drawFrame([1, 2], [1, 6]);
+            drawFrame([1, 6], [1, 6]);
+            mesh.thinInstancePartialBufferUpdate("matrix", 1, 0);
+            drawFrame([1, 6], [5, 6]);
+            drawFrame([5, 6], [5, 6]);
+
+            // Two disjoint writes must not copy the CPU data between them.
+            const gpuBuffer = storage.matrixBuffer!.getBuffer()!;
+            const values = new Float32Array([7, 8]);
+            engine.updateDynamicVertexBuffer(gpuBuffer, values, 12 * 4, 4);
+            engine.updateDynamicVertexBuffer(gpuBuffer, values.subarray(1), 28 * 4);
+            drawFrame([5, 6], [7, 8]);
+            drawFrame([7, 8], [7, 8]);
         });
 
         // Automatic -> explicit previousMatrix (with movement) -> automatic, and matrix removal -> new matrix list

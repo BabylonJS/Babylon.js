@@ -679,12 +679,25 @@ describe("ThinInstance picking", () => {
             box.thinInstanceBufferUpdated("matrix");
             expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
             // Cache stayed bypassed during consecutive bulk-churn frames
-            expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.matrixDataVersion);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.pickingMutationVersion);
+
+            // Bulk CPU-only animation must not rebuild the sphere cache every other frame.
+            expect(gpuBuffer._dynamicUploadMirror).toBeUndefined();
+            const uploadVersion = gpuBuffer._updateVersion;
+            for (const delta of [18, 21, 18, 21]) {
+                advanceFrame();
+                for (let i = 0; i < count; i++) {
+                    box.thinInstanceSetMatrixAt(i, i === 290 ? Matrix.Translation(cluster18X + delta, 0, 0) : Matrix.FromArray(buf, i * 16), false);
+                }
+                expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + delta, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+                expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.pickingMutationVersion);
+                expect(gpuBuffer._updateVersion).toBe(uploadVersion);
+            }
 
             // Next steady rendered frame with no matrix write re-synchronizes the 2-level cache
             advanceFrame();
             expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
-            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.matrixDataVersion);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.pickingMutationVersion);
         });
     });
 });
