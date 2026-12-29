@@ -2091,7 +2091,11 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
     public getBodyBoundingBox(body: PhysicsBody): BoundingBox {
         // get local AABB
         const aabb = this.getBoundingBox(body.shape!);
-        const boundingbox = new BoundingBox(aabb.minimum, aabb.maximum, body.transformNode.getWorldMatrix());
+        // The shape already includes the scaling of the node
+        const node = body.transformNode;
+        node.computeWorldMatrix(true);
+        const bodyToWorld = Matrix.Compose(Vector3.OneReadOnly, node.absoluteRotationQuaternion, node.absolutePosition);
+        const boundingbox = new BoundingBox(aabb.minimum, aabb.maximum, bodyToWorld);
         return boundingbox;
     }
 
