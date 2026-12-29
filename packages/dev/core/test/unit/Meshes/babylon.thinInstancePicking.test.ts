@@ -562,6 +562,45 @@ describe("ThinInstance picking", () => {
             expect(lineHit?.thinInstanceIndex).toBe(1);
         });
 
+        it("reuses picking arrays on same-size replacement and releases them on shrink or removal", () => {
+            const matrices = new Float32Array(64 * 16);
+            for (let i = 0; i < 64; i++) {
+                Matrix.Translation(i * 2, 0, 0).copyToArray(matrices, i * 16);
+            }
+            const ray = new Ray(new Vector3(0, 5, 0), new Vector3(0, -1, 0));
+            box.thinInstanceEnablePicking = true;
+            box.thinInstanceSetBuffer("matrix", matrices);
+            expect(scene.pickWithRay(ray)?.thinInstanceIndex).toBe(0);
+            const storage = box._thinInstanceDataStorage;
+            const spheres = storage.pickingSphereData;
+            const blocks = storage.pickingBlockData;
+            const replacement = matrices.slice();
+            Matrix.Translation(2, 0, 0).copyToArray(replacement, 0);
+            Matrix.Identity().copyToArray(replacement, 16);
+            box.thinInstanceSetBuffer("matrix", replacement);
+            expect(storage.pickingMatrixRef).toBeNull();
+            expect(storage.pickingDataBufferRef).toBeNull();
+            expect(scene.pickWithRay(ray)?.thinInstanceIndex).toBe(1);
+            expect(storage.pickingSphereData).toBe(spheres);
+            expect(storage.pickingBlockData).toBe(blocks);
+
+            const expectReleased = () => {
+                expect(storage.pickingMatrixRef).toBeNull();
+                expect(storage.pickingDataBufferRef).toBeNull();
+                expect(storage.pickingSphereData).toBeNull();
+                expect(storage.pickingBlockData).toBeNull();
+            };
+            box.thinInstanceSetBuffer("matrix", matrices.slice(0, 8 * 16));
+            expectReleased();
+            expect(scene.pickWithRay(ray)?.thinInstanceIndex).toBe(0);
+
+            box.thinInstanceSetBuffer("matrix", matrices);
+            expect(scene.pickWithRay(ray)?.thinInstanceIndex).toBe(0);
+            expect(storage.pickingSphereData).not.toBeNull();
+            box.thinInstanceSetBuffer("matrix", null);
+            expectReleased();
+        });
+
         it("skips distant 16-instance blocks and predicate calls and stays synchronized across partial and direct buffer updates", () => {
             const count = 512;
             const buf = new Float32Array(count * 16);
@@ -640,12 +679,25 @@ describe("ThinInstance picking", () => {
             box.thinInstanceBufferUpdated("matrix");
             expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
             // Cache stayed bypassed during consecutive bulk-churn frames
-            expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.matrixDataVersion);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.pickingMutationVersion);
+
+            // Bulk CPU-only animation must not rebuild the sphere cache every other frame.
+            expect(gpuBuffer._dynamicUploadMirror).toBeUndefined();
+            const uploadVersion = gpuBuffer._updateVersion;
+            for (const delta of [18, 21, 18, 21]) {
+                advanceFrame();
+                for (let i = 0; i < count; i++) {
+                    box.thinInstanceSetMatrixAt(i, i === 290 ? Matrix.Translation(cluster18X + delta, 0, 0) : Matrix.FromArray(buf, i * 16), false);
+                }
+                expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + delta, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
+                expect(box._thinInstanceDataStorage.pickingMatrixVersion).not.toBe(box._thinInstanceDataStorage.pickingMutationVersion);
+                expect(gpuBuffer._updateVersion).toBe(uploadVersion);
+            }
 
             // Next steady rendered frame with no matrix write re-synchronizes the 2-level cache
             advanceFrame();
             expect(scene.pickWithRay(new Ray(new Vector3(cluster18X + 21, 10, 0), new Vector3(0, -1, 0), 100))?.thinInstanceIndex).toBe(290);
-            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.matrixDataVersion);
+            expect(box._thinInstanceDataStorage.pickingMatrixVersion).toBe(box._thinInstanceDataStorage.pickingMutationVersion);
         });
     });
 });

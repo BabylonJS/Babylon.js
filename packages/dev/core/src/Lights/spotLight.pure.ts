@@ -47,28 +47,24 @@ export class SpotLight extends ShadowLight {
     /** @internal */
     public _lightAngleOffset: number;
 
-    private _iesProfileTexture: Nullable<BaseTexture> = null;
-
     /**
-     * Gets or sets the IES profile texture used to create the spotlight
+     * Gets or sets the IES profile texture used to create the spotlight.
+     * Its columns are the vertical angles from 0 at the light's direction to 180 degrees, evenly spaced with the first and last
+     * at the poles, and its rows the horizontal angles from 0 to 360 degrees, each at the center of its row; a texture one texel
+     * high has the same profile at every horizontal angle. The horizontal angle
+     * 0 is along the local X axis of the light (the local Z axis when the direction is along X), so the parent's rotation turns
+     * the profile around the direction, and the angle 90 is counterclockwise from it, seen from behind the light.
+     * The profile is read at an explicit level of detail, which anisotropic filtering doesn't apply to, except on WebGL1 without
+     * the EXT_shader_texture_lod extension: there, set the profile texture's anisotropicFilteringLevel to 1, or its poles blur.
      * @see https://playground.babylonjs.com/#UIAXAU#1
      */
+    @serializeAsTexture()
     public get iesProfileTexture(): Nullable<BaseTexture> {
         return this._iesProfileTexture;
     }
 
     public set iesProfileTexture(value: Nullable<BaseTexture>) {
-        if (this._iesProfileTexture === value) {
-            return;
-        }
-
-        this._iesProfileTexture = value;
-
-        if (this._iesProfileTexture && SpotLight._IsTexture(this._iesProfileTexture)) {
-            this._iesProfileTexture.onLoadObservable.addOnce(() => {
-                this._markMeshesAsLightDirty();
-            });
-        }
+        this._setIESProfileTexture(value);
     }
 
     /**
@@ -415,7 +411,7 @@ export class SpotLight extends ShadowLight {
         }
 
         if (this._iesProfileTexture && this._iesProfileTexture.isReady()) {
-            effect.setTexture("iesLightTexture" + lightIndex, this._iesProfileTexture);
+            this._bindIESProfileTexture(effect, lightIndex, this._iesProfileTexture, this.direction);
         }
         return this;
     }
@@ -473,16 +469,15 @@ export class SpotLight extends ShadowLight {
 
     /**
      * Disposes the light and the associated resources.
+     * @param doNotRecurse Set to true to not recurse into each children (recurse into each children by default)
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
      */
-    public override dispose(): void {
-        super.dispose();
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
         if (this._projectionTexture) {
             this._projectionTexture.dispose();
         }
-        if (this._iesProfileTexture) {
-            this._iesProfileTexture.dispose();
-            this._iesProfileTexture = null;
-        }
+        this._disposeIESProfileTexture();
     }
 
     /**

@@ -3,7 +3,6 @@ import { GaussianSplattingSizeMaterialPlugin } from "core/Materials/GaussianSpla
 import { GaussianSplattingOverdrawMaterialPlugin } from "core/Materials/GaussianSplatting/gaussianSplattingOverdrawMaterialPlugin";
 import { type GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { type Material } from "core/Materials/material";
-import { type ShadowDepthWrapper } from "core/Materials/shadowDepthWrapper";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { Observable, type Observer } from "core/Misc/observable";
 import { type Scene } from "core/scene";
@@ -16,7 +15,6 @@ type DebugEntry = {
     originalDisposed: boolean;
     originalObserver: Observer<Material>;
     temporary: GaussianSplattingMaterial;
-    shadow: ShadowDepthWrapper;
     size: GaussianSplattingSizeMaterialPlugin;
     overdraw: GaussianSplattingOverdrawMaterialPlugin;
     mode: GaussianSplattingDebugMode;
@@ -95,10 +93,9 @@ export class GaussianSplattingDebugController {
             }
             const scene = mesh.getScene();
             const temporary = new GaussianSplattingMaterial(`${mesh.name}_inspectorDebug`, scene);
-            const shadow = temporary.shadowDepthWrapper!;
             temporary.doNotSerialize = true;
             temporary.reservedDataStore = { hidden: true };
-            shadow.baseMaterial.reservedDataStore = { hidden: true };
+            temporary.shadowDepthWrapper!.baseMaterial.reservedDataStore = { hidden: true };
             temporary.setSourceMesh(mesh);
             temporary.kernelSize = original.kernelSize;
             temporary.minPixelSize = original.minPixelSize;
@@ -129,7 +126,6 @@ export class GaussianSplattingDebugController {
                     }
                 }),
                 temporary,
-                shadow,
                 size,
                 overdraw,
                 mode: "normal",
@@ -169,8 +165,6 @@ export class GaussianSplattingDebugController {
         if (restore && !mesh.isDisposed() && mesh.material === entry.temporary) {
             mesh.material = entry.originalDisposed ? null : entry.original;
         }
-        entry.shadow.dispose();
-        entry.shadow.baseMaterial.dispose(false, false);
         entry.temporary.dispose(false, false);
         this.onModeChangedObservable.notifyObservers(mesh);
     }

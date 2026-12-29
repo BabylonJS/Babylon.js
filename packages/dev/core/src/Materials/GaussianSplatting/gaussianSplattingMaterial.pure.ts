@@ -184,6 +184,10 @@ interface IGaussianSplattingPartMotionHistory {
  * @experimental
  */
 export class GaussianSplattingMaterial extends PushMaterial {
+    // The wrapper created by this material: shadowDepthWrapper can be replaced by one this material does not own
+    private _ownShadowDepthWrapper: ShadowDepthWrapper;
+    private _isDisposed = false;
+
     /**
      * Instantiates a Gaussian Splatting Material in the given scene
      * @param name The friendly name of the material
@@ -193,7 +197,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         super(name, scene);
 
         this.backFaceCulling = false;
-        this.shadowDepthWrapper = GaussianSplattingMaterial._MakeGaussianSplattingShadowDepthWrapper(scene!, this.shaderLanguage);
+        this._ownShadowDepthWrapper = GaussianSplattingMaterial._MakeGaussianSplattingShadowDepthWrapper(scene!, this.shaderLanguage);
+        this.shadowDepthWrapper = this._ownShadowDepthWrapper;
     }
 
     /**
@@ -681,16 +686,23 @@ export class GaussianSplattingMaterial extends PushMaterial {
     }
 
     /**
-     * Releases the material and its render-pass motion histories.
+     * Releases the material, the shadow depth material it created (once no other material uses it) and its render-pass motion histories.
+     * A second call does nothing.
      * @param forceDisposeEffect whether associated effects should be disposed
      * @param forceDisposeTextures whether associated textures should be disposed
      * @param notBoundToMesh whether mesh references can be left unchanged
      */
     public override dispose(forceDisposeEffect?: boolean, forceDisposeTextures?: boolean, notBoundToMesh?: boolean): void {
+        // An observer of the depth material can dispose this material again
+        if (this._isDisposed) {
+            return;
+        }
+        this._isDisposed = true;
         this.getScene().getEngine()._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
         this._renderPassObserver = null;
         this._partMotionHistory.clear();
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
+        this._ownShadowDepthWrapper._removeUser(this._ownShadowDepthWrapper.baseMaterial);
     }
 
     /**
@@ -1021,6 +1033,13 @@ export class GaussianSplattingMaterial extends PushMaterial {
             const gsMesh = (gsMaterial?.getSourceMesh() ?? mesh) as GaussianSplattingMesh;
 
             GaussianSplattingMaterial._BindEffectUniforms(gsMesh, gsMaterial, shaderMaterial, scene);
+        });
+
+        shadowDepthWrapper._ownsBaseMaterial = true;
+        // The depth material counts as a user until the splat material is disposed: the splat material can use another wrapper for a while
+        shadowDepthWrapper._addUser(shaderMaterial);
+        shaderMaterial.onDisposeObservable.add(() => {
+            shadowDepthWrapper.dispose();
         });
 
         return shadowDepthWrapper;

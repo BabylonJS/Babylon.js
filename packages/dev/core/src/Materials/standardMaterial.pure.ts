@@ -19,7 +19,7 @@ import { type FresnelParameters } from "./fresnelParameters.pure";
 import { Material } from "../Materials/material.pure";
 import { type ICustomShaderNameResolveOptions } from "../Materials/material";
 import { MaterialPluginEvent } from "./materialPluginEvent";
-import { MaterialDefines } from "../Materials/materialDefines";
+import { MaterialDefines, MaterialDrawBindFlags } from "../Materials/materialDefines";
 import { PushMaterial } from "./pushMaterial";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
@@ -109,6 +109,7 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
     public POINTSIZE = false;
     public FOG = false;
     public SPECULARTERM = false;
+    public IESLIGHTTEXTURELOD = false;
     public DIFFUSEFRESNEL = false;
     public OPACITYFRESNEL = false;
     public REFLECTIONFRESNEL = false;
@@ -618,6 +619,9 @@ export class StandardMaterial extends StandardMaterialBase {
     protected _renderTargets = new SmartArray<RenderTargetTexture>(16);
     protected _globalAmbientColor = new Color3(0, 0, 0);
     protected _cacheHasRenderTargetTextures = false;
+    private _lastCameraInfoUboBuffer: unknown = null;
+    private _lastBoundCameraMinZ = NaN;
+    private _lastBoundCameraMaxZ = NaN;
 
     /**
      * Instantiates a new standard material.
@@ -1486,21 +1490,29 @@ export class StandardMaterial extends StandardMaterialBase {
 
         MaterialHelperGeometryRendering.Bind(scene.getEngine().currentRenderPassId, this._activeEffect, mesh, world, this);
 
+        const bindFlags = defines._getDrawBindFlags();
+        const ubo = this._uniformBuffer;
+        const forceMaterialUboSync = !ubo.useUbo || !this.isFrozen || !ubo.isSync || subMesh._drawWrapper._forceRebindOnNextCall;
+
         const camera = scene.activeCamera;
-        if (camera) {
-            this._uniformBuffer.updateFloat4("cameraInfo", camera.minZ, camera.maxZ, 0, 0);
-        } else {
-            this._uniformBuffer.updateFloat4("cameraInfo", 0, 0, 0, 0);
+        const cameraMinZ = camera ? camera.minZ : 0;
+        const cameraMaxZ = camera ? camera.maxZ : 0;
+        const cameraInfoDirty =
+            forceMaterialUboSync || ubo.getBuffer() !== this._lastCameraInfoUboBuffer || cameraMinZ !== this._lastBoundCameraMinZ || cameraMaxZ !== this._lastBoundCameraMaxZ;
+        if (cameraInfoDirty) {
+            ubo.updateFloat4("cameraInfo", cameraMinZ, cameraMaxZ, 0, 0);
         }
 
-        const hexParams = this.textureRepetitionHexTilingParams;
-        this._uniformBuffer.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
+        if (forceMaterialUboSync) {
+            const hexParams = this.textureRepetitionHexTilingParams;
+            ubo.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
+        }
 
         this._eventInfo.subMesh = subMesh;
         this._callbackPluginEventHardBindForSubMesh(this._eventInfo);
 
         // Normal Matrix
-        if (defines.OBJECTSPACE_NORMALMAP) {
+        if ((bindFlags & MaterialDrawBindFlags.ObjectSpaceNormalMap) !== 0) {
             world.toNormalMatrix(this._normalMatrix);
             this.bindOnlyNormalMatrix(this._normalMatrix);
         }
@@ -1516,10 +1528,9 @@ export class StandardMaterial extends StandardMaterialBase {
             BindVertexPullingUniforms(effect, this._vertexPullingMetadata);
         }
 
-        const ubo = this._uniformBuffer;
         if (mustRebind) {
             this.bindViewProjection(effect);
-            if (!ubo.useUbo || !this.isFrozen || !ubo.isSync || subMesh._drawWrapper._forceRebindOnNextCall) {
+            if (forceMaterialUboSync) {
                 if (StandardMaterial.FresnelEnabled && defines.FRESNEL) {
                     // Fresnel
                     if (this.diffuseFresnelParameters && this.diffuseFresnelParameters.isEnabled) {
@@ -1708,7 +1719,7 @@ export class StandardMaterial extends StandardMaterialBase {
 
         // Lights
         if ((mustRebind || !this.isFrozen || needToAlwaysBindUniformBuffers) && scene.lightsEnabled && !this._disableLighting) {
-            BindLights(scene, mesh, effect, defines, this._maxSimultaneousLights);
+            BindLights(scene, mesh, effect, (bindFlags & MaterialDrawBindFlags.SpecularTerm) !== 0, this._maxSimultaneousLights);
         }
 
         if (mustRebind || !this.isFrozen) {
@@ -1718,8 +1729,7 @@ export class StandardMaterial extends StandardMaterialBase {
                 this._reflectionTexture ||
                 this._refractionTexture ||
                 mesh.receiveShadows ||
-                defines.PREPASS ||
-                defines["CLUSTLIGHT_BATCH"]
+                (bindFlags & (MaterialDrawBindFlags.PrePass | MaterialDrawBindFlags.ClustLightBatch)) !== 0
             ) {
                 this.bindView(effect);
             }
@@ -1728,12 +1738,12 @@ export class StandardMaterial extends StandardMaterialBase {
             BindFogParameters(scene, mesh, effect);
 
             // Morph targets
-            if (defines.NUM_MORPH_INFLUENCERS) {
+            if ((bindFlags & MaterialDrawBindFlags.HasMorphInfluencers) !== 0) {
                 BindMorphTargetParameters(mesh, effect);
             }
 
-            if (defines.BAKED_VERTEX_ANIMATION_TEXTURE) {
-                mesh.bakedVertexAnimationManager?.bind(effect, defines.INSTANCES);
+            if ((bindFlags & MaterialDrawBindFlags.BakedVertexAnimationTexture) !== 0) {
+                mesh.bakedVertexAnimationManager?.bind(effect, (bindFlags & MaterialDrawBindFlags.Instances) !== 0);
             }
 
             // Log. depth
@@ -1749,6 +1759,11 @@ export class StandardMaterial extends StandardMaterialBase {
 
         this._afterBind(mesh, this._activeEffect, subMesh);
         ubo.update();
+        if (cameraInfoDirty && ubo.useUbo) {
+            this._lastCameraInfoUboBuffer = ubo.getBuffer();
+            this._lastBoundCameraMinZ = cameraMinZ;
+            this._lastBoundCameraMaxZ = cameraMaxZ;
+        }
     }
 
     /**
@@ -1923,6 +1938,10 @@ export class StandardMaterial extends StandardMaterialBase {
         if (this._imageProcessingConfiguration && this._imageProcessingObserver) {
             this._imageProcessingConfiguration.onUpdateParameters.remove(this._imageProcessingObserver);
         }
+
+        this._lastCameraInfoUboBuffer = null;
+        this._lastBoundCameraMinZ = NaN;
+        this._lastBoundCameraMaxZ = NaN;
 
         super.dispose(forceDisposeEffect, forceDisposeTextures);
     }

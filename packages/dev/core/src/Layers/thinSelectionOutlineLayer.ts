@@ -18,6 +18,7 @@ import { type Mesh } from "../Meshes/mesh";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type Scene } from "../scene";
 import { type Nullable } from "../types";
+import { Observable } from "../Misc/observable";
 import { type IThinEffectLayerOptions, ThinEffectLayer } from "./thinEffectLayer";
 
 /**
@@ -36,9 +37,13 @@ export interface IThinSelectionOutlineLayerOptions extends IThinEffectLayerOptio
     storeCameraSpaceZ?: boolean;
 
     /**
-     * Outline method to use (default: Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL)
+     * Outline method to use (default: Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL).
+     * Constants.OUTLINELAYER_SAMPLING_ANTIALIASED draws an antialiased outline of the exact thickness, at a cost that grows
+     * with the square of the thickness over the screen area of the selection.
      *
      * @see {@link Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL}
+     * @see {@link Constants.OUTLINELAYER_SAMPLING_OCTADIRECTIONAL}
+     * @see {@link Constants.OUTLINELAYER_SAMPLING_ANTIALIASED}
      */
     outlineMethod?: number;
 
@@ -69,7 +74,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     public outlineColor: Color3 = new Color3(1, 0.5, 0);
 
     /**
-     * The thickness of the edges
+     * The thickness of the edges.
+     * With OUTLINELAYER_SAMPLING_ANTIALIASED, the width of the outline drawn outside the selection, in pixels of the mask
+     * texture (screen pixels when mainTextureRatio is 1). It is then clamped to [0, 31], and the cost of the outline pass
+     * grows with its square.
      */
     public outlineThickness: number = 2.0;
 
@@ -106,11 +114,112 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
     public set useDepthOcclusion(value: boolean) {
         const wasUsingComposeDepthOcclusion = this._shouldUseComposeDepthOcclusion;
+        const changed = this._useDepthOcclusion !== value;
         this._useDepthOcclusion = value;
         this._options.useDepthOcclusion = value;
-        if (wasUsingComposeDepthOcclusion !== this._shouldUseComposeDepthOcclusion) {
+        // The antialiased outline also decides who owns the boundary between two selections differently with and without depth
+        if (wasUsingComposeDepthOcclusion !== this._shouldUseComposeDepthOcclusion || (changed && this._isAntialiased)) {
             this._disposeMergeEffects();
         }
+    }
+
+    /**
+     * The outline method (see IThinSelectionOutlineLayerOptions.outlineMethod)
+     */
+    public get outlineMethod(): number {
+        return this._options.outlineMethod;
+    }
+
+    public set outlineMethod(value: number) {
+        if (this._options.outlineMethod === value) {
+            return;
+        }
+        this._options.outlineMethod = value;
+        this._tracksMergeBounds = this._isAntialiased;
+        this._disposeMergeEffects();
+        this._onMaskRequirementsChangedObservable.notifyObservers(this);
+    }
+
+    /**
+     * Notified when the mask the layer renders to needs different texture options, for example one sample for the
+     * antialiased outline. A frame graph task rebuilds its graph then.
+     * @internal
+     */
+    public readonly _onMaskRequirementsChangedObservable = new Observable<ThinSelectionOutlineLayer>();
+
+    /**
+     * Whether a mask texture with these options can hold this layer's mask
+     * @param samples the sample count of the texture
+     * @param format the format of the texture
+     * @returns false if the texture would corrupt the mask the outline method needs
+     * @internal
+     */
+    public _isMaskTextureCompatible(samples: number, format: number): boolean {
+        if (!this._isAntialiased) {
+            return true;
+        }
+        // The antialiased outline reads exact selection ids, which a multisample resolve averages, and the depth in the green
+        // channel to decide which of two touching selections is in front
+        return samples === 1 && !this._isMaskDepthChannelMissing(format);
+    }
+
+    /**
+     * Gets a mask texture format that can hold this layer's mask
+     * @param format the format asked for
+     * @returns the format asked for if it can hold the mask, otherwise the two-channel format of the same kind (normalized,
+     * signed normalized, integer or not)
+     * @internal
+     */
+    public _getCompatibleMaskTextureFormat(format: number): number {
+        if (this._isMaskTextureCompatible(1, format)) {
+            return format;
+        }
+        switch (format) {
+            case Constants.TEXTUREFORMAT_R16_UNORM:
+                return Constants.TEXTUREFORMAT_RG16_UNORM;
+            case Constants.TEXTUREFORMAT_R16_SNORM:
+                return Constants.TEXTUREFORMAT_RG16_SNORM;
+            case Constants.TEXTUREFORMAT_R_INTEGER:
+                return Constants.TEXTUREFORMAT_RG_INTEGER;
+            default:
+                return Constants.TEXTUREFORMAT_RG;
+        }
+    }
+
+    /**
+     * Whether a mask format lacks the green channel the antialiased outline keeps the depth in
+     * @param format the format of the mask texture
+     * @returns true if this layer's outline method needs a green channel and the format has none
+     * @internal
+     */
+    public _isMaskDepthChannelMissing(format: number): boolean {
+        return this._isAntialiased && !ThinSelectionOutlineLayer._HasGreenChannel(format);
+    }
+
+    private static _HasGreenChannel(format: number): boolean {
+        switch (format) {
+            case Constants.TEXTUREFORMAT_RG:
+            case Constants.TEXTUREFORMAT_RGB:
+            case Constants.TEXTUREFORMAT_RGBA:
+            case Constants.TEXTUREFORMAT_BGRA:
+            case Constants.TEXTUREFORMAT_RG16_UNORM:
+            case Constants.TEXTUREFORMAT_RGB16_UNORM:
+            case Constants.TEXTUREFORMAT_RGBA16_UNORM:
+            case Constants.TEXTUREFORMAT_RG16_SNORM:
+            case Constants.TEXTUREFORMAT_RGB16_SNORM:
+            case Constants.TEXTUREFORMAT_RGBA16_SNORM:
+            case Constants.TEXTUREFORMAT_RG_INTEGER:
+            case Constants.TEXTUREFORMAT_RGB_INTEGER:
+            case Constants.TEXTUREFORMAT_RGBA_INTEGER:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** @internal */
+    public get _isAntialiased(): boolean {
+        return this._options.outlineMethod === Constants.OUTLINELAYER_SAMPLING_ANTIALIASED;
     }
 
     private get _shouldUseComposeDepthOcclusion(): boolean {
@@ -166,6 +275,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             ...options,
         };
         this._useDepthOcclusion = this._options.useDepthOcclusion;
+        // Only the antialiased outline restricts its pass to the selections' screen rectangle
+        this._tracksMergeBounds = this._isAntialiased;
 
         // Fall back to a supported mask texture type if the device doesn't support rendering to float framebuffers
         // or linear filtering of float textures (e.g. OES_texture_float_linear missing on some iOS versions)
@@ -426,6 +537,17 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             case Constants.OUTLINELAYER_SAMPLING_OCTADIRECTIONAL:
                 defines.push("#define OUTLINELAYER_SAMPLING_OCTADIRECTIONAL");
                 break;
+            case Constants.OUTLINELAYER_SAMPLING_ANTIALIASED:
+                defines.push("#define OUTLINELAYER_SAMPLING_ANTIALIASED");
+                // MERGE_BOUNDS lets the vertex shader shrink the full-screen quad to the selections' screen rectangle
+                defines.push("#define MERGE_BOUNDS");
+                uniformsNames.push("mergeBounds");
+                if (this._useDepthOcclusion) {
+                    // The mask is rendered with depth testing, so its depths tell which of two touching selections is in front
+                    defines.push("#define OUTLINELAYER_DEPTH_ORDER");
+                    uniformsNames.push("outlineDepthSign");
+                }
+                break;
         }
 
         if (this._shouldUseComposeDepthOcclusion) {
@@ -651,6 +773,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 }
             }
 
+            const tracksBounds = this._tracksMergeBounds && engine.getColorWrite();
             if (!this._useDepthOcclusion) {
                 const previousDepthBuffer = engine.getDepthBuffer();
                 const previousDepthWrite = engine.getDepthWrite();
@@ -672,6 +795,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                     effect.setMatrix("world", world)
                 );
             }
+            if (tracksBounds) {
+                this._onSubMeshRenderedToEffect(subMesh, renderingMesh, effectiveMesh, batch, !!renderingMaterial);
+            }
         } else {
             // Need to reset refresh rate of the main map
             this._objectRenderer.resetRefreshCounter();
@@ -684,9 +810,17 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     public override _internalCompose(effect: Effect, _renderIndex: number): void {
         // Texture
         this.bindTexturesForCompose(effect);
+        if (this._isAntialiased && !this._setOutlineMergeBounds(effect)) {
+            // No selected mesh was rendered on screen, so there is no outline to draw
+            return;
+        }
         effect.setFloat2("screenSize", this.textureWidth, this.textureHeight);
         effect.setColor3("outlineColor", this.outlineColor);
         effect.setFloat("outlineThickness", this.outlineThickness);
+        if (this._isAntialiased && this._useDepthOcclusion) {
+            // Camera space Z decreases away from a right-handed camera; a normalized depth grows away from any camera
+            effect.setFloat("outlineDepthSign", this._options.storeCameraSpaceZ && this._scene.useRightHandedSystem ? -1 : 1);
+        }
         if (this._shouldUseComposeDepthOcclusion) {
             effect.setFloat("occlusionStrength", this.occlusionStrength);
             effect.setFloat("occlusionThreshold", this.occlusionThreshold);
@@ -703,6 +837,91 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
         // Draw order
         engine.setStencilBuffer(previousStencilBuffer);
+    }
+
+    /**
+     * Whether a fragment with zero alpha leaves the destination unchanged when compose blends it. Pixels without outline
+     * output the outline color with zero alpha, so only then can the pass leave them out.
+     *
+     * Engines that track their blend state in alphaState (WebGL, WebGPU) are judged on that effective state, which includes
+     * changes an onBeforeComposeObservable callback makes to it directly, such as turning blending off. Babylon Native does
+     * not update alphaState: there it is decided from the alpha mode and the blend equations the engine cached.
+     * @returns true if the source is weighted by its alpha (or zero) and the destination kept, with an additive equation
+     */
+    private _isZeroAlphaNoOp(): boolean {
+        const engine = this._engine;
+        const mode = this._options.alphaBlendingMode;
+        const modeKeepsDestination = mode === Constants.ALPHA_COMBINE || mode === Constants.ALPHA_ADD;
+        const alphaState = engine.alphaState;
+
+        if (engine._isNativeEngine()) {
+            // Native applies an equation to every target but caches it for one: every cached equation must be additive
+            return modeKeepsDestination && engine._alphaEquation.every((equation) => equation === -1 || equation === Constants.ALPHA_EQUATION_ADD);
+        }
+        // Compose draws to a single target, which blends by target 0's state (alphaBlend is true if any target blends)
+        if (!alphaState._alphaBlend[0]) {
+            // Unblended, pixels without outline would be overwritten
+            return false;
+        }
+
+        const isAdd = (equation: Nullable<number> | undefined) => equation === null || equation === undefined || equation === Constants.GL_ALPHA_EQUATION_ADD;
+        if (!isAdd(alphaState._blendEquationParameters[0]) || !isAdd(alphaState._blendEquationParameters[1])) {
+            return false;
+        }
+
+        const [sourceRGB, destinationRGB, , destinationAlpha] = alphaState._blendFunctionParameters;
+        if (sourceRGB === null || sourceRGB === undefined) {
+            // An engine that does not record the blend factors (the null engine): the alpha mode sets them
+            return modeKeepsDestination;
+        }
+        const zeroWithSourceAlpha = (factor: Nullable<number> | undefined) => factor === 0 || factor === Constants.GL_ALPHA_FUNCTION_SRC_ALPHA;
+        const oneWithSourceAlpha = (factor: Nullable<number> | undefined) => factor === 1 || factor === Constants.GL_ALPHA_FUNCTION_ONE_MINUS_SRC_ALPHA;
+        return zeroWithSourceAlpha(sourceRGB) && oneWithSourceAlpha(destinationRGB) && oneWithSourceAlpha(destinationAlpha);
+    }
+
+    /**
+     * Restricts the outline pass to the screen rectangle of the selected meshes, widened by the outline thickness
+     * @param effect the merge effect
+     * @returns false if no selected mesh was rendered on screen
+     */
+    private _setOutlineMergeBounds(effect: Effect): boolean {
+        const canUseTightBounds =
+            this._isZeroAlphaNoOp() &&
+            this._hasTrackedMergeBounds &&
+            this._trackedClearIsOwn &&
+            !this._mergeBoundsFallback &&
+            !this._engine.snapshotRendering &&
+            !this._isMultiviewTarget() &&
+            this.textureWidth > 0 &&
+            this.textureHeight > 0;
+
+        if (!canUseTightBounds) {
+            effect.setFloat4("mergeBounds", 0, 0, 0, 0);
+            return true;
+        }
+
+        if (!this._hasVisibleMergeBounds) {
+            return false;
+        }
+
+        // The outline reaches thickness + 1 mask texels beyond the selection (the shader clamps the thickness to 31), and
+        // one more texel covers mask texels that a mesh touches without its bounds reaching their centers. x2 converts to NDC.
+        const reach = Math.min(Math.max(this.outlineThickness, 0), 31) + 2;
+        const padX = (2 * reach) / this.textureWidth;
+        const padY = (2 * reach) / this.textureHeight;
+        const minX = Math.max(-1, this._mergeMinX - padX);
+        const maxX = Math.min(1, this._mergeMaxX + padX);
+        const minY = Math.max(-1, this._mergeMinY - padY);
+        const maxY = Math.min(1, this._mergeMaxY + padY);
+
+        const halfW = (maxX - minX) * 0.5;
+        const halfH = (maxY - minY) * 0.5;
+        if (!(halfW > 0 && halfH > 0) || halfW * halfH >= 0.9) {
+            effect.setFloat4("mergeBounds", 0, 0, 0, 0);
+        } else {
+            effect.setFloat4("mergeBounds", halfW - 1, halfH - 1, (minX + maxX) * 0.5, (minY + maxY) * 0.5);
+        }
+        return true;
     }
 
     /** @internal */
@@ -937,6 +1156,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     public override dispose(): void {
         this.clearSelection();
         this._selection = null;
+        this._onMaskRequirementsChangedObservable.clear();
 
         super.dispose();
     }

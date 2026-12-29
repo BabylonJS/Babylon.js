@@ -75,7 +75,8 @@ describe("AddMissingUniformsAndSamplersOfLightKind", () => {
             expect(samplers.filter((entry) => entry === sampler)).toHaveLength(1);
         }
         expect(uniforms.filter((entry) => entry === "textureProjectionMatrix0")).toHaveLength(1);
-        expect(uniforms).toHaveLength(plainUniforms + 1);
+        expect(uniforms.filter((entry) => entry === "iesLightMatrix0")).toHaveLength(1);
+        expect(uniforms).toHaveLength(plainUniforms + 2);
     });
 
     it("adds no tile mask texture for a tile mask in a storage buffer", () => {

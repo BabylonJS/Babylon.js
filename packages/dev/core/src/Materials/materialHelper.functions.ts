@@ -9,7 +9,7 @@ import { type UniformBuffer } from "./uniformBuffer";
 import { type BaseTexture } from "./Textures/baseTexture";
 import { type PrePassConfiguration } from "./prePassConfiguration";
 import { type Light } from "../Lights/light";
-import { type MaterialDefines } from "./materialDefines";
+import { MaterialDrawBindFlags, type MaterialDefines } from "./materialDefines";
 import { type EffectFallbacks } from "./effectFallbacks";
 import { LightConstants } from "../Lights/lightConstants";
 import { type AbstractEngine } from "../Engines/abstractEngine";
@@ -33,7 +33,14 @@ import { type ThinTexture } from "./Textures/thinTexture";
  * @param scene The scene we are willing to render with logarithmic scale for
  */
 export function BindLogDepth(defines: any, effect: Effect, scene: Scene): void {
-    if (!defines || defines["LOGARITHMICDEPTH"] || (defines.indexOf && defines.indexOf("LOGARITHMICDEPTH") >= 0)) {
+    const enabled = !defines
+        ? true
+        : typeof defines === "string" || Array.isArray(defines)
+          ? defines.indexOf("LOGARITHMICDEPTH") >= 0
+          : typeof defines._drawBindFlags === "number" && !defines.isDirty && (defines._drawBindFlags & MaterialDrawBindFlags.Initialized) !== 0
+            ? (defines._drawBindFlags & MaterialDrawBindFlags.LogarithmicDepth) !== 0
+            : Boolean(defines["LOGARITHMICDEPTH"]);
+    if (enabled) {
         const camera = scene.activeCamera as Camera;
         if (camera.mode === Constants.ORTHOGRAPHIC_CAMERA) {
             Logger.Error("Logarithmic depth is not compatible with orthographic cameras!", 20);
@@ -379,13 +386,16 @@ export function BindIBLSamplers(
     effect: Nullable<Effect> = null
 ): void {
     if (reflectionTexture && MaterialFlags.ReflectionTextureEnabled) {
-        if (defines.LODBASEDMICROSFURACE) {
+        const hasPackedFlags = typeof defines?._drawBindFlags === "number" && !defines.isDirty && (defines._drawBindFlags & MaterialDrawBindFlags.Initialized) !== 0;
+        const lodBased = hasPackedFlags ? (defines._drawBindFlags & MaterialDrawBindFlags.LodBasedMicrosurface) !== 0 : Boolean(defines.LODBASEDMICROSFURACE);
+        const multiviewOrEyeLayers = hasPackedFlags
+            ? (defines._drawBindFlags & (MaterialDrawBindFlags.Multiview | MaterialDrawBindFlags.ReflectionMapEyeLayers)) !== 0
+            : Boolean(defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS);
+        const useIrradianceMap = hasPackedFlags ? (defines._drawBindFlags & MaterialDrawBindFlags.UseIrradianceMap) !== 0 : Boolean(defines.USEIRRADIANCEMAP);
+        if (lodBased) {
             // (bound for each draw: a single view checks no more than its defines)
-            ubo.setTexture(
-                "reflectionSampler",
-                defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS ? GetReflectionSamplerTexture(reflectionTexture, defines, effect) : reflectionTexture
-            );
-        } else if ((defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS) && EffectHasDefine(effect, "REFLECTIONMAP_EYE_LAYERS")) {
+            ubo.setTexture("reflectionSampler", multiviewOrEyeLayers ? GetReflectionSamplerTexture(reflectionTexture, defines, effect) : reflectionTexture);
+        } else if (multiviewOrEyeLayers && EffectHasDefine(effect, "REFLECTIONMAP_EYE_LAYERS")) {
             // sampled with texture LOD (the background material's TEXTURELODSUPPORT)
             ubo.setTexture("reflectionSampler", GetReflectionSamplerTexture(reflectionTexture, defines, effect));
         } else {
@@ -394,7 +404,7 @@ export function BindIBLSamplers(
             ubo.setTexture("reflectionSamplerHigh", reflectionTexture._lodTextureHigh || reflectionTexture);
         }
 
-        if (defines.USEIRRADIANCEMAP) {
+        if (useIrradianceMap) {
             ubo.setTexture("irradianceSampler", reflectionTexture.irradianceTexture);
         }
 
@@ -794,10 +804,19 @@ function WarnAboutClampedLights(
  */
 export function BindLights(scene: Scene, mesh: AbstractMesh, effect: Effect, defines: any, maxSimultaneousLights = 4): void {
     const len = Math.min(mesh.lightSources.length, maxSimultaneousLights);
+    if (len === 0) {
+        return;
+    }
+    const useSpecular =
+        typeof defines === "boolean"
+            ? defines
+            : typeof defines?._drawBindFlags === "number" && !defines.isDirty && (defines._drawBindFlags & MaterialDrawBindFlags.Initialized) !== 0
+              ? (defines._drawBindFlags & MaterialDrawBindFlags.SpecularTerm) !== 0
+              : Boolean(defines?.["SPECULARTERM"]);
 
     for (let i = 0; i < len; i++) {
         const light = mesh.lightSources[i];
-        BindLight(light, i, scene, effect, typeof defines === "boolean" ? defines : defines["SPECULARTERM"], mesh.receiveShadows);
+        BindLight(light, i, scene, effect, useSpecular, mesh.receiveShadows);
     }
 }
 
@@ -1130,12 +1149,39 @@ export function PrepareDefinesForLights(
     defines["SHADOWFLOAT"] =
         state.shadowEnabled && ((caps.textureFloatRender && caps.textureFloatLinearFiltering) || (caps.textureHalfFloatRender && caps.textureHalfFloatLinearFiltering));
     defines["LIGHTMAPEXCLUDED"] = state.lightmapMode;
+    // Only the materials whose shaders enable EXT_shader_texture_lod with it declare the define
+    if ("IESLIGHTTEXTURELOD" in defines) {
+        defines["IESLIGHTTEXTURELOD"] = _UsesIESLightTextureLod(scene.getEngine(), defines);
+    }
 
     if (state.needRebuild) {
         defines.rebuild();
     }
 
     return state.needNormals;
+}
+
+/**
+ * @internal
+ * Whether the shaders read the IES profiles of the lights with texture2DLodEXT from EXT_shader_texture_lod (IESLIGHTTEXTURELOD).
+ * WebGL1 otherwise reads a profile at the level of detail its derivatives give, which anisotropic filtering applies to: at a
+ * pole, the vertical angle changes fast across the screen, and the filter spreads the lookup into the other pole. WebGL2,
+ * WebGPU and Native always read the profiles at an explicit level of detail.
+ * @param engine the engine that renders
+ * @param defines the defines of the material, with its lights prepared
+ * @returns true on WebGL1 with EXT_shader_texture_lod, when a light of the material has an IES profile
+ */
+export function _UsesIESLightTextureLod(engine: AbstractEngine, defines: any): boolean {
+    if (engine.isWebGPU || engine.version > 1 || !engine.getCaps().textureLOD) {
+        return false;
+    }
+    for (const key in defines) {
+        const lightIndex = key.startsWith("IESLIGHTTEXTURE") ? key.slice("IESLIGHTTEXTURE".length) : "";
+        if (lightIndex !== "" && lightIndex !== "LOD" && defines[key] === true && defines["LIGHT" + lightIndex] === true) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -2126,6 +2172,7 @@ export function PrepareUniformsAndSamplersForLight(
     }
     if (iesLightTexture) {
         samplersList.push("iesLightTexture" + lightIndex);
+        uniformsList.push("iesLightMatrix" + lightIndex);
     }
     if (rectAreaLightTexture) {
         samplersList.push("rectAreaLightEmissionTexture" + lightIndex);
@@ -2173,6 +2220,7 @@ export function AddMissingUniformsAndSamplersOfLightKind(
     }
     if (iesLightTexture) {
         addIfMissing(samplersList, "iesLightTexture" + lightIndex);
+        addIfMissing(uniformsList, "iesLightMatrix" + lightIndex);
     }
     if (rectAreaLightTexture) {
         addIfMissing(samplersList, "rectAreaLightEmissionTexture" + lightIndex);

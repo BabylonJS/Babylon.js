@@ -38,6 +38,7 @@ import {
     EffectHasDefine,
     PrepareDefinesForLight,
     PrepareDefinesForLights,
+    _UsesIESLightTextureLod,
     PrepareDefinesForMultiview,
     PrepareUniformsAndSamplersForLight,
 } from "../../../materialHelper.functions";
@@ -864,6 +865,7 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
                 defines.rebuild();
             }
         }
+        defines.setValue("IESLIGHTTEXTURELOD", _UsesIESLightTextureLod(scene.getEngine(), defines), true);
     }
 
     /**
@@ -1280,7 +1282,7 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         state.sharedData.hints.needAlphaBlending = state.sharedData.hints.needAlphaBlending || this.useAlphaBlending;
         state.sharedData.hints.needAlphaTesting = state.sharedData.hints.needAlphaTesting || this.useAlphaTest;
 
-        state._emitExtension("lod", "#extension GL_EXT_shader_texture_lod : enable", "defined(LODBASEDMICROSFURACE)");
+        state._emitExtension("lod", "#extension GL_EXT_shader_texture_lod : enable", "defined(LODBASEDMICROSFURACE) || defined(IESLIGHTTEXTURELOD)");
         state._emitExtension("derivatives", "#extension GL_OES_standard_derivatives : enable");
 
         state._emitUniformFromString("vDebugMode", NodeMaterialBlockConnectionPointTypes.Vector2, "defined(IGNORE) || DEBUGMODE > 0");

@@ -386,6 +386,16 @@ export abstract class AbstractEngine {
         return this._isWebGPU;
     }
 
+    /**
+     * Whether the engine is Babylon Native's, which does not keep its blend state in alphaState. A method rather than a
+     * property, so that NativeEngine gets it from ThinNativeEngine's prototype.
+     * @returns true for Babylon Native
+     * @internal
+     */
+    public _isNativeEngine(): boolean {
+        return false;
+    }
+
     protected _shaderProcessor: Nullable<IShaderProcessor>;
 
     /**

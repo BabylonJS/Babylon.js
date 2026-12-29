@@ -214,6 +214,13 @@ class CommandBufferEncoder {
         }
     }
 
+    public flushForReadback() {
+        // Outside a scope each command is submitted as soon as it is encoded.
+        if (this._commandScopeOwner) {
+            this._submit();
+        }
+    }
+
     private _submit() {
         this._engine.submitCommands();
         this._pending.length = 0;
@@ -377,6 +384,11 @@ const _AllAttachmentsMask = 0xff;
 export class ThinNativeEngine extends ThinEngine {
     // This must match the protocol version in NativeEngine.cpp
     private static readonly PROTOCOL_VERSION = 9;
+
+    /** @internal */
+    public override _isNativeEngine(): boolean {
+        return true;
+    }
 
     /** @internal */
     public static _createNativeDataStream(): NativeDataStream {
@@ -721,11 +733,9 @@ export class ThinNativeEngine extends ThinEngine {
      * and rethrow the rendering error, as the example shows; ending the scope in a `finally` block would
      * replace the rendering error.
      *
-     * Ordering applies only to encoded commands. Texture readbacks such as `readPixels()`, texture data
-     * uploads and dynamic buffer updates reach native immediately, ahead of commands still queued in the
-     * scope. End the scope before initiating a readback that depends on those commands, or an update whose
-     * order relative to them matters; a readback initiated inside the scope can return stale output even
-     * if it is awaited after the scope ends.
+     * Texture readbacks with `flushRenderer` enabled (the default) submit queued commands without ending
+     * the scope. With flushing disabled a readback can return stale output, even if awaited after the scope
+     * ends. End the scope before texture uploads or dynamic buffer updates whose order matters.
      * @example
      * ```ts
      * engine.beginCommandScope();
@@ -1976,6 +1986,15 @@ export class ThinNativeEngine extends ThinEngine {
      * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/advanced/transparent_rendering
      */
     public override setAlphaMode(mode: number, noDepthWriteChange: boolean = false, targetIndex = 0): void {
+        if (mode === -1) {
+            // No mode was set when it was saved (see AbstractEngine._resetAlphaMode): blending was off
+            mode = Constants.ALPHA_DISABLE;
+            if (this._alphaMode[targetIndex] === mode && !noDepthWriteChange) {
+                // Not for every unchanged mode: a full-screen pass turns the depth write off before it sets its mode
+                this.setDepthWrite(true);
+            }
+        }
+
         if (this._alphaMode[targetIndex] === mode) {
             return;
         }
@@ -5826,13 +5845,18 @@ export class ThinNativeEngine extends ThinEngine {
         faceIndex?: number,
         level?: number,
         buffer?: Nullable<ArrayBufferView<ArrayBuffer>>,
-        _flushRenderer?: boolean,
+        flushRenderer = true,
         _noDataConversion?: boolean,
         x?: number,
         y?: number
     ): Promise<ArrayBufferView> {
         if (faceIndex !== undefined && faceIndex !== -1 && (faceIndex < 0 || faceIndex > 5)) {
             throw new Error(`Invalid cubemap face index ${faceIndex}; expected 0-5 or -1.`);
+        }
+
+        // A render target can be read from its onAfterRender callback, before the scene's scope ends.
+        if (flushRenderer) {
+            this._commandBufferEncoder.flushForReadback();
         }
 
         return (

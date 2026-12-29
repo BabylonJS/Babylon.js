@@ -61,9 +61,30 @@ float getAttenuation(float cosAngle, float exponent) {
 	return max(0., pow(cosAngle, exponent));
 }
 
-float getIESAttenuation(float cosAngle, sampler2D iesLightSampler) {
-	float angle = acos(cosAngle) / PI;
-	return texture2D(iesLightSampler, vec2(angle, 0.)).r;
+float getIESAttenuation(vec3 directionToLightCenterW, mat4 iesLightMatrix, sampler2D iesLightSampler) {
+	// iesLightMatrix takes the direction from the light to the surface to the photometric frame of the light: z at the vertical
+	// angle 0 and x at the horizontal angle 0. The profile's u follows the vertical angle and its v the horizontal angle.
+	vec3 photometricDirection = (iesLightMatrix * vec4(-directionToLightCenterW, 0.)).xyz;
+	// The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles. The
+	// last element of iesLightMatrix is the width of the profile.
+	float profileWidth = iesLightMatrix[3][3];
+	float verticalAngle = (acos(clamp(photometricDirection.z, -1., 1.)) / PI * (profileWidth - 1.) + 0.5) / profileWidth;
+	// acos of the normalized x is defined wherever the direction is off the vertical axis, where every horizontal angle gives
+	// the same direction, and the sign of y picks the half turn.
+	float horizontalLength = length(photometricDirection.xy);
+	float horizontalAngle = horizontalLength > 0. ? acos(clamp(photometricDirection.x / horizontalLength, -1., 1.)) / (2. * PI) : 0.;
+	if (photometricDirection.y < 0.) {
+		horizontalAngle = 1. - horizontalAngle;
+	}
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE) || defined(IESLIGHTTEXTURELOD)
+	// An explicit level of detail: the horizontal angle wraps around from 1 to 0, so the derivatives must not pick a smaller mip
+	// there, and anisotropic filtering, which would spread a lookup at a pole into the other pole, doesn't apply.
+	return texture2DLodEXT(iesLightSampler, vec2(verticalAngle, horizontalAngle), 0.).r;
+#else
+	// WebGL1 without EXT_shader_texture_lod: a large negative bias keeps the derivatives from picking a smaller mip. Anisotropic
+	// filtering still applies, so a profile texture needs an anisotropicFilteringLevel of 1 there.
+	return texture2D(iesLightSampler, vec2(verticalAngle, horizontalAngle), -16.).r;
+#endif
 }
 
 lightingInfo basicSpotLighting(vec3 viewDirectionW, vec3 lightVectorW, vec3 vNormal, float attenuation, vec3 diffuseColor, vec3 specularColor, float glossiness) {
@@ -86,7 +107,7 @@ lightingInfo basicSpotLighting(vec3 viewDirectionW, vec3 lightVectorW, vec3 vNor
 	return result;
 }
 
-lightingInfo computeIESSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 lightData, vec4 lightDirection, vec3 diffuseColor, vec3 specularColor, float range, float glossiness, sampler2D iesLightSampler) {	
+lightingInfo computeIESSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 lightData, vec4 lightDirection, vec3 diffuseColor, vec3 specularColor, float range, float glossiness, sampler2D iesLightSampler, mat4 iesLightMatrix) {	
 	vec3 direction = lightData.xyz - vPositionW;
 #if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
 	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
@@ -108,7 +129,7 @@ lightingInfo computeIESSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 ligh
 
 	if (cosAngle >= lightDirection.w)
 	{		
-		attenuation *= getIESAttenuation(dotProduct, iesLightSampler);
+		attenuation *= getIESAttenuation(lightVectorW, iesLightMatrix, iesLightSampler);
 		return basicSpotLighting(viewDirectionW, lightVectorW, vNormal, attenuation, diffuseColor, specularColor, glossiness);
 	}
 
@@ -122,6 +143,24 @@ lightingInfo computeIESSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 ligh
 #endif
 
 	return result;
+}
+
+lightingInfo computeIESPointLighting(vec3 viewDirectionW, vec3 vNormal, vec4 lightData, vec3 diffuseColor, vec3 specularColor, float range, float glossiness, sampler2D iesLightSampler, mat4 iesLightMatrix) {
+	vec3 direction = lightData.xyz - vPositionW;
+#if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
+	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
+	if (dot(direction, direction) >= range * range) {
+		lightingInfo result;
+		result.diffuse = vec3(0.);
+#ifdef SPECULARTERM
+		result.specular = vec3(0.);
+#endif
+		return result;
+	}
+#endif
+	vec3 lightVectorW = normalize(direction);
+	float attenuation = max(0., 1.0 - length(direction) / range) * getIESAttenuation(lightVectorW, iesLightMatrix, iesLightSampler);
+	return basicSpotLighting(viewDirectionW, lightVectorW, vNormal, attenuation, diffuseColor, specularColor, glossiness);
 }
 
 lightingInfo computeSpotLighting(vec3 viewDirectionW, vec3 vNormal, vec4 lightData, vec4 lightDirection, vec3 diffuseColor, vec3 specularColor, float range, float glossiness) {
