@@ -56,6 +56,9 @@ export class SpotLight extends ShadowLight {
      * high has the same profile at every horizontal angle. The horizontal angle
      * 0 is along the local X axis of the light (the local Z axis when the direction is along X), so the parent's rotation turns
      * the profile around the direction, and the angle 90 is counterclockwise from it, seen from behind the light.
+     * On WebGL1, set the anisotropicFilteringLevel of a profile texture you build yourself (a RawTexture, for example) to 1:
+     * WebGL1 filters the profile's lookup anisotropically, which blurs it at the poles. A texture loaded from an .ies file
+     * already samples without anisotropic filtering.
      * @see https://playground.babylonjs.com/#UIAXAU#1
      */
     public get iesProfileTexture(): Nullable<BaseTexture> {
