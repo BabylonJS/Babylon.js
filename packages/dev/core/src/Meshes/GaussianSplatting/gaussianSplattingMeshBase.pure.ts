@@ -2389,6 +2389,15 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     /**
+     * Releases the vertex array objects recorded for an effect. The inner per-camera meshes draw the splats, each with its own geometry.
+     * @param effect the effect
+     * @internal
+     */
+    public _releaseVertexArrayObjects(effect?: Nullable<Effect>): void {
+        this._cameraViewInfos.forEach((cameraViewInfo) => cameraViewInfo.mesh.geometry?._releaseVertexArrayObject(effect));
+    }
+
+    /**
      * Draws the inner per-camera mesh for one render pass. Subclasses may replace selected passes.
      * @param mesh inner per-camera mesh carrying the sorted splat geometry
      * @param subMesh the submesh to draw

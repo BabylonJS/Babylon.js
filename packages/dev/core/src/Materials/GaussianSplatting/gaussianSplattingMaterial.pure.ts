@@ -147,6 +147,8 @@ class GaussianSplattingMaterialDefines extends GaussianSplattingMaterialDefinesB
  * Material of the depth and shadow passes. It clips like the main pass: with the planes of the splat material, or else with those of the scene
  */
 class GaussianSplattingDepthMaterial extends ShaderMaterial {
+    private _isDisposed = false;
+
     public override isReady(mesh?: AbstractMesh, useInstances?: boolean, subMesh?: SubMesh): boolean {
         const material = mesh?.material;
         if (material) {
@@ -158,6 +160,15 @@ class GaussianSplattingDepthMaterial extends ShaderMaterial {
             this.clipPlane6 = material.clipPlane6;
         }
         return super.isReady(mesh, useInstances, subMesh);
+    }
+
+    public override dispose(forceDisposeEffect?: boolean, forceDisposeTextures?: boolean, notBoundToMesh?: boolean): void {
+        // Its creator, the scene and an asset container can each dispose it, also from an observer of its disposal
+        if (this._isDisposed) {
+            return;
+        }
+        this._isDisposed = true;
+        super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
     }
 }
 
