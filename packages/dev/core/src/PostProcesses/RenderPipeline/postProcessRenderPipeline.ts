@@ -160,10 +160,8 @@ export class PostProcessRenderPipeline {
             return;
         }
 
-        const indicesToDelete = [];
-        let i: number;
-        for (i = 0; i < cams.length; i++) {
-            const camera = cams[i];
+        const toAttach: Camera[] = [];
+        for (const camera of cams) {
             if (!camera) {
                 continue;
             }
@@ -171,17 +169,14 @@ export class PostProcessRenderPipeline {
             if (this._cameras.indexOf(camera) === -1) {
                 this._cameras.push(camera);
             } else if (unique) {
-                indicesToDelete.push(i);
+                continue;
             }
-        }
-
-        for (i = 0; i < indicesToDelete.length; i++) {
-            cams.splice(indicesToDelete[i], 1);
+            toAttach.push(camera);
         }
 
         for (const renderEffectName in this._renderEffects) {
             if (Object.prototype.hasOwnProperty.call(this._renderEffects, renderEffectName)) {
-                this._renderEffects[renderEffectName]._attachCameras(cams);
+                this._renderEffects[renderEffectName]._attachCameras(toAttach);
             }
         }
     }
