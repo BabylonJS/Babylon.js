@@ -70,6 +70,7 @@ export function RegisterBufferAlign(): void {
         }
 
         this._isDisposed = true;
+        this._disposeCount++;
     };
 
     VertexBuffer.prototype.getWrapperBuffer = function (): Buffer {

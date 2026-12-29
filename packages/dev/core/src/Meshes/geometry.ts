@@ -88,6 +88,8 @@ export class Geometry implements IGetSetVerticesData {
     public _delayLoadingFunction: Nullable<(any: any, geometry: Geometry) => void>;
     /** @internal */
     public _softwareSkinningFrameId: number;
+    // The buffers replaced without being disposed: they keep the reference of this geometry. With their dispose count, to tell if they were disposed since
+    private readonly _keptVertexBuffers = new WeakMap<VertexBuffer, number>();
     private _vertexArrayObjects: { [key: string]: WebGLVertexArrayObject };
     private _updatable: boolean;
 
@@ -314,12 +316,23 @@ export class Geometry implements IGetSetVerticesData {
      */
     public setVerticesBuffer(buffer: VertexBuffer, totalVertices: Nullable<number> = null, disposeExistingBuffer = true): void {
         const kind = buffer.getKind();
-        if (this._vertexBuffers[kind] && disposeExistingBuffer) {
-            this._vertexBuffers[kind].dispose();
-        }
+        const previous = this._vertexBuffers[kind];
+        // Setting the buffer it has already changes nothing for its owners
+        if (previous !== buffer) {
+            if (previous) {
+                if (disposeExistingBuffer) {
+                    previous.dispose();
+                } else {
+                    this._keptVertexBuffers.set(previous, previous._disposeCount);
+                }
+            }
 
-        if (buffer._buffer && buffer._ownsBuffer) {
-            buffer._buffer._increaseReferences();
+            // A buffer that comes back after it was replaced without being disposed still has the reference of this geometry
+            const hasReference = this._keptVertexBuffers.get(buffer) === buffer._disposeCount;
+            this._keptVertexBuffers.delete(buffer);
+            if (!hasReference && buffer._buffer && buffer._ownsBuffer) {
+                buffer._buffer._increaseReferences();
+            }
         }
 
         this._vertexBuffers[kind] = buffer;
