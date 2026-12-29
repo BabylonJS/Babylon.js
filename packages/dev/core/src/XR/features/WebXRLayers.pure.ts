@@ -278,12 +278,21 @@ export class WebXRLayers extends WebXRAbstractFeature {
      *
      * @returns true if successful.
      */
+    protected override _canAttachWithoutNativeFeatureGrant(): boolean {
+        // Runtimes such as visionOS Safari expose XRGPUBinding projection layers without recognizing or
+        // listing the "layers" feature descriptor in session.enabledFeatures.
+        return Boolean(this._xrSessionManager.scene.getEngine().isWebGPU && IsWebGPUXRSupported());
+    }
+
     public override attach(): boolean {
         if (this.isDisposed || this.attached) {
             return false;
         }
+        const engine = this._xrSessionManager.scene.getEngine();
+        const isWebGPU = engine.isWebGPU;
         if (
             !this._xrSessionManager.isNative &&
+            !this._canAttachWithoutNativeFeatureGrant() &&
             this.xrNativeFeatureName &&
             this._xrSessionManager.enabledFeatures &&
             this._xrSessionManager.enabledFeatures.indexOf(this.xrNativeFeatureName) === -1
@@ -291,8 +300,6 @@ export class WebXRLayers extends WebXRAbstractFeature {
             return false;
         }
 
-        const engine = this._xrSessionManager.scene.getEngine();
-        const isWebGPU = engine.isWebGPU;
         const webGPUProjectionTextureUsage = isWebGPU ? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage) : undefined;
 
         if (!super.attach()) {

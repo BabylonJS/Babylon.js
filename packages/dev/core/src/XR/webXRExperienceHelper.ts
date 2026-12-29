@@ -208,15 +208,22 @@ export class WebXRExperienceHelper implements IDisposable {
                 throw new Error("XR entry was superseded by another XR session.");
             }
             if (this._scene.getEngine().isWebGPU) {
-                const requiredFeatures = sessionCreationOptions.requiredFeatures ? [...sessionCreationOptions.requiredFeatures] : [];
-                if (!requiredFeatures.includes("layers")) {
-                    requiredFeatures.push("layers");
+                const requiredFeatures = sessionCreationOptions.requiredFeatures;
+                if (!requiredFeatures?.includes("layers")) {
+                    const optionalFeatures = sessionCreationOptions.optionalFeatures ? [...sessionCreationOptions.optionalFeatures] : [];
+                    if (!optionalFeatures.includes("layers")) {
+                        optionalFeatures.push("layers");
+                    }
+                    sessionCreationOptions = {
+                        ...sessionCreationOptions,
+                        optionalFeatures,
+                    };
+                } else {
+                    sessionCreationOptions = {
+                        ...sessionCreationOptions,
+                        optionalFeatures: sessionCreationOptions.optionalFeatures?.filter((feature) => feature !== "layers"),
+                    };
                 }
-                sessionCreationOptions = {
-                    ...sessionCreationOptions,
-                    requiredFeatures,
-                    optionalFeatures: sessionCreationOptions.optionalFeatures?.filter((feature) => feature !== "layers"),
-                };
             }
             // we currently recommend "unbounded" space in AR (#7959)
             if (sessionMode === "immersive-ar" && referenceSpaceType !== "unbounded") {
