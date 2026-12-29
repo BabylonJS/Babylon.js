@@ -232,6 +232,8 @@ export class SubMesh implements ICullable {
     private _linesIndexBuffer: Nullable<DataBuffer> = null;
     /** @internal */
     public _lastColliderWorldVertices: Nullable<Vector3[]> = null;
+    /** @internal What _lastColliderWorldVertices was made from, when it holds only the vertices of the triangles (see _collideForSubMesh) */
+    public _lastColliderIndices: Nullable<{ geometryId: number; geometryVersion: number; start: number; count: number }> = null;
     /** @internal */
     public _trianglePlanes: Plane[];
     /** @internal */
