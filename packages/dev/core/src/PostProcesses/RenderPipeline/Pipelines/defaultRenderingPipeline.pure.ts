@@ -924,8 +924,16 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
      */
     public removeCamera(camera: Camera): void {
         const index = this._camerasToBeAttached.indexOf(camera);
-        this._camerasToBeAttached.splice(index, 1);
-        this._buildPipeline();
+        if (index !== -1) {
+            this._camerasToBeAttached.splice(index, 1);
+            this._buildPipeline();
+        } else if (this._cameras.indexOf(camera) !== -1) {
+            // Attached by the pipeline manager only: a build would also detach the other cameras it attached
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, camera);
+            if (this._scene.activeCamera && this._cameras.indexOf(this._scene.activeCamera) === -1) {
+                this._scene.autoClear = true;
+            }
+        }
     }
 
     /**
