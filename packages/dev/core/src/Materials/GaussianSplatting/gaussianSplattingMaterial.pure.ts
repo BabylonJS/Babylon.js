@@ -83,6 +83,16 @@ ${decl}
 }
 
 /**
+ * Gets the splat mesh whose data is drawn by a mesh: the source mesh of its splat material, or else the splat mesh it draws for a camera
+ * @param mesh - The splat mesh, or one of its per-camera meshes
+ * @returns The splat mesh
+ */
+function GetSourceMesh(mesh: AbstractMesh): GaussianSplattingMesh {
+    const material = mesh.material;
+    return ((material instanceof GaussianSplattingMaterial && material.getSourceMesh()) || mesh.reservedDataStore?._gaussianSplattingSourceMesh || mesh) as GaussianSplattingMesh;
+}
+
+/**
  * @internal
  */
 class GaussianSplattingMaterialDefinesBase extends PrepassDefinesMixin(MaterialDefines) {}
@@ -156,6 +166,14 @@ class GaussianSplattingDepthMaterial extends ShaderMaterial {
             this.clipPlane4 = material.clipPlane4;
             this.clipPlane5 = material.clipPlane5;
             this.clipPlane6 = material.clipPlane6;
+        }
+        if (mesh) {
+            // The mesh can get its first part, or lose its last one, after this material was created
+            const isCompound = !!GetSourceMesh(mesh).isCompound;
+            if (isCompound !== this.options.defines.includes("IS_COMPOUND 1")) {
+                this.setDefine("IS_COMPOUND", isCompound && "1");
+                this.setDefine("MAX_PART_COUNT", isCompound && `${GetGaussianSplattingMaxPartCount(this.getScene().getEngine())}`);
+            }
         }
         return super.isReady(mesh, useInstances, subMesh);
     }
@@ -945,8 +963,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         }
 
         if (compoundMesh) {
-            defines.push("#define IS_COMPOUND 1");
-            defines.push(`#define MAX_PART_COUNT ${GetGaussianSplattingMaxPartCount(scene.getEngine())}`);
+            defines.push("IS_COMPOUND 1");
+            defines.push(`MAX_PART_COUNT ${GetGaussianSplattingMaxPartCount(scene.getEngine())}`);
         }
 
         const shaderMaterial = new GaussianSplattingDepthMaterial(
