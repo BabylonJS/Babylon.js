@@ -2729,10 +2729,23 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         );
         const canReusePackedInstances =
             !this._instanceDataStorage.manualUpdate && !this._instanceDataStorage.forceMatrixUpdates && (instanceDataStorage.isFrozen || !trackPreviousMatrices);
-        const packedInputsChanged =
-            canReusePackedInstances &&
-            !needUpdateBuffer &&
-            this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
+        let packedInputsChanged = false;
+        if (canReusePackedInstances && !needUpdateBuffer) {
+            try {
+                packedInputsChanged = this._havePackedInstanceInputsChanged(
+                    instanceStorage,
+                    renderSelf,
+                    visibleInstances,
+                    visibleInstanceCount,
+                    needsTransparentSort,
+                    floatingOriginOffset
+                );
+            } catch (error) {
+                // Checking for reuse can invoke the same user-defined matrix getters as packing.
+                this._clearPackedInstancesState(instanceStorage);
+                throw error;
+            }
+        }
 
         const shouldPack = !instanceDataStorage.manualUpdate && (!canReusePackedInstances || needUpdateBuffer || packedInputsChanged);
         const shouldUpload = instanceDataStorage.manualUpdate ? !instanceDataStorage.isFrozen || instanceDataStorage.forceMatrixUpdates : shouldPack;
