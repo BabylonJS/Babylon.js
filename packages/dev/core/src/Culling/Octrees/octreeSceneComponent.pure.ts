@@ -1,5 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
+import { type Nullable } from "../../types";
 import { type ISmartArrayLike } from "../../Misc/smartArray";
 import { Scene } from "../../scene.pure";
 import { Vector3 } from "../../Maths/math.vector.pure";
@@ -31,6 +32,9 @@ export class OctreeSceneComponent {
      * Indicates if the meshes have been checked to make sure they are isEnabled()
      */
     public readonly checksIsEnabled = true;
+
+    /** @internal The scene.getActiveMeshCandidates that createOrUpdateSubmeshesOctree kept, for createOrUpdateSelectionOctree to replace */
+    public _keptGetActiveMeshCandidates: Nullable<() => ISmartArrayLike<AbstractMesh>> = null;
 
     /**
      * Creates a new instance of the component for the given scene
@@ -162,6 +166,12 @@ export function RegisterOctreeSceneComponent(): void {
 
         if (!this._selectionOctree) {
             this._selectionOctree = new Octree<AbstractMesh>(Octree.CreationFuncForMeshes, maxCapacity, maxDepth);
+
+            const octreeComponent = component as OctreeSceneComponent;
+            if (this.getActiveMeshCandidates === octreeComponent._keptGetActiveMeshCandidates) {
+                this.getActiveMeshCandidates = () => octreeComponent.getActiveMeshCandidates();
+            }
+            octreeComponent._keptGetActiveMeshCandidates = null;
         }
 
         const worldExtends = this.getWorldExtends();
@@ -193,7 +203,12 @@ export function RegisterOctreeSceneComponent(): void {
         const scene = this.getScene();
         let component = scene._getComponent(SceneComponentConstants.NAME_OCTREE);
         if (!component) {
-            component = new OctreeSceneComponent(scene);
+            // The octree of a mesh doesn't select the meshes of the scene: keep the function that does
+            const getActiveMeshCandidates = scene.getActiveMeshCandidates;
+            const octreeComponent = new OctreeSceneComponent(scene);
+            octreeComponent._keptGetActiveMeshCandidates = getActiveMeshCandidates;
+            scene.getActiveMeshCandidates = getActiveMeshCandidates;
+            component = octreeComponent;
             scene._addComponent(component);
         }
 
