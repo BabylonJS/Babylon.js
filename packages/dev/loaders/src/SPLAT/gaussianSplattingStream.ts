@@ -3620,8 +3620,8 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
     }
 
     /**
-     * Reads a SOG file's higher-order SH degree and coefficient count from its metadata, mirroring
-     * {@link ParseSogDatas}'s `coeffs`/`shDegree` derivation. Returns zeros when the file carries no `shN`.
+     * Reads a SOG file's higher-order SH degree and coefficient count from its metadata, to reserve its SH storage
+     * before its palette texture is loaded. Returns zeros when the file carries no `shN`.
      * @param data parsed SOG root metadata
      * @returns the SH degree and higher-order coefficient count (excludes the DC/SH0 term)
      */
@@ -3636,8 +3636,14 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         const bands = data.shN.bands;
         if (typeof bands === "number" && Number.isFinite(bands) && bands > 0) {
             degree = Math.floor(bands);
+        } else if (!data.shN.shape) {
+            // The first version 2 files have neither. Only the palette texture tells their degree, so reserve the
+            // complete supported layout.
+            degree = MaxSupportedShDegree;
         } else if (Array.isArray(data.shN.shape) && Number.isFinite(data.shN.shape[1]) && data.shN.shape[1] > 0) {
-            const shapeCoeffs = Math.floor(data.shN.shape[1] / 3);
+            // Depending on the writer, this counts the values of one channel (3, 8 or 15) or of all channels (9, 24 or 45).
+            const values = data.shN.shape[1];
+            const shapeCoeffs = [3, 8, 15].includes(values) ? values : Math.floor(values / 3);
             degree = shapeCoeffs > 0 ? Math.round(Math.sqrt(shapeCoeffs + 1) - 1) : 0;
         }
         if (!(degree > 0)) {

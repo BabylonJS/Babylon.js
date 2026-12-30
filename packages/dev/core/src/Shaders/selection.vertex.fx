@@ -1,7 +1,12 @@
 // Attributes
 attribute vec3 position;
-#ifdef INSTANCES
+#if defined(INSTANCES) && !defined(THIN_INSTANCES)
+#ifdef OUTLINELAYER_COLORS
+// The selection id carries a color index, and needs every bit of a float to split exactly
+attribute highp float instanceSelectionId;
+#else
 attribute float instanceSelectionId;
+#endif
 #endif
 
 #include<bonesDeclaration>
@@ -22,8 +27,21 @@ uniform mat4 view;
 uniform vec2 depthValues;
 #endif
 
+#if defined(OUTLINELAYER_COLORS) && (!defined(INSTANCES) || defined(THIN_INSTANCES))
+uniform highp float selectionId;
+#endif
+
 // Output
+#ifdef OUTLINELAYER_COLORS
+// The selection number and the color index, split from the selection id here, where high precision is always available
 #ifdef INSTANCES
+flat varying float vSelectionNumber;
+flat varying float vSelectionColorIndex;
+#else
+varying float vSelectionNumber;
+varying float vSelectionColorIndex;
+#endif
+#elif defined(INSTANCES) && !defined(THIN_INSTANCES)
 flat varying float vSelectionId;
 #endif
 
@@ -84,7 +102,17 @@ void main(void) {
         #endif
     #endif
 
-#ifdef INSTANCES
+#ifdef OUTLINELAYER_COLORS
+    // selectionId = (selectionNumber - 1) * OUTLINELAYER_MAX_COLORS + colorIndex + 1
+#if defined(INSTANCES) && !defined(THIN_INSTANCES)
+    highp float selectionIdWithColor = instanceSelectionId;
+#else
+    highp float selectionIdWithColor = selectionId;
+#endif
+    highp float selectionNumber = floor((selectionIdWithColor - 0.5) / float(OUTLINELAYER_MAX_COLORS)) + 1.0;
+    vSelectionNumber = selectionNumber;
+    vSelectionColorIndex = selectionIdWithColor - 1.0 - (selectionNumber - 1.0) * float(OUTLINELAYER_MAX_COLORS);
+#elif defined(INSTANCES) && !defined(THIN_INSTANCES)
     vSelectionId = instanceSelectionId;
 #endif
 

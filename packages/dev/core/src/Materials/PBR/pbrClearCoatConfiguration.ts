@@ -15,7 +15,7 @@ import { MaterialDefines } from "../materialDefines";
 import { type Engine } from "../../Engines/engine";
 import { type Scene } from "../../scene";
 import { type PBRBaseMaterial } from "./pbrBaseMaterial";
-import { BindTextureMatrix, PrepareDefinesForMergedUV } from "../materialHelper.functions";
+import { BindTextureMatrix, IsTwoChannelTexture, PrepareDefinesForMergedUV } from "../materialHelper.functions";
 
 /**
  * @internal
@@ -29,6 +29,7 @@ export class MaterialClearCoatDefines extends MaterialDefines {
     public CLEARCOAT_TEXTURE_ROUGHNESSDIRECTUV = 0;
     public CLEARCOAT_BUMP = false;
     public CLEARCOAT_BUMPDIRECTUV = 0;
+    public CLEARCOAT_BUMP_TWOCHANNEL = false;
     public CLEARCOAT_USE_ROUGHNESS_FROM_MAINTEXTURE = false;
     public CLEARCOAT_REMAP_F0 = false;
 
@@ -262,8 +263,11 @@ export class PBRClearCoatConfiguration extends MaterialPluginBase {
 
                     if (this._bumpTexture && MaterialFlags.ClearCoatBumpTextureEnabled) {
                         PrepareDefinesForMergedUV(this._bumpTexture, defines, "CLEARCOAT_BUMP");
+                        // As for the material's bump texture, which sets whether the clear coat normal is in object space
+                        defines.CLEARCOAT_BUMP_TWOCHANNEL = !this._material._useObjectSpaceNormalMap && IsTwoChannelTexture(this._bumpTexture);
                     } else {
                         defines.CLEARCOAT_BUMP = false;
+                        defines.CLEARCOAT_BUMP_TWOCHANNEL = false;
                     }
 
                     defines.CLEARCOAT_DEFAULTIOR = this._indexOfRefraction === PBRClearCoatConfiguration._DefaultIndexOfRefraction;
@@ -287,6 +291,7 @@ export class PBRClearCoatConfiguration extends MaterialPluginBase {
             defines.CLEARCOAT_TEXTURE = false;
             defines.CLEARCOAT_TEXTURE_ROUGHNESS = false;
             defines.CLEARCOAT_BUMP = false;
+            defines.CLEARCOAT_BUMP_TWOCHANNEL = false;
             defines.CLEARCOAT_TINT = false;
             defines.CLEARCOAT_TINT_TEXTURE = false;
             defines.CLEARCOAT_USE_ROUGHNESS_FROM_MAINTEXTURE = false;

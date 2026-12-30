@@ -152,6 +152,19 @@ export function ValidateSogCodebooks(data: SOGRootData, version: number = GetSog
     ValidateCodebook("sh0", data.sh0, version, true);
     ValidateCodebook("shN", data.shN, version, false);
 }
+
+/**
+ * Gets the number of higher order SH coefficients per color channel.
+ * Version 1 and the first version 2 files have no band count. Depending on the writer, their `shape` counts the values of all channels, those of one channel, or is missing.
+ * The palette texture always holds 64 entries per row and one pixel per coefficient, so its width gives the count.
+ * @param shN the SH metadata
+ * @param centroidsWidth the width of the palette texture
+ * @returns the number of coefficients (3, 8, 15 or 24)
+ */
+function GetShCoefficientCount(shN: SOGDataFile, centroidsWidth: number): number {
+    return shN.bands ? (shN.bands + 1) ** 2 - 1 : Math.floor(centroidsWidth / 64);
+}
+
 /**
  * Decodes a SOG v3 quaternion (24-bit exponential map stored in R,G,B bytes) into (w,x,y,z) components.
  * @param r red byte (x)
@@ -397,11 +410,11 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
 
     // --- SH
     if (data.shN) {
-        const coeffs = data.shN.bands ? (data.shN.bands + 1) ** 2 - 1 : data.shN.shape[1] / 3; // 3 components per coeff
-        const shDegree = data.shN.bands !== undefined && data.shN.bands !== null ? data.shN.bands : Math.round(Math.sqrt(coeffs + 1) - 1);
         const shCentroids = imageDataArrays[5].bits;
         const shLabelsData = imageDataArrays[6].bits;
         const shCentroidsWidth = imageDataArrays[5].width;
+        const coeffs = GetShCoefficientCount(data.shN, shCentroidsWidth);
+        const shDegree = data.shN.bands !== undefined && data.shN.bands !== null ? data.shN.bands : Math.round(Math.sqrt(coeffs + 1) - 1);
 
         const shComponentCount = coeffs * 3;
 
@@ -451,7 +464,7 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
                 const shMax = data.shN.maxs as number;
 
                 for (let j = 0; j < 3; j++) {
-                    for (let k = 0; k < coeffs / 3; k++) {
+                    for (let k = 0; k < coeffs; k++) {
                         const shIndexWrite = k * 3 + j;
                         const textureIndex = Math.floor(shIndexWrite / 16);
                         const shArray = sh[textureIndex];
@@ -734,7 +747,7 @@ export async function ParseSogMetaAsTextures(
         shCentroids = gpuTextures[3];
         shLabels = gpuTextures[4];
 
-        shCoeffCount = data.shN.bands ? (data.shN.bands + 1) ** 2 - 1 : data.shN.shape[1] / 3;
+        shCoeffCount = GetShCoefficientCount(data.shN, (shCentroids as Texture).getSize().width);
         shDegree = data.shN.bands ?? Math.round(Math.sqrt(shCoeffCount + 1) - 1);
     }
 

@@ -55,9 +55,17 @@
 		normalW = normalize(TEXRD(bumpSampler, vBumpUV).xyz  * 2.0 - 1.0);
 		normalW = normalize(mat3(normalMatrix) * normalW);
 	#elif !defined(DETAIL)
-		normalW = perturbNormal(TBN, TEXRD(bumpSampler, vBumpUV + uvOffset).xyz, vBumpInfos.y);
+		#ifdef BUMP_TWOCHANNEL
+			normalW = perturbNormalBase(TBN, decodeTwoChannelNormal(TEXRD(bumpSampler, vBumpUV + uvOffset).xy), vBumpInfos.y);
+		#else
+			normalW = perturbNormal(TBN, TEXRD(bumpSampler, vBumpUV + uvOffset).xyz, vBumpInfos.y);
+		#endif
     #else
-        vec3 bumpNormal = TEXRD(bumpSampler, vBumpUV + uvOffset).xyz * 2.0 - 1.0;
+        #ifdef BUMP_TWOCHANNEL
+            vec3 bumpNormal = decodeTwoChannelNormal(TEXRD(bumpSampler, vBumpUV + uvOffset).xy);
+        #else
+            vec3 bumpNormal = TEXRD(bumpSampler, vBumpUV + uvOffset).xyz * 2.0 - 1.0;
+        #endif
         // Reference for normal blending: https://blog.selfshadow.com/publications/blending-in-detail/
         #if DETAIL_NORMALBLENDMETHOD == 0 // whiteout
             detailNormal.xy *= vDetailInfos.z;
