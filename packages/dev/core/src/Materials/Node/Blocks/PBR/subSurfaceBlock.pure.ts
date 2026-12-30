@@ -15,6 +15,7 @@ import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { editableInPropertyPage, PropertyTypeForEdition } from "../../../../Decorators/nodeDecorator";
 import { PBRSubSurfaceConfiguration } from "core/Materials/PBR/pbrSubSurfaceConfiguration";
 import { RegisterClass } from "../../../../Misc/typeStore";
+import { type Scene } from "../../../../scene.pure";
 
 /**
  * Block used to implement the sub surface module of the PBR material
@@ -308,6 +309,38 @@ export class SubSurfaceBlock extends NodeMaterialBlock {
         }
 
         return this;
+    }
+
+    protected override _dumpPropertiesCode() {
+        let codeString = super._dumpPropertiesCode();
+
+        codeString += `${this._codeVariableName}.applyAlbedoAfterSubSurface = ${this.applyAlbedoAfterSubSurface};\n`;
+
+        return codeString;
+    }
+
+    /**
+     * Serializes the block
+     * @returns the serialized object
+     */
+    public override serialize(): any {
+        const serializationObject = super.serialize();
+
+        serializationObject.applyAlbedoAfterSubSurface = this.applyAlbedoAfterSubSurface;
+
+        return serializationObject;
+    }
+
+    /**
+     * Deserializes the block
+     * @param serializationObject - the object to deserialize from
+     * @param scene - the scene to deserialize in
+     * @param rootUrl - the root URL for assets
+     */
+    public override _deserialize(serializationObject: any, scene: Scene, rootUrl: string) {
+        super._deserialize(serializationObject, scene, rootUrl);
+
+        this.applyAlbedoAfterSubSurface = serializationObject.applyAlbedoAfterSubSurface ?? this.applyAlbedoAfterSubSurface;
     }
 }
 

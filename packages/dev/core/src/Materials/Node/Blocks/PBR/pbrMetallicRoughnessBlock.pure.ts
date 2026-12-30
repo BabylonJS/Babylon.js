@@ -1671,6 +1671,9 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
     protected override _dumpPropertiesCode() {
         let codeString = super._dumpPropertiesCode();
 
+        codeString += `${this._codeVariableName}.directIntensity = ${this.directIntensity};\n`;
+        codeString += `${this._codeVariableName}.environmentIntensity = ${this.environmentIntensity};\n`;
+        codeString += `${this._codeVariableName}.specularIntensity = ${this.specularIntensity};\n`;
         codeString += `${this._codeVariableName}.lightFalloff = ${this.lightFalloff};\n`;
         codeString += `${this._codeVariableName}.useAlphaTest = ${this.useAlphaTest};\n`;
         codeString += `${this._codeVariableName}.alphaTestCutoff = ${this.alphaTestCutoff};\n`;
@@ -1680,6 +1683,7 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         codeString += `${this._codeVariableName}.enableSpecularAntiAliasing = ${this.enableSpecularAntiAliasing};\n`;
         codeString += `${this._codeVariableName}.realTimeFiltering = ${this.realTimeFiltering};\n`;
         codeString += `${this._codeVariableName}.realTimeFilteringQuality = ${this.realTimeFilteringQuality};\n`;
+        codeString += `${this._codeVariableName}.baseDiffuseModel = ${this.baseDiffuseModel};\n`;
         codeString += `${this._codeVariableName}.useEnergyConservation = ${this.useEnergyConservation};\n`;
         codeString += `${this._codeVariableName}.useRadianceOcclusion = ${this.useRadianceOcclusion};\n`;
         codeString += `${this._codeVariableName}.useHorizonOcclusion = ${this.useHorizonOcclusion};\n`;
@@ -1703,6 +1707,9 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             serializationObject.lightId = this.light.id;
         }
 
+        serializationObject.directIntensity = this.directIntensity;
+        serializationObject.environmentIntensity = this.environmentIntensity;
+        serializationObject.specularIntensity = this.specularIntensity;
         serializationObject.lightFalloff = this.lightFalloff;
         serializationObject.useAlphaTest = this.useAlphaTest;
         serializationObject.alphaTestCutoff = this.alphaTestCutoff;
@@ -1712,6 +1719,7 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         serializationObject.enableSpecularAntiAliasing = this.enableSpecularAntiAliasing;
         serializationObject.realTimeFiltering = this.realTimeFiltering;
         serializationObject.realTimeFilteringQuality = this.realTimeFilteringQuality;
+        serializationObject.baseDiffuseModel = this.baseDiffuseModel;
         serializationObject.useEnergyConservation = this.useEnergyConservation;
         serializationObject.useRadianceOcclusion = this.useRadianceOcclusion;
         serializationObject.useHorizonOcclusion = this.useHorizonOcclusion;
@@ -1738,6 +1746,9 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
             this.light = scene.getLightById(serializationObject.lightId);
         }
 
+        this.directIntensity = serializationObject.directIntensity ?? this.directIntensity;
+        this.environmentIntensity = serializationObject.environmentIntensity ?? this.environmentIntensity;
+        this.specularIntensity = serializationObject.specularIntensity ?? this.specularIntensity;
         this.lightFalloff = serializationObject.lightFalloff ?? 0;
         this.useAlphaTest = serializationObject.useAlphaTest;
         this.alphaTestCutoff = serializationObject.alphaTestCutoff;
@@ -1747,6 +1758,7 @@ export class PBRMetallicRoughnessBlock extends NodeMaterialBlock {
         this.enableSpecularAntiAliasing = serializationObject.enableSpecularAntiAliasing;
         this.realTimeFiltering = !!serializationObject.realTimeFiltering;
         this.realTimeFilteringQuality = serializationObject.realTimeFilteringQuality ?? Constants.TEXTURE_FILTERING_QUALITY_LOW;
+        this.baseDiffuseModel = serializationObject.baseDiffuseModel ?? this.baseDiffuseModel;
         this.useEnergyConservation = serializationObject.useEnergyConservation;
         this.useRadianceOcclusion = serializationObject.useRadianceOcclusion;
         this.useHorizonOcclusion = serializationObject.useHorizonOcclusion;
