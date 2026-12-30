@@ -5,8 +5,8 @@ import { GetSogVersion, ParseSogMeta, ParseSogMetaAsTextures, ValidateSogCodeboo
 import { SPLATFileLoader } from "loaders/SPLAT/splatFileLoader.pure";
 import { describe, expect, it, vi } from "vitest";
 
-// Each image is 1 pixel wide with one RGBA texel per splat (row).
-function CreateScene(images: Record<string, number[]>): Scene {
+// Each image holds RGBA texels and is 1 pixel wide (one splat per row) unless widths gives another width.
+function CreateScene(images: Record<string, number[]>, widths: Record<string, number> = {}): Scene {
     const scene = new Scene(new NullEngine());
     const engine = scene.getEngine();
 
@@ -28,11 +28,13 @@ function CreateScene(images: Record<string, number[]>): Scene {
 
     vi.spyOn(engine, "createCanvas").mockImplementation(() => {
         let current: number[] = [];
+        let width = 1;
         const context = {
             drawImage: (image: HTMLImageElement) => {
                 current = images[image.src];
+                width = widths[image.src] ?? 1;
             },
-            getImageData: () => ({ data: new Uint8ClampedArray(current), width: 1, height: current.length / 4 }),
+            getImageData: () => ({ data: new Uint8ClampedArray(current), width, height: current.length / 4 / width }),
         };
         return { width: 1, height: 1, getContext: () => context } as unknown as ICanvas;
     });
@@ -145,6 +147,87 @@ describe("SOG format versions", () => {
         const result = await ParseSogMeta(CreateMeta(2), "", CreateScene(images));
         expect(result.opacityScale).toBeUndefined();
         expect(new Uint8Array(result.data)[24 + 3]).toBe(200);
+    });
+});
+
+describe("SOG spherical harmonics without a band count", () => {
+    const labels = [2, 5];
+    const range = { mins: [0, 0, 0, 0], maxs: [1, 1, 1, 1] };
+    const shFiles = ["shN_centroids.webp", "shN_labels.webp"];
+
+    // Coefficients of a palette entry, from 0 to 127
+    function getCoefficients(entry: number, coefficientCount: number) {
+        return Array.from({ length: coefficientCount * 3 }, (_, index) => (entry * 31 + index) % 128);
+    }
+
+    function createShScene(coefficientCount: number) {
+        // A row of 64 palette entries with one texel per coefficient
+        const palette: number[] = [];
+        for (let entry = 0; entry < 64; entry++) {
+            const coefficients = getCoefficients(entry, coefficientCount);
+            for (let k = 0; k < coefficientCount; k++) {
+                palette.push(2 * coefficients[k * 3], 2 * coefficients[k * 3 + 1], 2 * coefficients[k * 3 + 2], 255);
+            }
+        }
+        const texels = labels.flatMap(() => [0, 0, 0, 255]);
+        const images = {
+            "means_l.webp": texels,
+            "means_u.webp": texels,
+            "scales.webp": texels,
+            "quats.webp": labels.flatMap(() => [128, 128, 128, 252]),
+            "sh0.webp": texels,
+            "shN_centroids.webp": palette,
+            "shN_labels.webp": labels.flatMap((label) => [label, 0, 0, 255]),
+        };
+        return CreateScene(images, { "shN_centroids.webp": 64 * coefficientCount });
+    }
+
+    async function loadShAsync(meta: SOGRootData, coefficientCount: number) {
+        const { sh, shDegree } = await ParseSogMeta(meta, "", createShScene(coefficientCount));
+        const textures = await ParseSogMetaAsTextures(meta, "", createShScene(coefficientCount));
+        return {
+            degree: shDegree,
+            coefficients: labels.map((_label, splat) => Array.from({ length: coefficientCount * 3 }, (_, index) => sh![Math.floor(index / 16)][splat * 16 + (index % 16)])),
+            textureDegree: textures.shDegree,
+            textureCoefficientCount: textures.sogTextures!.shCoeffCount,
+        };
+    }
+
+    function getExpectedSh(degree: number, coefficientCount: number) {
+        return {
+            degree,
+            // The values 0 to 1 are stored as 127.5 to 255
+            coefficients: labels.map((label) => getCoefficients(label, coefficientCount).map((coefficient) => 127 + coefficient)),
+            textureDegree: degree,
+            textureCoefficientCount: coefficientCount,
+        };
+    }
+
+    // shape[1] counts the values of all 3 channels in files of the original Python writer, and of one channel in files of splat-transform 0.5 and 0.6
+    it.each([
+        [1, 3, 9],
+        [1, 3, 3],
+        [2, 8, 24],
+        [2, 8, 8],
+        [3, 15, 45],
+        [3, 15, 15],
+    ])("loads degree %i with %i coefficients per channel from version 1 when shape[1] is %i", async (degree, coefficientCount, valuesPerSplat) => {
+        const meta: SOGRootData = {
+            means: CreateDataFile([2, 3], ["means_l.webp", "means_u.webp"], range),
+            scales: CreateDataFile([2, 3], ["scales.webp"], range),
+            quats: CreateDataFile([2, 4], ["quats.webp"]),
+            sh0: CreateDataFile([2, 1, 4], ["sh0.webp"], range),
+            shN: CreateDataFile([2, valuesPerSplat], shFiles, { mins: 0, maxs: 1 }),
+        };
+
+        expect(await loadShAsync(meta, coefficientCount)).toEqual(getExpectedSh(degree, coefficientCount));
+    });
+
+    it("loads version 2 files that have no bands and no shape, like those of splat-transform 0.7.0", async () => {
+        const codebook = Array.from({ length: 256 }, (_, byte) => byte / 255);
+        const meta: SOGRootData = { ...CreateMeta(2), shN: { files: shFiles, codebook } as SOGDataFile };
+
+        expect(await loadShAsync(meta, 15)).toEqual(getExpectedSh(3, 15));
     });
 });
 
