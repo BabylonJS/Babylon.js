@@ -4694,6 +4694,13 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             return this;
         }
 
+        const isMirrored = transform.determinant() < 0;
+        const isUnIndexed = this.isUnIndexed;
+        if (isMirrored && isUnIndexed && this.subMeshes.length) {
+            // Before the submeshes are removed, because this sets their index ranges
+            this.flipFaces();
+        }
+
         const submeshes = this.subMeshes.splice(0);
 
         this._resetPointsArrayCache();
@@ -4731,7 +4738,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         // flip faces?
-        if (transform.determinant() < 0) {
+        if (isMirrored && !isUnIndexed) {
             this.flipFaces();
         }
 
@@ -5197,9 +5204,76 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return this._convertToUnIndexedMesh();
     }
 
+    private _hasOnlyFillModes(...fillModes: number[]): boolean {
+        return (this.subMeshes ?? []).every((subMesh) => fillModes.includes(this.overrideRenderingFillMode ?? subMesh.getMaterial(false)?.fillMode ?? Material.TriangleFillMode));
+    }
+
+    // The fill modes of wireframes and point clouds draw the triangles of a list too
+    private _isTriangleList(): boolean {
+        return this._hasOnlyFillModes(Material.TriangleFillMode, Material.WireFrameFillMode, Material.PointFillMode);
+    }
+
+    // Returns the indices of the geometry after giving indices to its meshes that draw triangles without them. The vertices keep their places,
+    // because morph targets, other sub meshes and clones refer to them
+    private _indexDrawnTriangles(): number[] {
+        const totalVertices = this.getTotalVertices();
+        const isTriangleStart = new Uint8Array(totalVertices);
+        const markTriangles = (start: number, count: number) => {
+            for (let vertex = start; vertex + 2 < start + count; vertex += 3) {
+                isTriangleStart[vertex] = 1;
+            }
+        };
+
+        const meshes = this._geometry!.meshes;
+        const meshesToIndex = meshes.filter((mesh) => totalVertices && mesh.isUnIndexed && mesh.subMeshes?.length && mesh._isTriangleList());
+        for (const mesh of meshesToIndex) {
+            for (const subMesh of mesh.subMeshes) {
+                markTriangles(subMesh.verticesStart, subMesh.verticesCount);
+            }
+        }
+
+        // The other meshes keep using the current indices. After convertToUnIndexedMesh these are the vertices in their order
+        const hasOtherMeshes = meshesToIndex.length < meshes.length;
+        const currentIndices = hasOtherMeshes ? Array.from(this.getIndices() ?? []) : [];
+        if (!meshesToIndex.length) {
+            return currentIndices;
+        }
+        let indices: number[] = [];
+        if (currentIndices.length % 3 === 0 && currentIndices.every((vertex, index) => vertex === index)) {
+            markTriangles(0, hasOtherMeshes ? totalVertices : 0);
+        } else {
+            indices = currentIndices;
+            while (indices.length % 3) {
+                indices.push(0);
+            }
+        }
+
+        // The triangles of a sub mesh are three vertices apart, so they follow each other here
+        const indexStarts = new Uint32Array(totalVertices);
+        for (let offset = 0; offset < 3; offset++) {
+            for (let vertex = offset; vertex < totalVertices; vertex += 3) {
+                if (isTriangleStart[vertex]) {
+                    indexStarts[vertex] = indices.length;
+                    indices.push(vertex, vertex + 1, vertex + 2);
+                }
+            }
+        }
+
+        for (const mesh of meshesToIndex) {
+            for (const subMesh of mesh.subMeshes) {
+                subMesh.indexStart = indexStarts[subMesh.verticesStart];
+                subMesh.indexCount = subMesh.verticesCount - (subMesh.verticesCount % 3);
+            }
+            mesh.isUnIndexed = false;
+        }
+
+        return indices;
+    }
+
     /**
      * Inverses facet orientations.
      * Warning : the mesh is really modified even if not set originally as updatable. A new VertexBuffer is created under the hood each call.
+     * A mesh that is drawn without an index buffer gets one, and isUnIndexed becomes false. Triangle strips and fans without an index buffer are not flipped.
      * @param flipNormals will also inverts the normals
      * @returns current mesh
      */
@@ -5213,15 +5287,24 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this.setVerticesData(VertexBuffer.NormalKind, vertexData.normals, this.isVertexBufferUpdatable(VertexBuffer.NormalKind));
         }
 
-        if (vertexData.indices) {
-            let temp;
-            for (i = 0; i < vertexData.indices.length; i += 3) {
-                // reassign indices
-                temp = vertexData.indices[i + 1];
-                vertexData.indices[i + 1] = vertexData.indices[i + 2];
-                vertexData.indices[i + 2] = temp;
+        if (this.isUnIndexed && !this._isTriangleList()) {
+            // Points and lines have no faces
+            if (!this._hasOnlyFillModes(Material.PointListDrawMode, Material.LineListDrawMode, Material.LineLoopDrawMode, Material.LineStripDrawMode)) {
+                Logger.Warn(`Cannot flip the faces of the mesh "${this.name}": without an index buffer it can only have triangle lists`);
             }
-            this.setIndices(vertexData.indices, null, this.isVertexBufferUpdatable(VertexBuffer.PositionKind), true);
+            return this;
+        }
+
+        const indices = this._geometry?.meshes.some((mesh) => mesh.isUnIndexed) ? this._indexDrawnTriangles() : vertexData.indices;
+        if (indices?.length) {
+            let temp;
+            for (i = 0; i + 2 < indices.length; i += 3) {
+                // reassign indices
+                temp = indices[i + 1];
+                indices[i + 1] = indices[i + 2];
+                indices[i + 2] = temp;
+            }
+            this.setIndices(indices, null, this.isVertexBufferUpdatable(VertexBuffer.PositionKind), true);
         }
 
         return this;
