@@ -17,6 +17,17 @@ import { editableInPropertyPage, PropertyTypeForEdition } from "../../../../Deco
 import { ImageSourceBlock } from "../Dual/imageSourceBlock.pure";
 import { type DepthSourceBlock } from "../Dual/depthSourceBlock.pure";
 import { RegisterClass } from "../../../../Misc/typeStore";
+import { type Scene } from "../../../../scene.pure";
+
+/**
+ * GLSL does not convert integers to floats, so whole numbers need a decimal part. Any other value is written as is.
+ * @param value defines the value to write
+ * @returns the GLSL code of the value
+ */
+function ToGlslFloat(value: number): string {
+    const text = String(value);
+    return /^-?\d+$/.test(text) ? `${text}.0` : text;
+}
 
 /**
  * Block used to evaluate screen spaceambient occlusion in a shader
@@ -267,9 +278,9 @@ export class AmbientOcclusionBlock extends NodeMaterialBlock {
                 vec3 random = normalize(textureLod(${this._randomSamplerName}, uv * 4., 0.0).rgb);
                 float depth = textureLod(${depthSource.samplerName}, uv, 0.0).r;              
                 vec3 position = vec3(uv, depth);
-                vec3 normal = normalFromDepth(depth, uv, ${this.radius} );
+                vec3 normal = normalFromDepth(depth, uv, ${ToGlslFloat(this.radius)} );
 
-                float radiusDepth = ${this.radius} / depth;
+                float radiusDepth = ${ToGlslFloat(this.radius)} / depth;
                 float occlusion = 0.0;
 
                 vec3 ray;
@@ -285,7 +296,7 @@ export class AmbientOcclusionBlock extends NodeMaterialBlock {
                     occlusionDepth = texture2D(${depthSource.samplerName}, clamp(hemiRay.xy, vec2(0.001, 0.001), vec2(0.999, 0.999))).r;
                     difference = depth - occlusionDepth;
 
-                    occlusion += step(${this.fallOff}, difference) * (1.0 - smoothstep(${this.fallOff}, ${this.area}, difference));
+                    occlusion += step(${ToGlslFloat(this.fallOff)}, difference) * (1.0 - smoothstep(${ToGlslFloat(this.fallOff)}, ${ToGlslFloat(this.area)}, difference));
                 }
 
                 return clamp(1.0 - occlusion / 16.0, 0.0, 1.0);
@@ -309,6 +320,44 @@ export class AmbientOcclusionBlock extends NodeMaterialBlock {
             this._randomTexture = null!;
         }
         super.dispose();
+    }
+
+    protected override _dumpPropertiesCode() {
+        let codeString = super._dumpPropertiesCode();
+
+        codeString += `${this._codeVariableName}.radius = ${this.radius};\n`;
+        codeString += `${this._codeVariableName}.area = ${this.area};\n`;
+        codeString += `${this._codeVariableName}.fallOff = ${this.fallOff};\n`;
+
+        return codeString;
+    }
+
+    /**
+     * Serializes the block
+     * @returns the serialized object
+     */
+    public override serialize(): any {
+        const serializationObject = super.serialize();
+
+        serializationObject.radius = this.radius;
+        serializationObject.area = this.area;
+        serializationObject.fallOff = this.fallOff;
+
+        return serializationObject;
+    }
+
+    /**
+     * Deserializes the block
+     * @param serializationObject - the object to deserialize from
+     * @param scene - the scene to deserialize in
+     * @param rootUrl - the root URL for assets
+     */
+    public override _deserialize(serializationObject: any, scene: Scene, rootUrl: string) {
+        super._deserialize(serializationObject, scene, rootUrl);
+
+        this.radius = serializationObject.radius ?? this.radius;
+        this.area = serializationObject.area ?? this.area;
+        this.fallOff = serializationObject.fallOff ?? this.fallOff;
     }
 }
 
