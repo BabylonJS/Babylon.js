@@ -6,6 +6,8 @@ import { serialize } from "core/Misc/decorators";
 import { type ICanvasRenderingContext } from "core/Engines/ICanvas";
 import { type AdvancedDynamicTexture } from "../../advancedDynamicTexture";
 
+const ImageProperties = ["backgroundImage", "thumbImage", "valueBarImage"] as const;
+
 /**
  * Class used to create slider controls based on images
  */
@@ -172,18 +174,22 @@ export class ImageBasedSlider extends BaseSlider {
     /**
      * Serializes the current control
      * @param serializationObject defined the JSON serialized object
+     * @param force force serialization even if isSerializable === false
+     * @param allowCanvas defines if the control is allowed to use a Canvas2D object to serialize
      */
-    public override serialize(serializationObject: any) {
-        super.serialize(serializationObject);
-        const backgroundImage = {};
-        const thumbImage = {};
-        const valueBarImage = {};
-        this.backgroundImage.serialize(backgroundImage);
-        this.thumbImage.serialize(thumbImage);
-        this.valueBarImage.serialize(valueBarImage);
-        serializationObject.backgroundImage = backgroundImage;
-        serializationObject.thumbImage = thumbImage;
-        serializationObject.valueBarImage = valueBarImage;
+    public override serialize(serializationObject: any, force = false, allowCanvas = true) {
+        super.serialize(serializationObject, force, allowCanvas);
+        if (!this.isSerializable && !force) {
+            return;
+        }
+
+        for (const key of ImageProperties) {
+            const image = this[key];
+            if (image && (image.isSerializable || force)) {
+                serializationObject[key] = {};
+                image.serialize(serializationObject[key], force, allowCanvas);
+            }
+        }
     }
 
     /**
@@ -191,9 +197,11 @@ export class ImageBasedSlider extends BaseSlider {
      */
     public override _parseFromContent(serializedObject: any, host: AdvancedDynamicTexture) {
         super._parseFromContent(serializedObject, host);
-        this.backgroundImage = Image.Parse(serializedObject.backgroundImage, host) as Image;
-        this.thumbImage = Image.Parse(serializedObject.thumbImage, host) as Image;
-        this.valueBarImage = Image.Parse(serializedObject.valueBarImage, host) as Image;
+        for (const key of ImageProperties) {
+            if (serializedObject[key]?.className) {
+                this[key] = Image.Parse(serializedObject[key], host) as Image;
+            }
+        }
     }
 }
 

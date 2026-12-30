@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { Image } from "../../src/2D/controls/image";
+import { ImageBasedSlider } from "../../src/2D/controls/sliders/imageBasedSlider";
 import { Slider } from "../../src/2D/controls/sliders/slider";
 
 function createSlider(minimum: number, maximum: number, step: number): Slider {
@@ -15,6 +17,31 @@ function dragTo(slider: Slider, x: number): number {
     slider["_updateValueFromPointer"](x, 10);
     return slider.value;
 }
+
+describe("ImageBasedSlider serialization", () => {
+    it("round-trips a slider with only a thumb image", () => {
+        const slider = new ImageBasedSlider("slider");
+        slider.thumbImage = new Image("sapcoin");
+        const serialized = {};
+        slider.serialize(serialized);
+
+        const parsed = new ImageBasedSlider();
+        parsed.parse(serialized);
+        expect(parsed.thumbImage.name).toBe("sapcoin");
+        expect(parsed.backgroundImage).toBeUndefined();
+        expect(parsed.valueBarImage).toBeUndefined();
+    });
+
+    it("only includes non-serializable images when forced", () => {
+        const slider = new ImageBasedSlider("slider");
+        slider.backgroundImage = new Image("danube");
+        slider.backgroundImage.isSerializable = false;
+        const serialized = {};
+        slider.serialize(serialized);
+        expect(serialized).not.toHaveProperty("backgroundImage");
+        expect((slider.clone() as ImageBasedSlider).backgroundImage.name).toBe("danube");
+    });
+});
 
 describe("Slider step", () => {
     it("snaps to steps counted from minimum", () => {
