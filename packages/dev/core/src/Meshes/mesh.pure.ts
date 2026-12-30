@@ -5802,6 +5802,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Layer mask
         serializationObject.layerMask = this.layerMask;
 
+        // Rendering group
+        serializationObject.renderingGroupId = this.renderingGroupId;
+
         // Alpha
         serializationObject.alphaIndex = this.alphaIndex;
         serializationObject.hasVertexAlpha = this.hasVertexAlpha;
@@ -5810,6 +5813,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         serializationObject.overlayAlpha = this.overlayAlpha;
         serializationObject.overlayColor = this.overlayColor.asArray();
         serializationObject.renderOverlay = this.renderOverlay;
+
+        // Outline
+        serializationObject.outlineWidth = this.outlineWidth;
+        serializationObject.outlineColor = this.outlineColor.asArray();
+        serializationObject.renderOutline = this.renderOutline;
 
         // Fog
         serializationObject.applyFog = this.applyFog;
@@ -6132,6 +6140,24 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (parsedMesh.renderOverlay !== undefined) {
             mesh.renderOverlay = parsedMesh.renderOverlay;
+        }
+
+        // Outline
+        if (parsedMesh.outlineWidth !== undefined) {
+            mesh.outlineWidth = parsedMesh.outlineWidth;
+        }
+
+        if (parsedMesh.outlineColor !== undefined) {
+            mesh.outlineColor = Color3.FromArray(parsedMesh.outlineColor);
+        }
+
+        if (parsedMesh.renderOutline !== undefined) {
+            mesh.renderOutline = parsedMesh.renderOutline;
+        }
+
+        // Rendering group
+        if (parsedMesh.renderingGroupId !== undefined) {
+            mesh.renderingGroupId = parsedMesh.renderingGroupId;
         }
 
         // Geometry
