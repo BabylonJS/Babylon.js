@@ -1,6 +1,7 @@
 import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
 import { NativeEngine, RegisterNativeEngine } from "core/Engines/nativeEngine.pure";
 import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTargetWrapper";
+import { DepthCullingState } from "core/States/depthCullingState";
 import { NullEngine } from "core/Engines/nullEngine";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
@@ -307,6 +308,81 @@ describe("ThinNativeEngine", () => {
             expect(startEncodingCommand).not.toHaveBeenCalled();
             expect(engine._alphaMode[0]).toBeUndefined();
         });
+
+        it("turns the depth write on again when it restores that no mode was set", () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const encodeCommandArgAsUInt32 = vi.fn();
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETBLENDMODE: 100, ALPHA_DISABLE: 0, ALPHA_COMBINE: 2 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [-1];
+            engine._commandBufferEncoder = { startEncodingCommand: () => {}, encodeCommandArgAsUInt32, finishEncodingCommand: () => {} };
+            const setDepthWrite = vi.spyOn(engine, "setDepthWrite").mockImplementation(() => {});
+
+            engine.setAlphaMode(Constants.ALPHA_COMBINE);
+            engine.setAlphaMode(-1);
+
+            expect(encodeCommandArgAsUInt32.mock.calls).toEqual([[2], [0]]);
+            expect(setDepthWrite.mock.calls).toEqual([[false], [true]]);
+        });
+
+        const createEngineWithBlendingOff = () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as {
+                _alphaMode: number[];
+                _depthWrite: boolean;
+                _depthCullingState: DepthCullingState;
+                _commandBufferEncoder: object;
+                setAlphaMode: (mode: number, noDepthWriteChange?: boolean) => void;
+                setDepthWrite: (enable: boolean) => void;
+            };
+            const commands: number[][] = [];
+            vi.stubGlobal("_native", { Engine: { COMMAND_SETDEPTHWRITE: 103 } });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+            });
+            engine._alphaMode = [Constants.ALPHA_DISABLE];
+            engine._depthCullingState = new DepthCullingState();
+            engine._commandBufferEncoder = {
+                startEncodingCommand: (command: number) => commands.push([command]),
+                encodeCommandArgAsUInt32: (value: number) => commands[commands.length - 1].push(value),
+                finishEncodingCommand: () => {},
+            };
+            return { engine, commands };
+        };
+
+        it("turns the depth write on again when it restores that no mode was set while blending is already off", () => {
+            const { engine, commands } = createEngineWithBlendingOff();
+            engine.setDepthWrite(false);
+
+            engine.setAlphaMode(-1, true);
+            expect(commands).toEqual([[103, 0]]);
+
+            engine.setAlphaMode(-1);
+            expect(commands).toEqual([
+                [103, 0],
+                [103, 1],
+            ]);
+            expect(engine._depthWrite).toBe(true);
+            expect(engine._depthCullingState.depthMask).toBe(true);
+        });
+
+        it("keeps the depth write of a full-screen pass off when blending is already off", () => {
+            const { engine, commands } = createEngineWithBlendingOff();
+
+            // The order of PostProcess.apply. Native can write depth without a depth test, so the pass would overwrite the depth of its target
+            engine.setDepthWrite(false);
+            engine.setAlphaMode(Constants.ALPHA_DISABLE);
+
+            expect(commands).toEqual([[103, 0]]);
+            expect(engine._depthWrite).toBe(false);
+            expect(engine._depthCullingState.depthMask).toBe(false);
+        });
     });
 
     describe("alpha to coverage", () => {
@@ -414,10 +490,15 @@ describe("ThinNativeEngine", () => {
     });
 
     describe("command scope", () => {
-        const createEngineWithEncoder = () => {
+        const createEngineWithEncoder = (useReadTexture2 = false) => {
             const engine = Object.create(ThinNativeEngine.prototype) as ThinNativeEngine;
             const commands: number[] = [];
             const submissions: number[][] = [];
+            const readbackSubmissions: number[] = [];
+            const read = () => {
+                readbackSubmissions.push(submissions.length);
+                return Promise.resolve(new ArrayBuffer(4));
+            };
             vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
                 writeNativeData: (data: Uint32Array) => commands.push(...data),
                 writeFloat32: (value: number) => commands.push(value),
@@ -426,6 +507,8 @@ describe("ThinNativeEngine", () => {
                 Engine: class {
                     public static PROTOCOL_VERSION = -1;
                     public static COMMAND_SETSCISSOR = new Uint32Array([42]);
+                    public readTexture = read;
+                    public readTexture2 = useReadTexture2 ? read : undefined;
                     public setCommandDataStream() {}
                     public submitCommands() {
                         submissions.push(commands.splice(0));
@@ -439,7 +522,7 @@ describe("ThinNativeEngine", () => {
 
             const internals = engine as unknown as { _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void };
             expect(() => internals._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
-            return { engine, submissions };
+            return { engine, submissions, readbackSubmissions };
         };
 
         const createEngineWithScope = (onSubmit?: () => void) => {
@@ -481,6 +564,42 @@ describe("ThinNativeEngine", () => {
                 [42, 5, 6, 7, 8, 42, 0, 0, 0, 0],
                 [42, 9, 10, 11, 12],
             ]);
+        });
+
+        it.each([false, true])("orders a picking readback after the queued draws without closing the scene scope (readTexture2: %s)", async (useReadTexture2) => {
+            const { engine, submissions, readbackSubmissions } = createEngineWithEncoder(useReadTexture2);
+            const texture = { _hardwareTexture: { underlyingResource: {} } } as InternalTexture;
+            let result: Promise<ArrayBufferView>;
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    result = engine._readTexturePixels(texture, 1, 1, -1, 0, null, true);
+                    engine.disableScissor();
+                    expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+            scene.render();
+            await result!;
+            expect(readbackSubmissions).toEqual([1]);
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("respects the readback flush opt-out and avoids submitting again outside a scope", async () => {
+            const { engine, submissions, readbackSubmissions } = createEngineWithEncoder();
+            const texture = { _hardwareTexture: { underlyingResource: {} } } as InternalTexture;
+            engine.beginCommandScope();
+            engine.enableScissor(1, 2, 3, 4);
+            const unflushed = engine._readTexturePixels(texture, 1, 1, -1, 0, null, false);
+            const flushed = engine._readTexturePixels(texture, 1, 1);
+            engine.disableScissor();
+            engine.endCommandScope();
+            await Promise.all([unflushed, flushed, engine._readTexturePixels(texture, 1, 1)]);
+            expect(readbackSubmissions).toEqual([0, 1, 2]);
+            expect(submissions).toHaveLength(2);
         });
 
         it("rejects nested scopes, including scene renders, without ending the active scope", () => {

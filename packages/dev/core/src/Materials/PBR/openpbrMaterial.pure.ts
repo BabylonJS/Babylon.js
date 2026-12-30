@@ -413,6 +413,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public SPECULARTERM = false;
 
     public LODBASEDMICROSFURACE = true;
+    public IESLIGHTTEXTURELOD = false;
 
     public SPECULAR_ROUGHNESS_FROM_METALNESS_TEXTURE_GREEN = false;
     public BASE_METALNESS_FROM_METALNESS_TEXTURE_BLUE = false;

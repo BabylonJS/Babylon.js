@@ -752,6 +752,19 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     this.inXRFrameLoop = true;
                     // Before reading the base layer's framebuffer dimensions for this frame.
                     this._applyPendingBaseLayer(xrFrame);
+                    // The drawing buffer can disappear before webglcontextlost reaches the engine.
+                    // Keep the frame loop alive without asking the XR cameras to bind a missing target.
+                    const layer = this._baseLayerWrapper;
+                    if (!this._baseLayerNotInEffect && layer instanceof WebXRWebGLLayerWrapper && (layer.getWidth() === 0 || layer.getHeight() === 0)) {
+                        const engine = this._engine;
+                        try {
+                            engine._renderLoop(undefined, true);
+                        } finally {
+                            engine.framebufferDimensionsObject = null;
+                            this.inXRFrameLoop = false;
+                        }
+                        return;
+                    }
                     const framebufferDimensionsObject = this._eyeRTTProvider?.getFramebufferDimensions() || null;
                     // equality can be tested as it should be the same object
                     if (this._engine.framebufferDimensionsObject !== framebufferDimensionsObject) {

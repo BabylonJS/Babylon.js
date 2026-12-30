@@ -19,6 +19,7 @@ import { InternalTextureSource, type InternalTexture } from "core/Materials/Text
 import { Constants } from "core/Engines/constants";
 import { FromHalfFloat, ToHalfFloat } from "core/Misc/textureTools";
 import { type Material } from "core/Materials/material.pure";
+import { type ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type Effect } from "core/Materials/effect.pure";
 import { Scalar } from "core/Maths/math.scalar";
 import { runCoroutineSync, runCoroutineAsync, createYieldingScheduler, type Coroutine } from "core/Misc/coroutine";
@@ -2386,6 +2387,15 @@ export class GaussianSplattingMeshBase extends Mesh {
             this.onAfterRenderObservable.notifyObservers(this);
         }
         return ret;
+    }
+
+    /**
+     * Releases the vertex array objects recorded for an effect. The inner per-camera meshes draw the splats, each with its own geometry.
+     * @param effect the effect
+     * @internal
+     */
+    public _releaseVertexArrayObjects(effect?: Nullable<Effect>): void {
+        this._cameraViewInfos.forEach((cameraViewInfo) => cameraViewInfo.mesh.geometry?._releaseVertexArrayObject(effect));
     }
 
     /**
@@ -4881,6 +4891,20 @@ export class GaussianSplattingMeshBase extends Mesh {
      * @internal
      */
     public bindExtraEffectUniforms(_effect: Effect): void {}
+
+    /**
+     * Creates a material that renders the depth of the splats, whatever the material of the mesh is.
+     * @param shaderLanguage GLSL or WGSL
+     * @param alphaBlendedDepth whether to enable alpha blended depth rendering
+     * @returns depth rendering material
+     * @internal
+     */
+    public _makeDepthRenderingMaterial(shaderLanguage: ShaderLanguage, alphaBlendedDepth: boolean): Material {
+        const material = this.material;
+        return material instanceof GaussianSplattingMaterial
+            ? material.makeDepthRenderingMaterial(this._scene, shaderLanguage, alphaBlendedDepth, this.isCompound)
+            : GaussianSplattingMaterial._MakeDepthRenderingMaterial(this._scene, shaderLanguage, alphaBlendedDepth, this.isCompound);
+    }
 
     /**
      * Processes all splats from a source GaussianSplattingMesh directly into the destination

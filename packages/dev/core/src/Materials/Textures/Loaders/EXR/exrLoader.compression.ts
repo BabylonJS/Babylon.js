@@ -1,6 +1,6 @@
 import { ApplyLut, HufUncompress, ReverseLutFromBitmap, Wav2Decode } from "./exrLoader.compression.huf";
 import { DecodeRunLength } from "./exrLoader.compression.rle";
-import { InterleaveScalar, ParseUint16, ParseUint32, ParseUint8, Predictor } from "./exrLoader.core";
+import { GetBytesPerValue, InterleaveScalar, ParseUint16, ParseUint32, ParseUint8, Predictor } from "./exrLoader.core";
 import { BITMAP_SIZE, INT16_SIZE, USHORT_RANGE, type IEXRDecoder } from "./exrLoader.interfaces";
 
 /**
@@ -124,6 +124,15 @@ export function UncompressZIP(decoder: IEXRDecoder): DataView {
 }
 
 /**
+ * Gets the pixel type of each channel in the file
+ * @param decoder defines the decoder to use
+ * @returns the pixel types, in the order of the channels
+ */
+function GetPixelTypes(decoder: IEXRDecoder): number[] {
+    return decoder.inputChannels ? decoder.inputChannels.map((channel) => channel.pixelType) : new Array<number>(decoder.channels).fill(decoder.type);
+}
+
+/**
  * PXR compression
  * @param decoder defines the decoder to use
  * @returns a decompressed data view
@@ -133,8 +142,9 @@ export function UncompressPXR(decoder: IEXRDecoder): DataView {
 
     const rawBuffer = fflate.unzlibSync(compressed);
 
-    const sz = decoder.lines * decoder.channels * decoder.width;
-    const tmpBuffer = decoder.type == 1 ? new Uint16Array(sz) : new Uint32Array(sz);
+    const pixelTypes = GetPixelTypes(decoder);
+    const bytesPerPixel = pixelTypes.reduce((sum, pixelType) => sum + GetBytesPerValue(pixelType), 0);
+    const tmpBuffer = new DataView(new ArrayBuffer(decoder.lines * decoder.width * bytesPerPixel));
 
     let tmpBufferEnd = 0;
     let writePtr = 0;
@@ -144,7 +154,12 @@ export function UncompressPXR(decoder: IEXRDecoder): DataView {
         for (let c = 0; c < decoder.channels; c++) {
             let pixel = 0;
 
-            switch (decoder.type) {
+            switch (pixelTypes[c]) {
+                case 0: // UINT channels are not part of the texture
+                    tmpBufferEnd += 4 * decoder.width;
+                    writePtr += 4 * decoder.width;
+                    break;
+
                 case 1:
                     ptr[0] = tmpBufferEnd;
                     ptr[1] = ptr[0] + decoder.width;
@@ -155,8 +170,8 @@ export function UncompressPXR(decoder: IEXRDecoder): DataView {
 
                         pixel += diff;
 
-                        tmpBuffer[writePtr] = pixel;
-                        writePtr++;
+                        tmpBuffer.setUint16(writePtr, pixel, true);
+                        writePtr += 2;
                     }
 
                     break;
@@ -172,8 +187,8 @@ export function UncompressPXR(decoder: IEXRDecoder): DataView {
 
                         pixel += diff;
 
-                        tmpBuffer[writePtr] = pixel;
-                        writePtr++;
+                        tmpBuffer.setUint32(writePtr, pixel, true);
+                        writePtr += 4;
                     }
 
                     break;
@@ -181,7 +196,7 @@ export function UncompressPXR(decoder: IEXRDecoder): DataView {
         }
     }
 
-    return new DataView(tmpBuffer.buffer);
+    return tmpBuffer;
 }
 
 /**
@@ -193,7 +208,8 @@ export function UncompressPIZ(decoder: IEXRDecoder): DataView {
     const inDataView = decoder.viewer;
     const inOffset = { value: decoder.offset.value };
 
-    const outBuffer = new Uint16Array(decoder.width * decoder.scanlineBlockSize * (decoder.channels * decoder.type));
+    const valueSizes = GetPixelTypes(decoder).map((pixelType) => GetBytesPerValue(pixelType) / INT16_SIZE);
+    const outBuffer = new Uint16Array(decoder.width * decoder.scanlineBlockSize * valueSizes.reduce((sum, size) => sum + size, 0));
     const bitmap = new Uint8Array(BITMAP_SIZE);
 
     // Setup channel info
@@ -205,7 +221,7 @@ export function UncompressPIZ(decoder: IEXRDecoder): DataView {
         pizChannelData[i]["end"] = pizChannelData[i]["start"];
         pizChannelData[i]["nx"] = decoder.width;
         pizChannelData[i]["ny"] = decoder.lines;
-        pizChannelData[i]["size"] = decoder.type;
+        pizChannelData[i]["size"] = valueSizes[i];
 
         outBufferEnd += pizChannelData[i].nx * pizChannelData[i].ny * pizChannelData[i].size;
     }

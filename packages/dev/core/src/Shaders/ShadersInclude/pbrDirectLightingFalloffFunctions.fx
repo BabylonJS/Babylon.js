@@ -46,11 +46,32 @@ float computeDirectionalLightFalloff_Standard(vec3 lightDirection, vec3 directio
     return falloff;
 }
 
-float computeDirectionalLightFalloff_IES(vec3 lightDirection, vec3 directionToLightCenterW, sampler2D iesLightSampler)
+// The IES profile of the light, in the direction of the surface: see getIESAttenuation in lightsFragmentFunctions.
+float computeDirectionalLightFalloff_IES(vec3 directionToLightCenterW, mat4 iesLightMatrix, sampler2D iesLightSampler)
 {
-    float cosAngle = dot(-lightDirection, directionToLightCenterW);
-	float angle = acos(cosAngle) / PI;
-	return texture2D(iesLightSampler, vec2(angle, 0.)).r;
+    // iesLightMatrix takes the direction from the light to the surface to the photometric frame of the light: z at the vertical
+    // angle 0 and x at the horizontal angle 0. The profile's u follows the vertical angle and its v the horizontal angle.
+    vec3 photometricDirection = (iesLightMatrix * vec4(-directionToLightCenterW, 0.)).xyz;
+    // The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles. The
+    // last element of iesLightMatrix is the width of the profile.
+    float profileWidth = iesLightMatrix[3][3];
+    float verticalAngle = (acos(clamp(photometricDirection.z, -1., 1.)) / PI * (profileWidth - 1.) + 0.5) / profileWidth;
+    // acos of the normalized x is defined wherever the direction is off the vertical axis, where every horizontal angle gives
+    // the same direction, and the sign of y picks the half turn.
+    float horizontalLength = length(photometricDirection.xy);
+    float horizontalAngle = horizontalLength > 0. ? acos(clamp(photometricDirection.x / horizontalLength, -1., 1.)) / (2. * PI) : 0.;
+    if (photometricDirection.y < 0.) {
+        horizontalAngle = 1. - horizontalAngle;
+    }
+#if defined(WEBGL2) || defined(WEBGPU) || defined(NATIVE) || defined(IESLIGHTTEXTURELOD)
+    // An explicit level of detail: the horizontal angle wraps around from 1 to 0, so the derivatives must not pick a smaller mip
+    // there, and anisotropic filtering, which would spread a lookup at a pole into the other pole, doesn't apply.
+    return texture2DLodEXT(iesLightSampler, vec2(verticalAngle, horizontalAngle), 0.).r;
+#else
+    // WebGL1 without EXT_shader_texture_lod: a large negative bias keeps the derivatives from picking a smaller mip. Anisotropic
+    // filtering still applies, so a profile texture needs an anisotropicFilteringLevel of 1 there.
+    return texture2D(iesLightSampler, vec2(verticalAngle, horizontalAngle), -16.).r;
+#endif
 }
 
 float computeDirectionalLightFalloff_Physical(vec3 lightDirection, vec3 directionToLightCenterW, float cosHalfAngle)

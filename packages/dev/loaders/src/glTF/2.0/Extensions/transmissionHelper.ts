@@ -305,8 +305,22 @@ export class TransmissionHelper {
     }
 
     private readonly _onConsumerDisposed = (material: Material) => {
+        if (this._consumers?.delete(material)) {
+            this._disposeIfUnused();
+        }
+    };
+
+    private _disposeIfUnused(): void {
         const consumers = this._consumers;
-        if (!consumers?.delete(material) || consumers.size > 0) {
+        if (!consumers || consumers.size > 0) {
+            return;
+        }
+
+        // A new mesh can need the capture before its mesh-added notification arrives.
+        // Reconcile on each check in case a mesh was removed or added again while waiting.
+        this._reconcileMeshes();
+        if (this._pendingClassifications.size > 0) {
+            Tools.SetImmediate(() => this._disposeIfUnused());
             return;
         }
 
@@ -319,7 +333,7 @@ export class TransmissionHelper {
         if (consumers.size === 0) {
             this.dispose();
         }
-    };
+    }
 
     private _trackCopies(target: RenderTargetTexture): void {
         for (const other of this._scene.materials) {
@@ -616,11 +630,21 @@ export class TransmissionHelper {
      * A material already bound to the current target isn't written again: a material such as OpenPBR invalidates its texture
      * state on each write, and the default material is bound once per mesh without a material.
      * @param adapter - The adapter of the translucent material
-     * @param isMeshMaterial - Whether the mesh is given the material, rather than drawn with the default one
+     * @param mesh - The mesh explicitly assigned this material, if any
      */
-    private _bindCapture(adapter: IMaterialLoadingAdapter, isMeshMaterial: boolean): void {
+    private _bindCapture(adapter: IMaterialLoadingAdapter, mesh?: AbstractMesh): void {
+        // MultiMaterial can still reference a disposed sub-material when deferred classification runs.
+        // Its disposal notification has already fired, so it could never release the capture.
+        if (adapter.material._isMaterialDisposed) {
+            return;
+        }
         const texture = adapter.refractionBackgroundTexture;
-        if (isMeshMaterial || (texture && this._createdTargets.has(texture))) {
+        if (mesh || (texture && this._createdTargets.has(texture))) {
+            // A stopped removal notification can leave a stale classification queued.
+            // Only check scene membership for a potential first user during deferred disposal.
+            if (mesh && this._consumers?.size === 0 && !this._scene.meshes.includes(mesh)) {
+                return;
+            }
             // A material assigned after import (for example a clone) can share the same capture.
             this._trackConsumer(adapter.material);
             if (texture !== this._opaqueRenderTarget) {
@@ -647,7 +671,7 @@ export class TransmissionHelper {
             this._opaqueOnlySubMeshes.delete(mesh);
             const adapter = material && this._getOrCreateAdapter(material);
             if (adapter && adapter.isTranslucent()) {
-                this._bindCapture(adapter, material === mesh.material);
+                this._bindCapture(adapter, material === mesh.material ? mesh : undefined);
                 return "transparent";
             }
             return "opaque";
@@ -668,7 +692,7 @@ export class TransmissionHelper {
             const adapter = this._getOrCreateAdapter(subMat);
             if (adapter) {
                 if (adapter.isTranslucent()) {
-                    this._bindCapture(adapter, isMeshMaterial);
+                    this._bindCapture(adapter, isMeshMaterial ? mesh : undefined);
                     hasTranslucent = true;
                     translucentIndices.add(i);
                 } else {
@@ -956,7 +980,7 @@ export class TransmissionHelper {
                 if (material.hasTexture(previousTarget)) {
                     const adapter = this._getOrCreateAdapter(material);
                     if (adapter) {
-                        this._bindCapture(adapter, false);
+                        this._bindCapture(adapter);
                     }
                 }
             });

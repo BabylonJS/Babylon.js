@@ -214,6 +214,110 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(getTransmissionHelper(scene)).toBeUndefined();
     });
 
+    for (const timing of ["before notification", "before classification", "before removal and re-addition"]) {
+        it(`should keep the capture for a new glass mesh when the container is disposed ${timing}`, async () => {
+            const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+            container.addAllToScene();
+            await scene.whenReadyAsync();
+            const helper = getTransmissionHelper(scene);
+            const target = helper.getOpaqueTarget() as RenderTargetTexture;
+            const disposed = vi.fn();
+            target.onDisposeObservable.add(disposed);
+
+            const box = CreateBox("box", {}, scene);
+            const glass = new PBRMaterial("glass", scene);
+            glass.subSurface.isRefractionEnabled = true;
+            glass.subSurface.refractionIntensity = 1;
+            box.material = glass;
+            if (timing === "before classification") {
+                await nextTick();
+            }
+            container.dispose();
+            if (timing === "before removal and re-addition") {
+                scene.removeMesh(box);
+                scene.addMesh(box);
+            }
+
+            await scene.whenReadyAsync();
+            expect(glass.subSurface.refractionTexture).toBe(target);
+            expect(getTransmissionHelper(scene)).toBe(helper);
+            expect(disposed).not.toHaveBeenCalled();
+            glass.dispose();
+            expect(disposed).toHaveBeenCalledTimes(1);
+            expect(getTransmissionHelper(scene)).toBeUndefined();
+        });
+    }
+
+    for (const keepSibling of [false, true]) {
+        it(`should skip a sub-material disposed before classification ${keepSibling ? "with" : "without"} a live sibling`, async () => {
+            const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+            container.addAllToScene();
+            await scene.whenReadyAsync();
+            const helper = getTransmissionHelper(scene);
+            const target = helper.getOpaqueTarget() as RenderTargetTexture;
+            const disposed = vi.fn();
+            target.onDisposeObservable.add(disposed);
+
+            const box = CreateBox("box", {}, scene);
+            const multi = new MultiMaterial("multi", scene);
+            const glass = new PBRMaterial("glass", scene);
+            glass.subSurface.isRefractionEnabled = true;
+            glass.subSurface.refractionIntensity = 1;
+            const sibling = keepSibling ? glass.clone("sibling") : null;
+            if (sibling) {
+                // A material can leave the scene's material list without being disposed.
+                scene.removeMaterial(sibling);
+            }
+            multi.subMaterials = sibling ? [glass, sibling] : [glass];
+            box.material = multi;
+            container.dispose();
+            glass.dispose();
+
+            await nextTick();
+            await nextTick();
+            expect(multi.subMaterials[0]).toBe(glass);
+            expect(glass.subSurface.refractionTexture).not.toBe(target);
+            if (sibling) {
+                expect(sibling.subSurface.refractionTexture).toBe(target);
+                expect(getTransmissionHelper(scene)).toBe(helper);
+                expect(disposed).not.toHaveBeenCalled();
+                sibling.dispose();
+            }
+            expect(disposed).toHaveBeenCalledTimes(1);
+            expect(getTransmissionHelper(scene)).toBeUndefined();
+        });
+    }
+
+    it("should release the capture without rendering when a pending glass mesh is removed and its removal notification is stopped", async () => {
+        const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        const target = getTransmissionHelper(scene).getOpaqueTarget() as RenderTargetTexture;
+        const disposed = vi.fn();
+        target.onDisposeObservable.add(disposed);
+
+        CreateBox("opaque", {}, scene);
+        const box = CreateBox("removed", {}, scene);
+        const glass = new PBRMaterial("glass", scene);
+        glass.subSurface.isRefractionEnabled = true;
+        glass.subSurface.refractionIntensity = 1;
+        box.material = glass;
+        container.dispose();
+        const stopRemoval = scene.onMeshRemovedObservable.add(
+            (_, state) => {
+                state.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        scene.removeMesh(box);
+        stopRemoval.remove();
+        await nextTick();
+        await nextTick();
+        expect(glass.subSurface.refractionTexture).not.toBe(target);
+        expect(disposed).toHaveBeenCalledTimes(1);
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+        box.dispose();
+    });
+
     it("should leave an explicitly created helper to its owner", async () => {
         const helper = new TransmissionHelper({}, scene);
         const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);

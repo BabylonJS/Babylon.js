@@ -7,7 +7,7 @@ import { Color4 } from "../Maths/math.color.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine";
 import { EngineStore } from "../Engines/engineStore";
 import { VertexBuffer } from "../Buffers/buffer.pure";
-import { type SubMesh } from "../Meshes/subMesh";
+import { SubMesh } from "../Meshes/subMesh.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type EffectWrapperCreationOptions, EffectWrapper } from "core/Materials/effectRenderer.pure";
@@ -24,7 +24,7 @@ import { BindBonesParameters, BindMorphTargetParameters, PrepareDefinesAndAttrib
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { ObjectRenderer } from "core/Rendering/objectRenderer";
 import { _IsSideEffectImplemented } from "../Misc/devTools";
-import { type Vector2 } from "../Maths/math.vector";
+import { Matrix, type Vector2, type Vector3 } from "../Maths/math.vector.pure";
 
 /**
  * Special Glow Blur post process only blurring the alpha channel
@@ -142,6 +142,21 @@ export class ThinEffectLayer {
     public _options: Required<IThinEffectLayerOptions>;
     protected _objectRenderer: ObjectRenderer;
     protected _layerCustomRenderFunction: Nullable<ObjectRenderer["customRenderFunction"]> = null;
+    /** Whether the layer tracks the screen bounds of what it renders, so its merge pass can draw only there */
+    protected _tracksMergeBounds = false;
+    protected _hasTrackedMergeBounds = false;
+    protected _hasVisibleMergeBounds = false;
+    protected _mergeBoundsFallback = false;
+    protected _inTrackedPass = false;
+    protected _trackedPassIndex = -1;
+    protected _trackedClearIsOwn = false;
+    protected _pendingPreRenderOwnClear = false;
+    protected _mergeMinX = Infinity;
+    protected _mergeMinY = Infinity;
+    protected _mergeMaxX = -Infinity;
+    protected _mergeMaxY = -Infinity;
+    private readonly _mergeBoundsMatrix = new Matrix();
+
     /** @internal */
     public _shouldRender = true;
     /** @internal */
@@ -436,6 +451,8 @@ export class ThinEffectLayer {
         this._objectRenderer.activeCamera = this._options.camera;
         this._objectRenderer.renderParticles = false;
         this._objectRenderer.renderList = null;
+
+        this._addMergeBoundsTracking();
 
         // Prevent package size in es6 (getBoundingBoxRenderer might not be present)
         const hasBoundingBoxRenderer = _IsSideEffectImplemented(this._scene.getBoundingBoxRenderer);
@@ -1130,13 +1147,395 @@ export class ThinEffectLayer {
         this.onAfterRenderMeshToEffect.notifyObservers(ownerMesh);
     }
 
-    protected _onSubMeshRenderedToEffect(_subMesh: SubMesh, _renderingMesh: Mesh, _effectiveMesh: AbstractMesh, _batch: _InstancesBatch, _usesCustomMaterial: boolean): void {}
+    private _addMergeBoundsTracking(): void {
+        this._objectRenderer.onBeforeRenderingManagerRenderObservable.add((passIndex) => {
+            this._resetMergeBoundsTracking(passIndex);
+        });
+        this._objectRenderer.onAfterRenderingManagerRenderObservable.add(() => {
+            this._finalizeMergeBoundsTracking();
+        });
+        this._objectRenderer.onFinishRenderingObservable.add(() => {
+            this._inTrackedPass = false;
+        });
+    }
+
+    /**
+     * Whether a clear to this color leaves the layer texture in a state the merge pass can skip outside the merge bounds
+     * @param _clearColor the clear color
+     * @returns true if the merge is a no-op where the texture keeps this clear color
+     * @internal
+     */
+    public _isMergeBoundsNeutralClear(_clearColor: Color4): boolean {
+        return true;
+    }
 
     /** @internal */
-    public _recordOwnClear(_clearColor: Color4, _isSoleClear: boolean): void {}
+    public _recordOwnClear(clearColor: Color4, isSoleClear: boolean): void {
+        this._trackedClearIsOwn = this._inTrackedPass && this._trackedPassIndex === 0 && isSoleClear && this._isMergeBoundsNeutralClear(clearColor);
+    }
 
     /** @internal */
-    public _recordPreRenderClear(_clearColor: Color4, _clearsColor: boolean): void {}
+    public _recordPreRenderClear(clearColor: Color4, clearsColor: boolean): void {
+        // A fresh clear overwrote the layer texture, so any previously tracked bounds are stale
+        // until the upcoming objectRenderer pass runs and consumes this clear state.
+        this._hasTrackedMergeBounds = false;
+        this._trackedClearIsOwn = false;
+        this._pendingPreRenderOwnClear = clearsColor && this._isMergeBoundsNeutralClear(clearColor);
+    }
+
+    protected _hasQueuedBoundingBoxes(): boolean {
+        const boundingBoxRenderer = this._scene._boundingBoxRenderer;
+        return !!boundingBoxRenderer && boundingBoxRenderer.enabled && boundingBoxRenderer.renderList.length > 0;
+    }
+
+    protected _hasDispatchedParticles(): boolean {
+        return this._objectRenderer.renderParticles && this._objectRenderer.renderingManager._hasDispatchedParticles();
+    }
+
+    protected _hasDispatchedSprites(): boolean {
+        return this._objectRenderer.renderSprites && this._scene.spritesEnabled && this._objectRenderer.renderingManager._hasDispatchedSprites();
+    }
+
+    protected _hasDispatchedOrPendingSprites(): boolean {
+        if (!this._objectRenderer.renderSprites || !this._scene.spritesEnabled) {
+            return false;
+        }
+        const spriteManagers = this._objectRenderer.spriteManagerList ?? this._scene.spriteManagers;
+        return (!!spriteManagers && spriteManagers.length > 0) || this._objectRenderer.renderingManager._hasDispatchedSprites();
+    }
+
+    protected _finalizeMergeBoundsTracking(): void {
+        this._inTrackedPass = false;
+        if (!this._mergeBoundsFallback && (this._hasQueuedBoundingBoxes() || this._hasDispatchedParticles() || this._hasDispatchedSprites())) {
+            this._mergeBoundsFallback = true;
+        }
+    }
+
+    protected _isMultiviewTarget(): boolean {
+        const currentRT = this._engine._currentRenderTarget;
+        if (currentRT && (currentRT.texture?.isMultiview || !!(currentRT as { _colorTextureArray?: unknown })._colorTextureArray)) {
+            return true;
+        }
+        const activeCamera = this._scene.activeCamera;
+        return !!(
+            activeCamera &&
+            (activeCamera._renderingMultiview || !!activeCamera._multiviewTexture || (activeCamera.outputRenderTarget && activeCamera.outputRenderTarget.getViewCount() > 1))
+        );
+    }
+
+    protected _isMultiEyeOrPartialViewport(): boolean {
+        const camera = this._objectRenderer.activeCamera ?? this._scene.activeCamera;
+        if (camera) {
+            if (
+                camera.isRigCamera ||
+                !!camera.rigParent ||
+                camera.cameraRigMode !== Constants.RIG_MODE_NONE ||
+                (camera._rigCameras && camera._rigCameras.length > 0) ||
+                camera._renderingMultiview ||
+                !!camera._multiviewTexture ||
+                (camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1)
+            ) {
+                return true;
+            }
+
+            const cameraViewport = camera.viewport;
+            if (cameraViewport && (cameraViewport.x !== 0 || cameraViewport.y !== 0 || cameraViewport.width !== 1 || cameraViewport.height !== 1)) {
+                return true;
+            }
+        }
+
+        const currentViewport = this._engine.currentViewport;
+        if (currentViewport && (currentViewport.x !== 0 || currentViewport.y !== 0 || currentViewport.width !== 1 || currentViewport.height !== 1)) {
+            return true;
+        }
+
+        return this._isMultiviewTarget();
+    }
+
+    protected _resetMergeBoundsTracking(passIndex: number): void {
+        if (!this._tracksMergeBounds) {
+            return;
+        }
+        this._inTrackedPass = true;
+        this._trackedPassIndex = passIndex;
+        this._hasTrackedMergeBounds = true;
+        this._trackedClearIsOwn = passIndex === 0 && this._pendingPreRenderOwnClear;
+        this._pendingPreRenderOwnClear = false;
+        this._hasVisibleMergeBounds = false;
+        this._mergeMinX = Infinity;
+        this._mergeMinY = Infinity;
+        this._mergeMaxX = -Infinity;
+        this._mergeMaxY = -Infinity;
+        this._mergeBoundsFallback =
+            passIndex !== 0 ||
+            this._objectRenderer.customRenderFunction !== this._layerCustomRenderFunction ||
+            this._scene.floatingOriginMode ||
+            this._hasDispatchedParticles() ||
+            this._hasDispatchedOrPendingSprites() ||
+            this._hasQueuedBoundingBoxes() ||
+            this._isMultiEyeOrPartialViewport();
+    }
+
+    protected _isValidLocalBounds(min: Vector3, max: Vector3): boolean {
+        return (
+            isFinite(min.x) &&
+            isFinite(min.y) &&
+            isFinite(min.z) &&
+            isFinite(max.x) &&
+            isFinite(max.y) &&
+            isFinite(max.z) &&
+            min.x > -Number.MAX_VALUE &&
+            min.y > -Number.MAX_VALUE &&
+            min.z > -Number.MAX_VALUE &&
+            max.x < Number.MAX_VALUE &&
+            max.y < Number.MAX_VALUE &&
+            max.z < Number.MAX_VALUE &&
+            min.x <= max.x &&
+            min.y <= max.y &&
+            min.z <= max.z
+        );
+    }
+
+    protected _boxCoversExtend(min: Vector3, max: Vector3, extendMin: Vector3, extendMax: Vector3): boolean {
+        return (
+            min.x <= extendMin.x + 1e-4 &&
+            min.y <= extendMin.y + 1e-4 &&
+            min.z <= extendMin.z + 1e-4 &&
+            max.x >= extendMax.x - 1e-4 &&
+            max.y >= extendMax.y - 1e-4 &&
+            max.z >= extendMax.z - 1e-4
+        );
+    }
+
+    protected _onSubMeshRenderedToEffect(subMesh: SubMesh, renderingMesh: Mesh, effectiveMesh: AbstractMesh, batch: _InstancesBatch, usesCustomMaterial: boolean): void {
+        if (!this._tracksMergeBounds || this._mergeBoundsFallback) {
+            return;
+        }
+
+        if (usesCustomMaterial) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const ownerMesh = subMesh.getMesh();
+        const material = subMesh.getMaterial();
+        const masterMesh = renderingMesh._masterMesh ?? ownerMesh._masterMesh;
+        const positionBuffer = renderingMesh.getVertexBuffer(VertexBuffer.PositionKind);
+        const boundingBias = renderingMesh.geometry?.boundingBias;
+        if (
+            subMesh.getReplacementMesh() !== null ||
+            ownerMesh.alwaysSelectAsActiveMesh ||
+            renderingMesh.alwaysSelectAsActiveMesh ||
+            effectiveMesh.alwaysSelectAsActiveMesh ||
+            !!masterMesh?.alwaysSelectAsActiveMesh ||
+            ownerMesh._hasCustomBoundingInfo ||
+            renderingMesh._hasCustomBoundingInfo ||
+            effectiveMesh._hasCustomBoundingInfo ||
+            !!masterMesh?._hasCustomBoundingInfo ||
+            subMesh._hasCustomBoundingInfo ||
+            !positionBuffer ||
+            positionBuffer.isUpdatable() ||
+            positionBuffer.getIsInstanced() ||
+            (!!boundingBias && (boundingBias.x !== 0 || boundingBias.y !== 0)) ||
+            renderingMesh.infiniteDistance ||
+            effectiveMesh.infiniteDistance ||
+            !!masterMesh?.infiniteDistance ||
+            renderingMesh.hasThinInstances ||
+            ownerMesh.hasThinInstances ||
+            renderingMesh._instanceDataStorage.manualUpdate ||
+            renderingMesh.useBones ||
+            (renderingMesh.morphTargetManager !== null && renderingMesh.morphTargetManager.numInfluencers > 0) ||
+            !!ownerMesh.bakedVertexAnimationManager?.isEnabled ||
+            !!renderingMesh.bakedVertexAnimationManager?.isEnabled ||
+            !!subMesh._indirectDrawBuffers?.get(this._engine.currentRenderPassId) ||
+            (!!material && (material.pointsCloud || material.fillMode === Material.PointFillMode || material.fillMode === Material.PointListDrawMode))
+        ) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const visibleInstances = batch.visibleInstances[subMesh._id];
+        if (visibleInstances && visibleInstances.length > 32) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        const geometry = renderingMesh.geometry;
+        const extend = geometry?.extend;
+        if (!geometry || !extend || !this._isValidLocalBounds(extend.minimum, extend.maximum)) {
+            this._mergeBoundsFallback = true;
+            return;
+        }
+
+        let minX: number;
+        let minY: number;
+        let minZ: number;
+        let maxX: number;
+        let maxY: number;
+        let maxZ: number;
+        if (masterMesh) {
+            // AbstractMesh.getBoundingInfo() and global SubMesh.getBoundingInfo() delegate to _masterMesh
+            // for LOD meshes, whose local extents can differ from the LOD geometry actually drawn on the GPU.
+            // Read the LOD mesh's own bounding info directly (resolving _boundingInfoIsDirty without delegating)
+            // and verify it covers geometry.extend.
+            const boundingInfo = renderingMesh._getOwnBoundingInfo();
+            if (
+                !boundingInfo ||
+                boundingInfo.isLocked ||
+                !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum) ||
+                !this._boxCoversExtend(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum, extend.minimum, extend.maximum)
+            ) {
+                this._mergeBoundsFallback = true;
+                return;
+            }
+            const bb = boundingInfo.boundingBox;
+            minX = bb.minimum.x;
+            minY = bb.minimum.y;
+            minZ = bb.minimum.z;
+            maxX = bb.maximum.x;
+            maxY = bb.maximum.y;
+            maxZ = bb.maximum.z;
+        } else if (subMesh.IsGlobal) {
+            const boundingInfo = renderingMesh.getBoundingInfo();
+            if (
+                !boundingInfo ||
+                boundingInfo.isLocked ||
+                !this._isValidLocalBounds(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum) ||
+                !this._boxCoversExtend(boundingInfo.boundingBox.minimum, boundingInfo.boundingBox.maximum, extend.minimum, extend.maximum)
+            ) {
+                this._mergeBoundsFallback = true;
+                return;
+            }
+            const bb = boundingInfo.boundingBox;
+            minX = bb.minimum.x;
+            minY = bb.minimum.y;
+            minZ = bb.minimum.z;
+            maxX = bb.maximum.x;
+            maxY = bb.maximum.y;
+            maxZ = bb.maximum.z;
+        } else {
+            const subMeshBoundingInfo = subMesh.getBoundingInfo();
+            const snapshot = subMesh._geometryBoundingSnapshot;
+            if (
+                !subMeshBoundingInfo ||
+                subMeshBoundingInfo.isLocked ||
+                subMesh.refreshBoundingInfo !== SubMesh.prototype.refreshBoundingInfo ||
+                renderingMesh.isUnIndexed ||
+                geometry._indexBufferIsUpdatable ||
+                !snapshot ||
+                snapshot.indexStart !== subMesh.indexStart ||
+                snapshot.indexCount !== subMesh.indexCount ||
+                snapshot.geometryId !== geometry.uniqueId ||
+                snapshot.geometryVersion !== geometry._boundingSnapshotVersion ||
+                !this._isValidLocalBounds(snapshot.minimum, snapshot.maximum) ||
+                !this._isValidLocalBounds(subMeshBoundingInfo.boundingBox.minimum, subMeshBoundingInfo.boundingBox.maximum) ||
+                !this._boxCoversExtend(subMeshBoundingInfo.boundingBox.minimum, subMeshBoundingInfo.boundingBox.maximum, snapshot.minimum, snapshot.maximum)
+            ) {
+                this._mergeBoundsFallback = true;
+                return;
+            }
+            const bb = subMeshBoundingInfo.boundingBox;
+            minX = bb.minimum.x;
+            minY = bb.minimum.y;
+            minZ = bb.minimum.z;
+            maxX = bb.maximum.x;
+            maxY = bb.maximum.y;
+            maxZ = bb.maximum.z;
+        }
+
+        const viewProjection = this._scene.getTransformMatrix();
+        if (batch.renderSelf[subMesh._id]) {
+            if (!this._accumulateProjectedBounds(minX, minY, minZ, maxX, maxY, maxZ, effectiveMesh.getWorldMatrix(), viewProjection)) {
+                this._mergeBoundsFallback = true;
+                return;
+            }
+        }
+
+        if (visibleInstances) {
+            for (let i = 0; i < visibleInstances.length; i++) {
+                const instance = visibleInstances[i];
+                if (
+                    instance.alwaysSelectAsActiveMesh ||
+                    instance._hasCustomBoundingInfo ||
+                    instance.infiniteDistance ||
+                    !this._accumulateProjectedBounds(minX, minY, minZ, maxX, maxY, maxZ, instance._getWorldMatrixForLOD(renderingMesh), viewProjection)
+                ) {
+                    this._mergeBoundsFallback = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    protected _accumulateProjectedBounds(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, world: Matrix, viewProjection: Matrix): boolean {
+        world.multiplyToRef(viewProjection, this._mergeBoundsMatrix);
+        const m = this._mergeBoundsMatrix.m;
+
+        let boxMinX = Infinity;
+        let boxMinY = Infinity;
+        let boxMaxX = -Infinity;
+        let boxMaxY = -Infinity;
+
+        for (let i = 0; i < 8; i++) {
+            const x = (i & 1) === 0 ? minX : maxX;
+            const y = (i & 2) === 0 ? minY : maxY;
+            const z = (i & 4) === 0 ? minZ : maxZ;
+
+            const w = x * m[3] + y * m[7] + z * m[11] + m[15];
+            if (!(w > 1e-4)) {
+                return false;
+            }
+
+            const invW = 1 / w;
+            const ndcX = (x * m[0] + y * m[4] + z * m[8] + m[12]) * invW;
+            const ndcY = (x * m[1] + y * m[5] + z * m[9] + m[13]) * invW;
+            if (!isFinite(ndcX) || !isFinite(ndcY)) {
+                return false;
+            }
+
+            if (ndcX < boxMinX) {
+                boxMinX = ndcX;
+            }
+            if (ndcX > boxMaxX) {
+                boxMaxX = ndcX;
+            }
+            if (ndcY < boxMinY) {
+                boxMinY = ndcY;
+            }
+            if (ndcY > boxMaxY) {
+                boxMaxY = ndcY;
+            }
+        }
+
+        if (boxMaxX < -1.0001 || boxMinX > 1.0001 || boxMaxY < -1.0001 || boxMinY > 1.0001) {
+            return true;
+        }
+
+        const clampedMinX = boxMinX < -1 ? -1 : boxMinX;
+        const clampedMaxX = boxMaxX > 1 ? 1 : boxMaxX;
+        const clampedMinY = boxMinY < -1 ? -1 : boxMinY;
+        const clampedMaxY = boxMaxY > 1 ? 1 : boxMaxY;
+
+        if (clampedMinX < this._mergeMinX) {
+            this._mergeMinX = clampedMinX;
+        }
+        if (clampedMaxX > this._mergeMaxX) {
+            this._mergeMaxX = clampedMaxX;
+        }
+        if (clampedMinY < this._mergeMinY) {
+            this._mergeMinY = clampedMinY;
+        }
+        if (clampedMaxY > this._mergeMaxY) {
+            this._mergeMaxY = clampedMaxY;
+        }
+        this._hasVisibleMergeBounds = true;
+        // Once the unpadded bounds already cover >= 90% of NDC area (4.0), _setTightMergeBounds will snap
+        // back to fullscreen anyway — stop projecting remaining emitters in dense scenes.
+        if ((this._mergeMaxX - this._mergeMinX) * (this._mergeMaxY - this._mergeMinY) >= 3.6) {
+            return false;
+        }
+        return true;
+    }
 
     /** @internal */
     public _useMeshMaterial(_mesh: AbstractMesh): boolean {

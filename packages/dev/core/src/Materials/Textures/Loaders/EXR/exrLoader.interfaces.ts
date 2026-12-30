@@ -70,8 +70,12 @@ export interface IEXRDecoder {
     scanlineBlockSize: number;
     inputSize: Nullable<number>;
     type: number;
+    /** All channels of the file, their pixel types can be different. Without it, all channels have the pixel type `type` */
+    inputChannels?: IEXRCHannel[];
     uncompress: Nullable<(decoder: IEXRDecoder) => DataView>;
     getter: (dataView: DataView, offset: DataCursor) => number;
+    /** Functions to read a value of each decoded channel. Channels without one are read with `getter` */
+    channelGetters?: { [name: string]: (dataView: DataView, offset: DataCursor) => number };
     format: number;
     outputChannels: number;
     decodeChannels: IDecodeChannel;

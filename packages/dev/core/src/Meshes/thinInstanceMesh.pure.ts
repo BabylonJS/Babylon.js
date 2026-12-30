@@ -285,7 +285,7 @@ export function RegisterThinInstanceMesh(): void {
                 this.thinInstanceRefreshBoundingInfo(false);
             }
         } else {
-            this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.pickingMutationVersion++;
             this._thinInstanceDataStorage.markPickingMatrixRangeDirty(index, index + 1);
         }
 
@@ -331,6 +331,10 @@ export function RegisterThinInstanceMesh(): void {
 
     Mesh.prototype._thinInstanceCreateMatrixBuffer = function (kind: string, buffer: Float32Array, staticBuffer: boolean = true): Buffer {
         const matrixBuffer = new Buffer(this.getEngine(), buffer, !staticBuffer, 16, false, true);
+        if (kind === "world" && this._scene.needsPreviousWorldMatrices && !this._thinInstanceDataStorage.previousMatrixData) {
+            // Staged edits can precede the first draw. Preserve the initial upload for automatic velocity history.
+            matrixBuffer.getBuffer()!._dynamicUploadMirror = { data: new Float32Array(buffer), dirty: true };
+        }
 
         for (let i = 0; i < 4; i++) {
             this.setVerticesBuffer(matrixBuffer.createVertexBuffer(kind + i, i * 4, 4));
@@ -348,8 +352,14 @@ export function RegisterThinInstanceMesh(): void {
             this._thinInstanceDataStorage.matrixBuffer = null;
             this._thinInstanceDataStorage.matrixBufferSize = buffer ? buffer.length : 32 * stride;
             this._thinInstanceDataStorage.matrixData = buffer;
-            this._thinInstanceDataStorage.matrixDataVersion++;
-            this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
+            this._thinInstanceDataStorage.pickingMutationVersion++;
+            if (!buffer || buffer.length < previousMatrixBufferSize) {
+                this._thinInstanceDataStorage.resetPickingCache();
+            } else {
+                // Detach the old buffers immediately, but reuse the sphere arrays for streaming replacements.
+                this._thinInstanceDataStorage.pickingMatrixRef = null;
+                this._thinInstanceDataStorage.pickingDataBufferRef = null;
+            }
             this._thinInstanceDataStorage.worldMatrices = null;
 
             if (buffer !== null) {
@@ -431,7 +441,7 @@ export function RegisterThinInstanceMesh(): void {
                 this._thinInstanceRecreateBuffer(kind);
             }
             this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData!, 0, instancesCount);
-            this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.pickingMutationVersion++;
             this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
         } else if (kind === "previousMatrix") {
             if (
@@ -461,7 +471,7 @@ export function RegisterThinInstanceMesh(): void {
 
     Mesh.prototype.thinInstancePartialBufferUpdate = function (kind: string, dataOrLength: Float32Array | number, offset: number): void {
         if (kind === "matrix") {
-            this._thinInstanceDataStorage.matrixDataVersion++;
+            this._thinInstanceDataStorage.pickingMutationVersion++;
             if (typeof dataOrLength === "number") {
                 this._thinInstanceDataStorage.markPickingMatrixRangeDirty(offset, offset + dataOrLength);
             } else {
@@ -780,7 +790,7 @@ export function RegisterThinInstanceMesh(): void {
                 this._thinInstanceDataStorage.matrixBuffer?.dispose();
                 this._thinInstanceDataStorage.matrixBuffer = this._thinInstanceCreateMatrixBuffer("world", data, false);
                 this._thinInstanceDataStorage.matrixData = data;
-                this._thinInstanceDataStorage.matrixDataVersion++;
+                this._thinInstanceDataStorage.pickingMutationVersion++;
                 this._thinInstanceDataStorage.matrixBufferSize = newSize;
                 if (this._scene.needsPreviousWorldMatrices && !this._thinInstanceDataStorage.previousMatrixData) {
                     this._thinInstanceDataStorage.previousMatrixBuffer?.dispose();

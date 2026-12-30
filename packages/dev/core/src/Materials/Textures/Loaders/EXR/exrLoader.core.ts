@@ -92,6 +92,16 @@ enum LineOrders {
 }
 
 /**
+ * Gets the size of a value in the file
+ * @param pixelType defines the pixel type of the channel
+ * @returns the number of bytes
+ * @internal
+ */
+export function GetBytesPerValue(pixelType: number): number {
+    return pixelType === 1 ? INT16_SIZE : FLOAT32_SIZE; // HALF has 2 bytes, UINT and FLOAT have 4
+}
+
+/**
  * Interface used to define the cursor position in the data
  */
 // eslint-disable-next-line @typescript-eslint/naming-convention

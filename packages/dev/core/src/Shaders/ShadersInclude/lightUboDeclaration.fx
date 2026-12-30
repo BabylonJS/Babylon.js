@@ -24,6 +24,7 @@
 		vec2 depthValues;
 	} light{X};
 #ifdef IESLIGHTTEXTURE{X}
+	uniform mat4 iesLightMatrix{X};
 	uniform sampler2D iesLightTexture{X};
 #endif
 #ifdef RECTAREALIGHTEMISSIONTEXTURE{X}

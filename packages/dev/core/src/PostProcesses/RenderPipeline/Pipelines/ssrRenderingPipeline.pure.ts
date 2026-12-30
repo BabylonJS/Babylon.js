@@ -686,11 +686,12 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
      * @param disableGeometryBufferRenderer if the geometry buffer renderer should be disabled
      */
     public override dispose(disableGeometryBufferRenderer: boolean = false): void {
-        this._disposeDepthRenderer();
         const camera = this._cameras[0];
         this._detachCameras(this._cameras.slice());
         this._ssrPostProcess?.dispose(camera);
         this._ssrPostProcess = null;
+        // Once the post-process is cleared, an observer of this disposal cannot build the pipeline again
+        this._disposeDepthRenderer();
         this._disposeBlurPostProcesses(camera);
 
         if (disableGeometryBufferRenderer) {
@@ -752,6 +753,11 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         const engine = this._scene.getEngine();
 
         this._disposeDepthRenderer();
+        if (!this._ssrPostProcess || this._depthRenderer || !this._isEnabled) {
+            // An observer of the disposal has disposed, built or disabled this pipeline
+            this._isDirty = !this._isEnabled;
+            return;
+        }
         if (this._cameras !== null) {
             const previousCamera = this._cameras[0];
             this._detachCameras(this._cameras.slice());
@@ -860,9 +866,13 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
                 }
             }
             this._depthRendererCamera = null;
-            this._depthRenderer.getDepthMap().dispose();
+            const depthRenderer = this._depthRenderer;
+            // Cleared first: disposing the depth renderer notifies observers, which can dispose this pipeline
+            this._depthRenderer = null;
+            depthRenderer.dispose();
+            // Not disposed by the depth renderer, which is not registered in the scene
+            depthRenderer.getDepthMap().dispose();
         }
-        this._depthRenderer = null;
     }
 
     private _disposeBlurPostProcesses(camera?: Camera): void {

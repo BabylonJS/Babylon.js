@@ -118,6 +118,32 @@ describe("SpotLight", () => {
             expect(await pollSceneIsReady(scene)).toBe(false);
         });
 
+        it("updates the material defines when the iesProfileTexture is set, cleared and set again", () => {
+            const light = new SpotLight("spot", Vector3.Zero(), new Vector3(0, -1, 0), 1, 1, scene);
+            const mesh = CreateBox("mesh", {}, scene);
+            const material = new StandardMaterial("mat", scene);
+            mesh.material = material;
+            const loadedTexture = () => {
+                const texture = new Texture(null, scene);
+                vi.spyOn(texture, "isReady").mockReturnValue(true);
+                vi.spyOn(texture, "isReadyOrNotBlocking").mockReturnValue(true);
+                return texture;
+            };
+            const iesDefine = () => {
+                scene.incrementRenderId();
+                material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+                return (mesh.subMeshes[0].materialDefines as unknown as Record<string, unknown>).IESLIGHTTEXTURE0;
+            };
+
+            expect(iesDefine()).toBe(false);
+            light.iesProfileTexture = loadedTexture();
+            expect(iesDefine()).toBe(true);
+            light.iesProfileTexture = null;
+            expect(iesDefine()).toBe(false);
+            light.iesProfileTexture = loadedTexture();
+            expect(iesDefine()).toBe(true);
+        });
+
         it("scene.isReady() must not return true while a SpotLight's iesProfileTexture is not ready", async () => {
             const light = createLitBoxScene();
 
