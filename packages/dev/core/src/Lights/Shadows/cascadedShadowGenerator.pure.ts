@@ -37,9 +37,18 @@ const ZeroVec = /*#__PURE__*/ Vector3.Zero();
 const Tmpv1 = /*#__PURE__*/ new Vector3();
 const Tmpv2 = /*#__PURE__*/ new Vector3();
 const TmpMatrix = /*#__PURE__*/ new Matrix();
-// the corners of an eye's frustum (near plane, then far plane), and their view depths
-const StereoFrustumCorners = /*#__PURE__*/ [0, 1, 2, 3, 4, 5, 6, 7].map(() => new Vector3());
+// the corners of the frustum of the camera, or of each eye of a stereo rig (near plane, then far plane), computed once for all the
+// cascades, and the view depths of an eye's corners
+const ViewFrustumsCorners: Vector3[][] = [];
 const StereoFrustumDepths = /*#__PURE__*/ new Array<number>(8);
+const InverseProjection = /*#__PURE__*/ new Matrix();
+const InverseView = /*#__PURE__*/ new Matrix();
+const ViewToSelectingView = /*#__PURE__*/ new Matrix();
+// an edge of a frustum in the view space of its eye, in homogeneous coordinates: its point on the near plane, its point on the
+// far plane, and the point all the edges run from (the eye, or a direction for an orthographic projection)
+const EdgeNear = [0, 0, 0, 0];
+const EdgeFar = [0, 0, 0, 0];
+const EdgeOrigin = [0, 0, 0, 0];
 // the pairs of corners of the 12 edges of a frustum
 const FrustumEdges = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7];
 
@@ -50,6 +59,49 @@ function AddPoint(points: Vector3[], index: number, point: Vector3): number {
     }
     points[index].copyFrom(point);
     return index + 1;
+}
+
+// The view depth of a point in world space
+function ViewDepth(point: Vector3, view: ArrayLike<number>, depthSign: number): number {
+    return depthSign * (point.x * view[2] + point.y * view[6] + point.z * view[10] + view[14]);
+}
+
+// Whether the eyes of a rig render in one multiview pass: their receivers then select their cascade with the left eye's view depth
+function IsMultiview(rig: Camera): boolean {
+    const output = rig.outputRenderTarget;
+    return !!output && output.getViewCount() > 1;
+}
+
+// Unprojects a point of clip space to the homogeneous view space of an eye
+function Unproject(x: number, y: number, z: number, inverseProjection: ArrayLike<number>, result: number[]): void {
+    for (let i = 0; i < 4; ++i) {
+        result[i] = x * inverseProjection[i] + y * inverseProjection[4 + i] + z * inverseProjection[8 + i] + inverseProjection[12 + i];
+    }
+}
+
+// The parameter t of the point EdgeNear + t * EdgeOrigin of an edge whose depth is `depth` in the view that `toView` transforms the
+// eye's view space to
+function EdgeParameterAtDepth(toView: ArrayLike<number>, depthSign: number, depth: number): number {
+    const nearZ = depthSign * (EdgeNear[0] * toView[2] + EdgeNear[1] * toView[6] + EdgeNear[2] * toView[10] + EdgeNear[3] * toView[14]);
+    const originZ = depthSign * (EdgeOrigin[0] * toView[2] + EdgeOrigin[1] * toView[6] + EdgeOrigin[2] * toView[10] + EdgeOrigin[3] * toView[14]);
+    return (depth * EdgeNear[3] - nearZ) / (originZ - depth * EdgeOrigin[3]);
+}
+
+// The depth, in the eye's own view, of the point EdgeNear + t * EdgeOrigin of an edge
+function EdgeDepth(t: number, depthSign: number): number {
+    return (depthSign * (EdgeNear[2] + t * EdgeOrigin[2])) / (EdgeNear[3] + t * EdgeOrigin[3]);
+}
+
+// Transforms the point EdgeNear + t * EdgeOrigin of an edge to world space
+function EdgePointToRef(t: number, inverseView: Matrix, result: Vector3): void {
+    const w = EdgeNear[3] + t * EdgeOrigin[3];
+    Vector3.TransformCoordinatesFromFloatsToRef(
+        (EdgeNear[0] + t * EdgeOrigin[0]) / w,
+        (EdgeNear[1] + t * EdgeOrigin[1]) / w,
+        (EdgeNear[2] + t * EdgeOrigin[2]) / w,
+        inverseView,
+        result
+    );
 }
 
 // The cascades a receiving shader can read (vPositionFromLight{X}_0 to _3): the size of the arrays in the cascades buffer
@@ -596,6 +648,8 @@ export class CascadedShadowGenerator extends ShadowGenerator {
 
         const useReverseDepthBuffer = scene.getEngine().useReverseDepthBuffer;
 
+        this._computeViewFrustumsInWorldSpace(camera);
+
         for (let cascadeIndex = 0; cascadeIndex < this._numCascades; ++cascadeIndex) {
             this._computeFrustumInWorldSpace(cascadeIndex);
             this._computeCascadeFrustum(cascadeIndex);
@@ -698,23 +752,26 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             return;
         }
 
-        const prevSplitDist = this._cascades[cascadeIndex].prevBreakDistance,
-            splitDist = this._cascades[cascadeIndex].breakDistance;
+        const far = this._viewSpaceFrustumsZ[cascadeIndex];
+        const near = far - this._frustumLengths[cascadeIndex];
+        const view = camera.getViewMatrix().m;
+        const depthSign = this._scene.useRightHandedSystem ? -1 : 1;
+        const frustum = ViewFrustumsCorners[0];
         const corners = this._frustumCornersWorldSpace[cascadeIndex];
 
-        this._computeViewFrustumInWorldSpace(camera, corners, 0);
         this._frustumCornerCounts[cascadeIndex] = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
 
-        // Get the corners of the current cascade slice of the view frustum
+        // Get the corners of the current cascade slice of the view frustum: where the edges from the near plane to the far plane
+        // cross the depths of the breaks, whichever far plane the frustum was computed with
         for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
-            Tmpv1.copyFrom(corners[cornerIndex + 4]).subtractInPlace(corners[cornerIndex]);
-            Tmpv2.copyFrom(Tmpv1).scaleInPlace(prevSplitDist); // near corner ray
-            Tmpv1.scaleInPlace(splitDist); // far corner ray
+            const nearCorner = frustum[cornerIndex],
+                farCorner = frustum[cornerIndex + 4];
+            const nearDepth = ViewDepth(nearCorner, view, depthSign),
+                range = ViewDepth(farCorner, view, depthSign) - nearDepth;
 
-            Tmpv1.addInPlace(corners[cornerIndex]);
-
-            corners[cornerIndex + 4].copyFrom(Tmpv1);
-            corners[cornerIndex].addInPlace(Tmpv2);
+            // the cascades have no depth when the last one ends at the near plane (setMinMaxDistance(0, 0), shadowMaxZ = minZ)
+            Vector3.LerpToRef(nearCorner, farCorner, range > 0 ? (near - nearDepth) / range : 0, corners[cornerIndex]);
+            Vector3.LerpToRef(nearCorner, farCorner, range > 0 ? (far - nearDepth) / range : 0, corners[cornerIndex + 4]);
         }
     }
 
@@ -724,23 +781,21 @@ export class CascadedShadowGenerator extends ShadowGenerator {
     // eye's clip range, so that it holds what the receivers select whatever the clip range and the direction of each eye.
     private _computeStereoFrustumSlicesInWorldSpace(rig: Camera, cascadeIndex: number): void {
         const eyes = rig._rigCameras;
-        const output = rig.outputRenderTarget;
-        const multiview = !!output && output.getViewCount() > 1;
+        const multiview = IsMultiview(rig);
         const far = this._viewSpaceFrustumsZ[cascadeIndex];
         const near = far - this._frustumLengths[cascadeIndex];
         const depthSign = this._scene.useRightHandedSystem ? -1 : 1;
         const corners = this._frustumCornersWorldSpace[cascadeIndex];
-        const frustum = StereoFrustumCorners;
         const depths = StereoFrustumDepths;
         let count = 0;
 
         for (let eyeIndex = 0; eyeIndex < eyes.length; ++eyeIndex) {
             const eye = eyes[eyeIndex];
-            this._computeViewFrustumInWorldSpace(eye, frustum, 0);
+            const frustum = ViewFrustumsCorners[eyeIndex];
             const view = (multiview ? eyes[0] : eye).getViewMatrix().m;
             for (let cornerIndex = 0; cornerIndex < frustum.length; ++cornerIndex) {
                 const corner = frustum[cornerIndex];
-                depths[cornerIndex] = depthSign * (corner.x * view[2] + corner.y * view[6] + corner.z * view[10] + view[14]);
+                depths[cornerIndex] = ViewDepth(corner, view, depthSign);
                 if (depths[cornerIndex] >= near && depths[cornerIndex] <= far) {
                     count = AddPoint(corners, count, corner);
                 }
@@ -762,34 +817,58 @@ export class CascadedShadowGenerator extends ShadowGenerator {
         this._frustumCornerCounts[cascadeIndex] = count;
     }
 
-    // Get the 8 corners of the view frustum of a camera in world space: the near plane's, then the far plane's, in the same order
-    private _computeViewFrustumInWorldSpace(camera: Camera, corners: Vector3[], firstCorner: number): void {
-        const isNDCHalfZRange = this._scene.getEngine().isNDCHalfZRange;
+    // Get the corners of the frustum of the camera, or of each eye of a stereo rig, once for all the cascades
+    private _computeViewFrustumsInWorldSpace(camera: Camera): void {
+        const rig = camera.rigParent ?? camera;
+        const eyes = rig._rigCameras;
+        const count = eyes.length > 1 ? eyes.length : 1;
+        const multiview = count > 1 && IsMultiview(rig);
+        for (let eyeIndex = 0; eyeIndex < count; ++eyeIndex) {
+            const eye = count > 1 ? eyes[eyeIndex] : camera;
+            ViewFrustumsCorners[eyeIndex] ??= [0, 1, 2, 3, 4, 5, 6, 7].map(() => new Vector3());
+            this._computeViewFrustumInWorldSpace(eye, ViewFrustumsCorners[eyeIndex], (multiview ? eyes[0] : eye).getViewMatrix());
+        }
+    }
 
-        camera.getViewMatrix(); // make sure the transformation matrix we get when calling 'getTransformationMatrix()' is calculated with an up to date view matrix
+    // Get the 8 corners of the view frustum of a camera in world space: the near plane's, then the far plane's, in the same order.
+    // The frustum ends where its edges reach the far end of the last cascade, at the view depth of the view its receivers select their
+    // cascade with, unless the camera's far plane is nearer. The far corners are found along the edges from the near corners: when the
+    // far plane is far beyond the cascades, or infinite, unprojecting it loses their precision. The camera is left untouched.
+    private _computeViewFrustumInWorldSpace(camera: Camera, corners: Vector3[], selectingView: Matrix): void {
+        const engine = this._scene.getEngine();
+        const depthSign = this._scene.useRightHandedSystem ? -1 : 1;
+        const nearNdcZ = engine.useReverseDepthBuffer ? 1 : engine.isNDCHalfZRange ? 0 : -1;
+        const farNdcZ = engine.useReverseDepthBuffer ? (engine.isNDCHalfZRange ? 0 : -1) : 1;
+        const cascadesMaxZ = this._viewSpaceFrustumsZ[this._numCascades - 1];
 
-        const cameraInfiniteFarPlane = camera.maxZ === 0;
-        const saveCameraMaxZ = camera.maxZ;
+        // the projection the camera renders with, as is: reading it must not recompute it (and drop an offset such as a jitter)
+        camera._projectionMatrix.invertToRef(InverseProjection);
+        camera.getViewMatrix().invertToRef(InverseView);
+        InverseView.multiplyToRef(selectingView, ViewToSelectingView);
 
-        if (cameraInfiniteFarPlane) {
-            camera.maxZ = this._shadowMaxZ;
-            camera.getProjectionMatrix(true);
+        const inverseProjection = InverseProjection.m;
+        for (let i = 0; i < 4; ++i) {
+            EdgeOrigin[i] = inverseProjection[8 + i]; // the direction (0, 0, 1, 0) of clip space
         }
 
-        const invViewProj = Matrix.Invert(camera.getTransformationMatrix());
+        for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
+            const ndc = CascadedShadowGenerator._FrustumCornersNdcSpace[cornerIndex];
+            Unproject(ndc.x, ndc.y, nearNdcZ, inverseProjection, EdgeNear);
+            Unproject(ndc.x, ndc.y, farNdcZ, inverseProjection, EdgeFar);
+            const nearDepth = (depthSign * EdgeNear[2]) / EdgeNear[3];
+            // an infinite far plane, or one too far to unproject, does not end the edge
+            const farPlaneDepth = (depthSign * EdgeFar[2]) / EdgeFar[3];
+            const farDepth = isFinite(farPlaneDepth) && farPlaneDepth > nearDepth ? farPlaneDepth : Infinity;
 
-        if (cameraInfiniteFarPlane) {
-            camera.maxZ = saveCameraMaxZ;
-            camera.getProjectionMatrix(true);
-        }
-
-        const cornerIndexOffset = this._scene.getEngine().useReverseDepthBuffer ? 4 : 0;
-        for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length; ++cornerIndex) {
-            Tmpv1.copyFrom(CascadedShadowGenerator._FrustumCornersNdcSpace[(cornerIndex + cornerIndexOffset) % CascadedShadowGenerator._FrustumCornersNdcSpace.length]);
-            if (isNDCHalfZRange && Tmpv1.z === -1) {
-                Tmpv1.z = 0;
+            let t = EdgeParameterAtDepth(ViewToSelectingView.m, depthSign, cascadesMaxZ);
+            const depth = EdgeDepth(t, depthSign);
+            if (!(depth >= nearDepth && depth <= farDepth)) {
+                // the edge doesn't reach the end of the last cascade before the far plane, or ever
+                t = EdgeParameterAtDepth(Matrix.IdentityReadOnly.m, depthSign, farDepth < Infinity ? farDepth : cascadesMaxZ);
             }
-            Vector3.TransformCoordinatesToRef(Tmpv1, invViewProj, corners[firstCorner + cornerIndex]);
+
+            EdgePointToRef(0, InverseView, corners[cornerIndex]);
+            EdgePointToRef(t, InverseView, corners[cornerIndex + 4]);
         }
     }
 

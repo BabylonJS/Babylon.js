@@ -403,17 +403,9 @@ describe("Stereo rendering", () => {
         });
 
         // Points of each eye's frustum, as a receiver selects its cascade: with the view depth of the eye it renders for, or with
-        // multiview with the left eye's for both eyes (the view matrix of the multiview scene UBO)
-        it.each([
-            ["multiview", true],
-            ["per eye", false],
-        ])("holds what each receiver selects, whatever the clip range and direction of each eye (%s)", (_name, multiview) => {
-            const rig = CreateRig(scene, multiview, [
-                { near: 0.1, far: 100, yaw: -0.15 },
-                { near: 0.3, far: 60, yaw: 0.2 },
-            ]);
-            const shadows = CreateShadows();
-            const cascades = ComputeCascades(shadows, multiview ? rig.parent : rig.left);
+        // multiview with the left eye's for both eyes (the view matrix of the multiview scene UBO). `reach` is the part of each eye's
+        // clip range sampled. Returns the number of points checked.
+        function CheckReceivers(rig: IRig, multiview: boolean, shadows: CascadedShadowGenerator, cascades: Matrix[], reach: number): number {
             const breaks: number[] = (shadows as any)._viewSpaceFrustumsZ;
             const lengths: number[] = (shadows as any)._frustumLengths;
             const depthOf = (point: Vector3, camera: Camera) => Vector3.TransformCoordinates(point, camera.getViewMatrix()).z;
@@ -426,8 +418,8 @@ describe("Stereo rendering", () => {
                     for (const y of [-1, 0, 1]) {
                         const nearPoint = Vector3.TransformCoordinates(new Vector3(x, y, -1), inverse);
                         const farPoint = Vector3.TransformCoordinates(new Vector3(x, y, 1), inverse);
-                        for (let step = 0; step <= 200; step++) {
-                            const point = Vector3.Lerp(nearPoint, farPoint, (step / 200) * 0.25);
+                        for (let step = 0; step <= 1000; step++) {
+                            const point = Vector3.Lerp(nearPoint, farPoint, (step / 1000) * reach);
                             const depth = depthOf(point, selecting);
                             const cascade = breaks.findIndex((end, index) => depth >= end - lengths[index] && depth <= end);
                             if (cascade < 0) {
@@ -441,7 +433,42 @@ describe("Stereo rendering", () => {
                     }
                 }
             }
-            expect(checked).toBeGreaterThan(1000);
+            return checked;
+        }
+
+        it.each([
+            ["multiview", true],
+            ["per eye", false],
+        ])("holds what each receiver selects, whatever the clip range and direction of each eye (%s)", (_name, multiview) => {
+            const rig = CreateRig(scene, multiview, [
+                { near: 0.1, far: 100, yaw: -0.15 },
+                { near: 0.3, far: 60, yaw: 0.2 },
+            ]);
+            const shadows = CreateShadows();
+            const cascades = ComputeCascades(shadows, multiview ? rig.parent : rig.left);
+
+            expect(CheckReceivers(rig, multiview, shadows, cascades, 0.25)).toBeGreaterThan(1000);
+        });
+
+        // The eyes compute their projections from their field of view and clip range, and are sampled up to their far planes: the
+        // right eye's frustum must reach as far as the left eye's view depth selects the last cascade, not just its own view depth
+        it.each([
+            ["multiview", true],
+            ["per eye", false],
+        ])("holds what each receiver selects with projections the eyes compute (%s)", (_name, multiview) => {
+            const rig = CreateRig(scene, multiview, [
+                { near: 0.1, far: 100, yaw: -0.15 },
+                { near: 0.3, far: 60, yaw: 0.2 },
+            ]);
+            for (const camera of [rig.parent, rig.left, rig.right]) {
+                camera.unfreezeProjectionMatrix();
+                camera.fov = Math.PI / 2;
+                camera.getProjectionMatrix(true);
+            }
+            const shadows = CreateShadows();
+            const cascades = ComputeCascades(shadows, multiview ? rig.parent : rig.left);
+
+            expect(CheckReceivers(rig, multiview, shadows, cascades, 1)).toBeGreaterThan(1000);
         });
 
         it("gives both eyes the same cascades, whichever camera of the rig renders", () => {
