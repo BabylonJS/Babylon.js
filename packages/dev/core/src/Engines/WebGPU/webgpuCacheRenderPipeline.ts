@@ -86,6 +86,8 @@ function Float32ToUint32(value: number): number {
 
 // VertexBuffer.hashCode uses at most bit 23 for WebGPU's maximum 2048-byte stride.
 const vertexBufferLayoutContinuation = 1 << 26;
+// The layout of the empty vertex buffer has no stride, which no other vertex buffer with the same hash code has.
+const emptyVertexBufferLayout = 1 << 24;
 // Secondary MRT blend words sit above bit 27 so they remain 30-bit Smis without colliding with vertex attribute or negative offset words.
 const secondaryMrtBlendMarker = 1 << 28;
 
@@ -1177,7 +1179,11 @@ export abstract class WebGPUCacheRenderPipeline {
                 currentGPUBuffer = vertexBuffer._validOffsetRange ? buffer : null;
             }
 
-            const vid = vertexBuffer.hashCode + (location << 7) + (canMergeWithCurrentBuffer ? vertexBufferLayoutContinuation : 0);
+            const vid =
+                vertexBuffer.hashCode +
+                (location << 7) +
+                (canMergeWithCurrentBuffer ? vertexBufferLayoutContinuation : 0) +
+                (vertexBuffer === this._emptyVertexBuffer ? emptyVertexBufferLayout : 0);
             const descriptorOffset = vertexBuffer._validOffsetRange ? vertexBuffer.effectiveByteOffset : 0;
 
             this._isDirty = this._isDirty || this._states[newNumStates] !== vid;
@@ -1395,7 +1401,8 @@ export abstract class WebGPUCacheRenderPipeline {
             const invalidOffsetRange = !vertexBuffer._validOffsetRange;
             if (!_CanMergeVertexBuffer(currentGPUBuffer, buffer, vertexBuffer)) {
                 const vertexBufferDescriptor: GPUVertexBufferLayout = {
-                    arrayStride: vertexBuffer.effectiveByteStride,
+                    // The empty vertex buffer has a single element, so all the vertices must read this one: a browser may skip a draw call that reads out of the bounds of a vertex buffer
+                    arrayStride: vertexBuffer === this._emptyVertexBuffer ? 0 : vertexBuffer.effectiveByteStride,
                     stepMode: vertexBuffer.getIsInstanced() ? WebGPUConstants.VertexStepMode.Instance : WebGPUConstants.VertexStepMode.Vertex,
                     attributes: [],
                 };
