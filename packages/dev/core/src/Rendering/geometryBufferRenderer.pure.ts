@@ -33,6 +33,7 @@ import {
     PushAttributesForInstances,
     PrepareDefinesForIBL,
     PrepareUniformsAndSamplersForIBL,
+    IsTwoChannelTexture,
 } from "../Materials/materialHelper.functions";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type OpenPBRMaterial } from "../Materials/PBR/openpbrMaterial.pure";
@@ -986,6 +987,11 @@ export class GeometryBufferRenderer {
                 const texture = material.bumpTexture || material.normalTexture || material.geometryNormalTexture;
                 defines.push("#define BUMP");
                 defines.push(`#define BUMP_UV${texture.coordinatesIndex + 1}`);
+                // A two-channel normal map stores X and Y: the shader rebuilds Z, as the material does. An object space normal has no
+                // sign to rebuild Z from.
+                if (IsTwoChannelTexture(texture) && !material.useObjectSpaceNormalMap) {
+                    defines.push("#define BUMP_TWOCHANNEL");
+                }
                 needUv = true;
             }
 
@@ -1647,9 +1653,8 @@ export class GeometryBufferRenderer {
         const [textureTypes, textureFormats, samplingModes] = this._getColorTextureSettings(textureTypesAndFormat);
         const dimensions = this._getRenderTargetDimensions();
 
-        this._normalsAreUnsigned =
-            textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV ||
-            textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+        const normalType = textureTypes[this._normalIndex];
+        this._normalsAreUnsigned = normalType === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV || normalType === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
 
         this._multiRenderTarget = new MultiRenderTarget(
             "gBuffer",

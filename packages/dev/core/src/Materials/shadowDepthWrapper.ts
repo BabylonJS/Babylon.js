@@ -719,6 +719,12 @@ export class ShadowDepthWrapper {
                 normalBiasRemappedVariables = [...(normalBiasRemappedVariables ?? []), "vNormalW", "vertexOutputs.vNormalW"];
             }
 
+            // A WGSL function can't be declared twice and the shader of the material can have its own dither functions, with the usual
+            // names: the ones injected here take the suffix of the shadow map names
+            const ditherRenaming = ["bayerDither", "bayerDitherSM"];
+            const softTransparentShadowRemappedVariables =
+                origEffect.shaderLanguage === ShaderLanguage.WGSL ? [...ditherRenaming, ...(this._options?.remappedVariables ?? [])] : this._options?.remappedVariables;
+
             // Declare the shadow map includes
             const vertexNormalBiasCode = normalBiasRemappedVariables
                     ? `#include<shadowMapVertexNormalBias>(${normalBiasRemappedVariables.join(",")})`
@@ -727,12 +733,16 @@ export class ShadowDepthWrapper {
                     this._options && this._options.remappedVariables
                         ? `#include<shadowMapVertexMetric>(${this._options.remappedVariables.join(",")})`
                         : `#include<shadowMapVertexMetric>`,
-                fragmentSoftTransparentShadow =
-                    this._options && this._options.remappedVariables
-                        ? `#include<shadowMapFragmentSoftTransparentShadow>(${this._options.remappedVariables.join(",")})`
-                        : `#include<shadowMapFragmentSoftTransparentShadow>`,
+                fragmentSoftTransparentShadow = softTransparentShadowRemappedVariables
+                    ? `#include<shadowMapFragmentSoftTransparentShadow>(${softTransparentShadowRemappedVariables.join(",")})`
+                    : `#include<shadowMapFragmentSoftTransparentShadow>`,
                 fragmentBlockCode = `#include<shadowMapFragment>`,
-                vertexExtraDeclartion = `#include<shadowMapVertexExtraDeclaration>`;
+                vertexExtraDeclartion = `#include<shadowMapVertexExtraDeclaration>`,
+                // The dither functions with their new names, instead of the ones that the declarations include
+                fragmentExtraDeclaration = `#if SM_SOFTTRANSPARENTSHADOW == 1
+#include<bayerDitherFunctions>(${ditherRenaming.join(",")})
+#endif
+#include<shadowMapFragmentExtraDeclaration>(#include<bayerDitherFunctions>,)`;
 
             // vertex code
             if (origEffect.shaderLanguage === ShaderLanguage.GLSL) {
@@ -762,7 +772,12 @@ export class ShadowDepthWrapper {
                 fragmentCode = fragmentCode.replace(/#define SHADOWDEPTH_SOFTTRANSPARENTSHADOW|#define CUSTOM_FRAGMENT_BEFORE_FOG/g, fragmentSoftTransparentShadow);
             }
 
-            fragmentCode = fragmentCode.replace(/void\s+?main/g, Effect.IncludesShadersStore["shadowMapFragmentExtraDeclaration"] + "\nvoid main");
+            if (origEffect.shaderLanguage === ShaderLanguage.GLSL) {
+                fragmentCode = fragmentCode.replace(/void\s+?main/g, Effect.IncludesShadersStore["shadowMapFragmentExtraDeclaration"] + "\nvoid main");
+            } else {
+                // At the start: the text of the entry point can also be in a comment of an include or of a plugin
+                fragmentCode = `${fragmentExtraDeclaration}\n${fragmentCode}`;
+            }
 
             if (hasLocationForFragment) {
                 fragmentCode = fragmentCode.replace(/#define SHADOWDEPTH_FRAGMENT/g, fragmentBlockCode);

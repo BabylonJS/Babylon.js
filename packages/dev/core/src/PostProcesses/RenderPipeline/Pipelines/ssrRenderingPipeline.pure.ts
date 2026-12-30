@@ -778,7 +778,7 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         }
         this._reset();
 
-        this._thinSSRRenderingPipeline.normalsAreInWorldSpace = !!(this._geometryBufferRenderer?.generateNormalsInWorldSpace ?? this._prePassRenderer?.generateNormalsInWorldSpace);
+        this._syncNormals();
 
         if (this.enableAutomaticThicknessComputation) {
             const camera = this._cameras?.[0];
@@ -848,6 +848,13 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         }
     }
 
+    // Copies the space and the encoding of the normals to the effects: the renderer in use can change them after the pipeline was built
+    private _syncNormals(): void {
+        const geometryBufferRenderer = this._geometryBufferRenderer;
+        this._thinSSRRenderingPipeline.normalsAreInWorldSpace = !!(geometryBufferRenderer ?? this._prePassRenderer)?.generateNormalsInWorldSpace;
+        this._thinSSRRenderingPipeline.normalsAreUnsigned = !!geometryBufferRenderer?.normalsAreUnsigned;
+    }
+
     private _resizeDepthRenderer() {
         if (!this._depthRenderer) {
             return;
@@ -902,6 +909,9 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
             textureType: this._textureType,
             effectWrapper: this._thinSSRRenderingPipeline._ssrPostProcess,
         });
+
+        // The post process is activated before it is applied: onApply would be too late, the effect is bound by then
+        this._ssrPostProcess.onActivateObservable.add(() => this._syncNormals());
 
         this._ssrPostProcess.onApply = (effect: Effect) => {
             // the matrices of the reflections (and of the fresnel of the blur combiner, which runs next in the same view) are the ones of the rendered view
@@ -1028,7 +1038,8 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
                 const roughnessIndex = geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.REFLECTIVITY_TEXTURE_TYPE);
                 effect.setTexture("reflectivitySampler", geometryBufferRenderer.getGBuffer().textures[roughnessIndex]);
                 if (this.useFresnel) {
-                    effect.setTexture("normalSampler", geometryBufferRenderer.getGBuffer().textures[1]);
+                    const normalIndex = geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.NORMAL_TEXTURE_TYPE);
+                    effect.setTexture("normalSampler", geometryBufferRenderer.getGBuffer().textures[normalIndex]);
                     if (this._useScreenspaceDepth) {
                         const depthIndex = geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
                         effect.setTexture("depthSampler", geometryBufferRenderer.getGBuffer().textures[depthIndex]);

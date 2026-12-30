@@ -913,6 +913,10 @@ export const BlockRegistry: Record<string, IBlockTypeInfo> = {
             { name: "dependencies", type: "AutoDetect", isOptional: true },
         ],
         outputs: [{ name: "output", type: "BasedOnInput" }],
+        properties: {
+            outlineMethod:
+                "number – how the outline is found around the selection: Tridirectional=0, Octadirectional=1, Antialiased=2 (smooth outline of exact width; its selection mask is single-sample and two-channel) (default: Tridirectional=0)",
+        },
     },
 
     // ═══════════════════════════════════════════════════════════════════════

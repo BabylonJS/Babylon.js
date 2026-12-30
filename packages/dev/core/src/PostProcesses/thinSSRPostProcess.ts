@@ -52,7 +52,20 @@ export class ThinSSRPostProcess extends EffectWrapper {
         }
     }
 
-    public isSSRSupported = true;
+    private _isSSRSupported = true;
+
+    public get isSSRSupported() {
+        return this._isSSRSupported;
+    }
+
+    public set isSSRSupported(supported: boolean) {
+        if (this._isSSRSupported === supported) {
+            return;
+        }
+
+        this._isSSRSupported = supported;
+        this._updateEffectDefines();
+    }
 
     public maxDistance = 1000.0;
 
@@ -459,7 +472,7 @@ export class ThinSSRPostProcess extends EffectWrapper {
     private _updateEffectDefines() {
         const defines: string[] = [];
 
-        if (this.isSSRSupported) {
+        if (this._isSSRSupported) {
             defines.push("#define SSR_SUPPORTED");
         }
         if (this._enableSmoothReflections) {

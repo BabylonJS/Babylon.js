@@ -19,7 +19,7 @@ const LevelColors: RGBA[] = [
 ];
 
 const VK_FORMAT_R16G16B16A16_SFLOAT = 97;
-const VK_FORMAT_BC5_UNORM_BLOCK = 141;
+export const VK_FORMAT_BC5_UNORM_BLOCK = 141;
 const VK_FORMAT_BC7_UNORM_BLOCK = 145;
 
 /**
@@ -29,7 +29,7 @@ const VK_FORMAT_BC7_UNORM_BLOCK = 145;
  * @param levels the bytes of each level, first level first
  * @returns the KTX2 file
  */
-function createKtx2(vkFormat: number, size: number, levels: Uint8Array[]): Buffer {
+export function createKtx2(vkFormat: number, size: number, levels: Uint8Array[]): Buffer {
     const indexEnd = 80 + levels.length * 24;
     const data = Buffer.alloc(indexEnd + levels.reduce((total, level) => total + level.byteLength, 0));
     Buffer.from([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]).copy(data);
@@ -72,7 +72,7 @@ function bc7Block(color: RGBA): Uint8Array {
  * @param color the color of every texel of the block: its red and green channels are stored
  * @returns a BC5 block whose red and green endpoints are the channels, and whose indices are all 0
  */
-function bc5Block(color: RGBA): Uint8Array {
+export function bc5Block(color: RGBA): Uint8Array {
     return Uint8Array.from([color[0], color[0], 0, 0, 0, 0, 0, 0, color[1], color[1], 0, 0, 0, 0, 0, 0]);
 }
 

@@ -3234,9 +3234,11 @@ export class ThinNativeEngine extends ThinEngine {
                 loader.loadData(
                     data,
                     texture,
-                    (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean) => {
+                    (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean, loadError?: any) => {
                         if (loadFailed) {
-                            onInternalError("TextureLoader failed to load data");
+                            // the reason the loader gives, if any, an error or a message
+                            const reason = typeof loadError === "string" ? loadError : loadError?.message;
+                            onInternalError("TextureLoader failed to load data" + (reason ? `: ${reason}` : ""), loadError);
                             return;
                         }
 
@@ -3373,7 +3375,7 @@ export class ThinNativeEngine extends ThinEngine {
                         undefined,
                         true,
                         (request?: IWebRequest, exception?: any) => {
-                            onInternalError("Unable to load " + (request ? request.responseURL : url, exception));
+                            onInternalError("Unable to load " + (request ? request.responseURL : url), exception);
                         }
                     );
                 }

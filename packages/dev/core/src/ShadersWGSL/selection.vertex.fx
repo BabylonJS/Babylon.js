@@ -1,6 +1,6 @@
 // Attributes
 attribute position: vec3f;
-#ifdef INSTANCES
+#if defined(INSTANCES) && !defined(THIN_INSTANCES)
 attribute instanceSelectionId: f32;
 #endif
 
@@ -22,8 +22,16 @@ uniform view: mat4x4f;
 uniform depthValues: vec2f;
 #endif
 
+#if defined(OUTLINELAYER_COLORS) && (!defined(INSTANCES) || defined(THIN_INSTANCES))
+uniform selectionId: f32;
+#endif
+
 // Output
-#ifdef INSTANCES
+#ifdef OUTLINELAYER_COLORS
+// The selection number and the color index, split from the selection id here, as in the GLSL shader
+flat varying vSelectionNumber: f32;
+flat varying vSelectionColorIndex: f32;
+#elif defined(INSTANCES) && !defined(THIN_INSTANCES)
 flat varying vSelectionId: f32;
 #endif
 
@@ -85,7 +93,17 @@ fn main(input: VertexInputs) -> FragmentInputs {
         #endif
     #endif
 
-#ifdef INSTANCES
+#ifdef OUTLINELAYER_COLORS
+    // selectionId = (selectionNumber - 1) * OUTLINELAYER_MAX_COLORS + colorIndex + 1
+#if defined(INSTANCES) && !defined(THIN_INSTANCES)
+    let selectionIdWithColor: f32 = vertexInputs.instanceSelectionId;
+#else
+    let selectionIdWithColor: f32 = uniforms.selectionId;
+#endif
+    let selectionNumber: f32 = floor((selectionIdWithColor - 0.5) / f32(OUTLINELAYER_MAX_COLORS)) + 1.0;
+    vertexOutputs.vSelectionNumber = selectionNumber;
+    vertexOutputs.vSelectionColorIndex = selectionIdWithColor - 1.0 - (selectionNumber - 1.0) * f32(OUTLINELAYER_MAX_COLORS);
+#elif defined(INSTANCES) && !defined(THIN_INSTANCES)
     vertexOutputs.vSelectionId = vertexInputs.instanceSelectionId;
 #endif
 

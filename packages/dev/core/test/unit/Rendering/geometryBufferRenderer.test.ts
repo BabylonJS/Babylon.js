@@ -88,6 +88,53 @@ describe("GeometryBufferRenderer color outputs", () => {
         }
     });
 
+    it("rebuilds the Z of a two-channel normal map in tangent space, as the material does, and follows the texture swapped", async () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            const mesh = CreateBox("box", {}, scene);
+            const material = new StandardMaterial("material", scene);
+            mesh.material = material;
+            const textureOf = (format: number) => {
+                const texture = new BaseTexture(scene);
+                const internalTexture = new InternalTexture(engine, InternalTextureSource.Raw);
+                internalTexture.format = format;
+                internalTexture.isReady = true;
+                texture._texture = internalTexture;
+                return texture;
+            };
+            const rgba = textureOf(Constants.TEXTUREFORMAT_RGBA);
+            const sequence: [BaseTexture, boolean][] = [
+                [rgba, false],
+                [textureOf(Constants.TEXTUREFORMAT_RG), true],
+                [rgba, false],
+                [textureOf(Constants.TEXTUREFORMAT_COMPRESSED_RED_GREEN_RGTC2), true],
+            ];
+            const twoChannelDefined = async () => {
+                await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
+                const defines = mesh.subMeshes[0].effect!.defines.split("\n");
+                expect(defines).toContain("#define BUMP");
+                return defines.includes("#define BUMP_TWOCHANNEL");
+            };
+            for (const [texture, twoChannel] of sequence) {
+                material.bumpTexture = texture;
+                expect(await twoChannelDefined()).toBe(twoChannel);
+            }
+            // An object space normal has no sign to rebuild Z from.
+            material.bumpTexture = textureOf(Constants.TEXTUREFORMAT_RG);
+            material.useObjectSpaceNormalMap = true;
+            expect(await twoChannelDefined()).toBe(false);
+            material.useObjectSpaceNormalMap = false;
+            expect(await twoChannelDefined()).toBe(true);
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
     const restoreLostContext = (target: MultiRenderTarget) => {
         target.renderTarget!._rebuild();
         target._rebuild(true);
