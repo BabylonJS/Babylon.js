@@ -187,6 +187,23 @@ describe("WebGPUCacheRenderPipeline", () => {
             expect(device.createRenderPipeline).toHaveBeenCalledTimes(2);
         });
 
+        it("should make all the vertices read the single element of the empty vertex buffer when an attribute is missing", () => {
+            effect = createMockEffect(1, ["position", "size"]);
+            const position = createMockVertexBuffer({});
+            const getVertexBufferLayouts = () => vi.mocked(device.createRenderPipeline).mock.lastCall![0].vertex.buffers;
+
+            cache.setBuffers({ position }, null, null);
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            expect(getVertexBufferLayouts()).toEqual([expect.objectContaining({ arrayStride: 12 }), expect.objectContaining({ arrayStride: 0 })]);
+
+            // Same format and stride as the empty vertex buffer
+            cache.setBuffers({ position, size: createMockVertexBuffer({}) }, null, null);
+            cache.getRenderPipeline(Constants.MATERIAL_TriangleFillMode, effect, 1, 0);
+
+            expect(getVertexBufferLayouts()).toEqual([expect.objectContaining({ arrayStride: 12 }), expect.objectContaining({ arrayStride: 12 })]);
+        });
+
         it("should reuse a pipeline when only the underlying vertex buffer changes", () => {
             effect = createMockEffect(1, ["position", "normal"]);
             const firstBuffer = {};
