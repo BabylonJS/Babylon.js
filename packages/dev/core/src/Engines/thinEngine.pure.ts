@@ -4122,8 +4122,9 @@ export class ThinEngine extends AbstractEngine {
      */
     public override _onEffectCompiled(effect: Effect): void {
         if (this._currentEffect === effect) {
-            // compiled again: its next use must bind the new program
-            this._currentEffect = null;
+            // compiled again: its previous program is deleted, and its draw can already be under way (the native engine compiles an effect again
+            // when it binds non-float vertex buffers)
+            this.bindSamplers(effect);
         }
     }
 

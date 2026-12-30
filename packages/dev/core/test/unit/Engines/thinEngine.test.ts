@@ -449,8 +449,9 @@ describe("ThinEngine", () => {
                 await vi.waitFor(() => expect(state.programs).toHaveLength(2));
                 state.programs[1].completed = true;
                 expect(effect.isReady()).toBe(true);
-                engine.enableEffect(effect);
 
+                expect(state.current).toBe(state.programs[1]);
+                engine.enableEffect(effect);
                 expect(state.current).toBe(state.programs[1]);
             } finally {
                 engine.dispose();
