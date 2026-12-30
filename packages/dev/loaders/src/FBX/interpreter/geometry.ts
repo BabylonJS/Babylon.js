@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/naming-convention, jsdoc/require-param, jsdoc/require-returns */
 import { type FBXNode, findChildByName, findChildrenByName, getPropertyValue, cleanFBXName, getNodeArray } from "../types/fbxTypes";
+import { EarClip, GetSignedArea2D, ProjectPolygonTo2D } from "../../polygonTriangulation";
 
 /** A named UV set */
 export interface FBXUVSet {
@@ -227,7 +228,7 @@ function triangulatePolygon(poly: Polygon, polyIndex: number, rawPositions: Floa
         return [{ vertices: [poly.startIndex, poly.startIndex + 1, poly.startIndex + 2], polyIndex }];
     }
 
-    const projected = projectPolygonTo2D(poly, rawPositions);
+    const projected = ProjectPolygonTo2D(poly.indices, rawPositions);
     if (!projected) {
         diagnostics.push({
             type: "degenerate-polygon",
@@ -237,7 +238,7 @@ function triangulatePolygon(poly: Polygon, polyIndex: number, rawPositions: Floa
         return fanTriangulate(poly, polyIndex);
     }
 
-    const polygonArea = signedArea2D(projected);
+    const polygonArea = GetSignedArea2D(projected);
     if (Math.abs(polygonArea) < 1e-12) {
         diagnostics.push({
             type: "degenerate-polygon",
@@ -248,7 +249,7 @@ function triangulatePolygon(poly: Polygon, polyIndex: number, rawPositions: Floa
     }
 
     const isCCW = polygonArea > 0;
-    const clipped = earClip(projected, isCCW, polygonArea);
+    const clipped = EarClip(projected, isCCW, polygonArea);
     if (!clipped) {
         diagnostics.push({
             type: "triangulation-fallback",
@@ -260,80 +261,6 @@ function triangulatePolygon(poly: Polygon, polyIndex: number, rawPositions: Floa
     return clipped.map(([a, b, c]) => ({ vertices: [poly.startIndex + a, poly.startIndex + b, poly.startIndex + c] as [number, number, number], polyIndex }));
 }
 
-/**
- * Ear clipping on a doubly linked vertex ring. Only reflex vertices can lie inside a candidate ear, so the
- * containment test walks the reflex vertices alone, and the scan resumes after the last clipped ear instead of
- * restarting, which keeps large n-gons (thousands of vertices) at roughly quadratic cost in the reflex count.
- * @returns triangles as local vertex indices, or null when no ear can be found (self-intersecting input)
- */
-function earClip(points: [number, number][], isCCW: boolean, polygonArea: number): [number, number, number][] | null {
-    const n = points.length;
-    const prev = new Int32Array(n);
-    const next = new Int32Array(n);
-    for (let i = 0; i < n; i++) {
-        prev[i] = (i + n - 1) % n;
-        next[i] = (i + 1) % n;
-    }
-    // Tolerances scale with the polygon so huge and tiny coordinates behave the same.
-    const eps = Math.abs(polygonArea) * 1e-12 + 1e-300;
-    const sign = isCCW ? 1 : -1;
-    const turn = (i: number): number => sign * cross2D(points[prev[i]], points[i], points[next[i]]);
-    const reflex = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-        reflex[i] = turn(i) < -eps ? 1 : 0;
-    }
-    const inside = (p: [number, number], a: [number, number], b: [number, number], c: [number, number]): boolean => {
-        // Inside or on the boundary of the (consistently oriented) triangle
-        return sign * cross2D(a, b, p) >= -eps && sign * cross2D(b, c, p) >= -eps && sign * cross2D(c, a, p) >= -eps;
-    };
-
-    const triangles: [number, number, number][] = [];
-    let remaining = n;
-    let i = 0;
-    let visitedSinceClip = 0;
-    while (remaining > 3) {
-        const a = prev[i];
-        const c = next[i];
-        let clip = false;
-        if (!reflex[i]) {
-            const t = turn(i);
-            if (t <= eps) {
-                // Collinear vertex: its ear is a zero-area sliver, kept so every n-gon still yields n - 2 triangles.
-                clip = true;
-                triangles.push([a, i, c]);
-            } else {
-                clip = true;
-                for (let j = next[c]; j !== a; j = next[j]) {
-                    if (reflex[j] && inside(points[j], points[a], points[i], points[c])) {
-                        clip = false;
-                        break;
-                    }
-                }
-                if (clip) {
-                    triangles.push([a, i, c]);
-                }
-            }
-        }
-        if (clip) {
-            next[a] = c;
-            prev[c] = a;
-            remaining--;
-            reflex[a] = turn(a) < -eps ? 1 : 0;
-            reflex[c] = turn(c) < -eps ? 1 : 0;
-            i = c;
-            visitedSinceClip = 0;
-            continue;
-        }
-        i = c;
-        if (++visitedSinceClip > remaining) {
-            return null;
-        }
-    }
-    const last = i;
-    triangles.push([prev[last], last, next[last]]);
-    return triangles;
-}
-
 function fanTriangulate(poly: Polygon, polyIndex: number): Triangle[] {
     const triangles: Triangle[] = [];
     for (let i = 1; i < poly.indices.length - 1; i++) {
@@ -343,64 +270,6 @@ function fanTriangulate(poly: Polygon, polyIndex: number): Triangle[] {
         });
     }
     return triangles;
-}
-
-function projectPolygonTo2D(poly: Polygon, rawPositions: Float64Array): [number, number][] | null {
-    const normal = computeNewellNormal(poly, rawPositions);
-    const ax = Math.abs(normal[0]);
-    const ay = Math.abs(normal[1]);
-    const az = Math.abs(normal[2]);
-    if (ax + ay + az < 1e-12) {
-        return null;
-    }
-
-    const dropAxis = ax > ay && ax > az ? 0 : ay > az ? 1 : 2;
-    return poly.indices.map((cp) => {
-        const x = rawPositions[cp * 3];
-        const y = rawPositions[cp * 3 + 1];
-        const z = rawPositions[cp * 3 + 2];
-        if (dropAxis === 0) {
-            return normal[0] >= 0 ? [y, z] : [z, y];
-        }
-        if (dropAxis === 1) {
-            return normal[1] >= 0 ? [z, x] : [x, z];
-        }
-        return normal[2] >= 0 ? [x, y] : [y, x];
-    });
-}
-
-function computeNewellNormal(poly: Polygon, rawPositions: Float64Array): [number, number, number] {
-    let nx = 0;
-    let ny = 0;
-    let nz = 0;
-    for (let i = 0; i < poly.indices.length; i++) {
-        const current = poly.indices[i] * 3;
-        const next = poly.indices[(i + 1) % poly.indices.length] * 3;
-        const x0 = rawPositions[current];
-        const y0 = rawPositions[current + 1];
-        const z0 = rawPositions[current + 2];
-        const x1 = rawPositions[next];
-        const y1 = rawPositions[next + 1];
-        const z1 = rawPositions[next + 2];
-        nx += (y0 - y1) * (z0 + z1);
-        ny += (z0 - z1) * (x0 + x1);
-        nz += (x0 - x1) * (y0 + y1);
-    }
-    return [nx, ny, nz];
-}
-
-function signedArea2D(points: [number, number][]): number {
-    let area = 0;
-    for (let i = 0; i < points.length; i++) {
-        const a = points[i];
-        const b = points[(i + 1) % points.length];
-        area += a[0] * b[1] - b[0] * a[1];
-    }
-    return area / 2;
-}
-
-function cross2D(a: [number, number], b: [number, number], c: [number, number]): number {
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 }
 
 /** Build a flat list of (polygonIndex, vertexInPolygon, controlPointIndex) for each polygon vertex */
