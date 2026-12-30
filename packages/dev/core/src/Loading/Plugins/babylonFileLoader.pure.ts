@@ -105,6 +105,23 @@ export const LoadDetailLevels = (scene: Scene, mesh: AbstractMesh) => {
     }
 };
 
+// Links the levels written by Mesh.serialize. Only the meshes created by the current load are given, so the other meshes of the scene are never changed.
+// It must run before LoadDetailLevels, which could give a LOD mesh of the file to another mesh that waits for the same id.
+const LinkSerializedLODLevels = (loadedMeshes: Map<any, Mesh>) => {
+    const meshesByUniqueId = new Map<number, Nullable<Mesh>>();
+    loadedMeshes.forEach((mesh, { uniqueId }) => {
+        // When files were merged by hand two meshes can have the same unique id, neither of them is used
+        meshesByUniqueId.set(uniqueId, meshesByUniqueId.has(uniqueId) ? null : mesh);
+    });
+
+    loadedMeshes.forEach((mesh, parsedMesh) => {
+        // LoadDetailLevels handles the meshes with lodMeshIds
+        if (parsedMesh.lodLevels && !parsedMesh.lodMeshIds) {
+            mesh._parseLODLevels(parsedMesh.lodLevels, meshesByUniqueId);
+        }
+    });
+};
+
 const FindParent = (parentId: any, parentInstanceIndex: any, scene: Scene) => {
     if (typeof parentId !== "number") {
         const parentEntry = scene.getLastEntryById(parentId);
@@ -428,11 +445,13 @@ export const LoadAssetContainer = (
         }
 
         // Meshes
+        const loadedMeshes = new Map<any, Mesh>();
         if (parsedData.meshes !== undefined && parsedData.meshes !== null) {
             for (index = 0, cache = parsedData.meshes.length; index < cache; index++) {
                 const parsedMesh = parsedData.meshes[index];
                 const mesh = <AbstractMesh>Mesh.Parse(parsedMesh, scene, rootUrl);
                 TempIndexContainer[parsedMesh.uniqueId] = mesh;
+                loadedMeshes.set(parsedMesh, mesh as Mesh);
                 container.meshes.push(mesh);
                 mesh._parentContainer = container;
                 if (mesh.hasInstances) {
@@ -603,6 +622,7 @@ export const LoadAssetContainer = (
                 transformNode._waitingParentInstanceIndex = null;
             }
         }
+        LinkSerializedLODLevels(loadedMeshes);
         for (index = 0, cache = scene.meshes.length; index < cache; index++) {
             const mesh = scene.meshes[index];
             if (mesh._waitingParentId !== null) {
@@ -906,6 +926,7 @@ export function RegisterBabylonFileLoader(): void {
                     const loadedMaterialsIds: string[] = [];
                     const loadedMaterialsUniqueIds: string[] = [];
                     const loadedMorphTargetManagerIds: number[] = [];
+                    const loadedMeshes = new Map<any, Mesh>();
                     for (let index = 0, cache = parsedData.meshes.length; index < cache; index++) {
                         const parsedMesh = parsedData.meshes[index];
 
@@ -1054,6 +1075,7 @@ export function RegisterBabylonFileLoader(): void {
 
                             const mesh = Mesh.Parse(parsedMesh, scene, rootUrl);
                             meshes.push(mesh);
+                            loadedMeshes.set(parsedMesh, mesh);
                             parsedIdToNodeMap.set(mesh._waitingParsedUniqueId!, mesh);
                             mesh._waitingParsedUniqueId = null;
                             if (mesh.getClassName() === "GaussianSplattingMesh") {
@@ -1112,6 +1134,7 @@ export function RegisterBabylonFileLoader(): void {
                             transformNode._waitingParentId = null;
                         }
                     }
+                    LinkSerializedLODLevels(loadedMeshes);
                     let currentMesh: AbstractMesh;
                     for (let index = 0, cache = scene.meshes.length; index < cache; index++) {
                         currentMesh = scene.meshes[index];
