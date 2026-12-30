@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { Constants } from "core/Engines/constants";
 import { IblCdfGenerator } from "core/Rendering/iblCdfGenerator";
@@ -47,5 +50,64 @@ describe("IblCdfGenerator scaled-luminance texture format", () => {
             engine.getCaps().textureFloatLinearFiltering = false;
         });
         expect(type).toBe(Constants.TEXTURETYPE_FLOAT);
+    });
+});
+
+describe("IblCdfGenerator order of the maps", () => {
+    // The maps are drawn only once and read from each other, so this must be the order
+    const maps = [
+        ["cdfyTexture", "iblCdfy"],
+        ["cdfxTexture", "iblCdfx"],
+        ["iblScaledLuminance", "iblScaledLuminance"],
+        ["icdfTexture", "iblIcdf"],
+        ["iblDominantDirection", "iblDominantDirection"],
+    ];
+
+    it.each(maps)("draws them in order when the shader of %s is compiled last", async (_, lateShader) => {
+        const engine = new NullEngine();
+        engine.getCaps().texelFetch = true; // required by IblCdfGenerator.isSupported
+        const scene = new Scene(engine);
+        scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const source = RawTexture.CreateRTexture(new Uint8Array([255]), 1, 1, scene, false);
+        source.getInternalTexture()!.isReady = true;
+
+        // As with KHR_parallel_shader_compile: the shaders are compiled at the same time, and this one takes longer
+        let compileLateShader: (() => void) | undefined;
+        vi.spyOn(engine, "_executeWhenRenderingStateIsCompiled").mockImplementation((context, action) => {
+            if (!context._name?.includes(lateShader)) {
+                action();
+                return;
+            }
+            const isReady = vi.spyOn(context, "isReady", "get").mockReturnValue(false);
+            compileLateShader = () => {
+                isReady.mockRestore();
+                action();
+            };
+        });
+
+        const drawn: string[] = [];
+        new IblCdfGenerator(scene).iblSource = source;
+        for (const texture of scene.proceduralTextures) {
+            texture.onGeneratedObservable.add(() => drawn.push(texture.name));
+        }
+        const render = async () => {
+            for (let i = 0; i < 3; i++) {
+                scene.render();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+        };
+
+        await vi.waitFor(async () => {
+            await render();
+            expect(compileLateShader).toBeDefined();
+        });
+        await render();
+        compileLateShader!();
+        await render();
+
+        expect(drawn).toEqual(maps.map(([name]) => name));
+
+        scene.dispose();
+        engine.dispose();
     });
 });
