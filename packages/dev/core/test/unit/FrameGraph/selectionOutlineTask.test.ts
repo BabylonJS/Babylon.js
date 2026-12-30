@@ -9,6 +9,7 @@ import { Logger } from "core/Misc/logger";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
+import { MeshBuilder } from "core/Meshes/meshBuilder";
 
 describe("FrameGraphSelectionOutlineLayerTask", () => {
     let engine: NullEngine;
@@ -164,6 +165,37 @@ describe("FrameGraphSelectionOutlineLayerTask", () => {
         const { task } = createTask(Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL, Constants.TEXTUREFORMAT_R, 1);
         await graph.buildAsync(false);
         expect(maskFormat(task)).toBe(Constants.TEXTUREFORMAT_R);
+    });
+
+    it("should record the graph again, after the frame, with a mask that has a color channel when the first color is used", async () => {
+        const { task, objectTask } = createTask(Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL);
+        task.layerTexture = undefined;
+        await graph.buildAsync(false);
+        expect(maskFormat(task)).toBe(Constants.TEXTUREFORMAT_RG);
+
+        const build = vi.spyOn(graph, "buildAsync");
+        task.layer.addSelection(MeshBuilder.CreateBox("plain", {}, scene));
+        graph.execute();
+        expect(build).not.toHaveBeenCalled();
+
+        // The first color, added by a render callback while the graph executes, waits for the next execute
+        vi.mocked(objectTask._execute).mockImplementationOnce(() => task.layer.addSelection(MeshBuilder.CreateBox("colored", {}, scene), 1));
+        graph.execute();
+        expect(build).not.toHaveBeenCalled();
+        graph.execute();
+        expect(build).toHaveBeenCalledTimes(1);
+        await build.mock.results[0].value;
+        expect(maskFormat(task)).toBe(Constants.TEXTUREFORMAT_RGBA);
+        expect(maskSamples(task)).toBe(1);
+    });
+
+    it("should not use a caller's multisampled or two-channel layer texture once colors are used", async () => {
+        const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const { task } = createTask(Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL, Constants.TEXTUREFORMAT_RG, 1);
+        task.layer.addSelection(MeshBuilder.CreateBox("colored", {}, scene), 1);
+        await graph.buildAsync(false);
+        expect(maskFormat(task)).toBe(Constants.TEXTUREFORMAT_RGBA);
+        expect(warn).toHaveBeenCalledTimes(1);
     });
 
     it("should not build a graph that was never built when the outline method changes", () => {

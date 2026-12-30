@@ -1,4 +1,12 @@
+#ifdef OUTLINELAYER_COLORS
 #ifdef INSTANCES
+flat varying float vSelectionNumber;
+flat varying float vSelectionColorIndex;
+#else
+varying float vSelectionNumber;
+varying float vSelectionColorIndex;
+#endif
+#elif defined(INSTANCES) && !defined(THIN_INSTANCES)
 flat varying float vSelectionId;
 #else
 uniform float selectionId;
@@ -30,16 +38,23 @@ void main(void) {
         discard;
 #endif
 
-#ifdef INSTANCES
+#ifdef OUTLINELAYER_COLORS
+    // The selection number, and the color index in the blue channel as colorIndex / (OUTLINELAYER_MAX_COLORS - 1)
+    float id = floor(vSelectionNumber + 0.5);
+    float color = floor(vSelectionColorIndex + 0.5) / float(OUTLINELAYER_MAX_COLORS - 1);
+#else
+#if defined(INSTANCES) && !defined(THIN_INSTANCES)
     float id = vSelectionId;
 #else
     float id = selectionId;
 #endif
+    float color = 0.0;
+#endif
 
 #ifdef STORE_CAMERASPACE_Z
-    gl_FragColor = vec4(id, vViewPosZ, 0.0, 1.0);
+    gl_FragColor = vec4(id, vViewPosZ, color, 1.0);
 #else
-    gl_FragColor = vec4(id, vDepthMetric, 0.0, 1.0);
+    gl_FragColor = vec4(id, vDepthMetric, color, 1.0);
 #endif
 
 #define CUSTOM_FRAGMENT_MAIN_END
