@@ -163,6 +163,75 @@ describe("OctreeSceneComponent", () => {
         });
     });
 
+    describe("scene.getActiveMeshCandidates", () => {
+        let engine: Engine;
+        let scene: Scene;
+
+        beforeEach(() => {
+            engine = new NullEngine();
+            scene = new Scene(engine);
+        });
+
+        afterEach(() => {
+            scene.dispose();
+            engine.dispose();
+        });
+
+        it("keeps a custom function when a submesh octree is created", () => {
+            const custom = () => scene._getDefaultMeshCandidates();
+            scene.getActiveMeshCandidates = custom;
+
+            MeshBuilder.CreateGround("ground", { width: 10, height: 10, subdivisions: 4 }, scene).createOrUpdateSubmeshesOctree();
+
+            expect(scene.getActiveMeshCandidates).toBe(custom);
+        });
+
+        it("selects with the octree of the scene, also when a submesh octree was created before", () => {
+            const ground = MeshBuilder.CreateGround("ground", { width: 10, height: 10, subdivisions: 4 }, scene);
+            ground.createOrUpdateSubmeshesOctree();
+            new ArcRotateCamera("Camera", 0, Math.PI / 2, 5, Vector3.Zero(), scene);
+            scene.render();
+
+            const octree = scene.createOrUpdateSelectionOctree();
+
+            expect(scene.getActiveMeshCandidates()).toBe(octree.select(scene.frustumPlanes));
+        });
+
+        it("keeps a function set between the submesh octree and the octree of the scene", () => {
+            MeshBuilder.CreateGround("ground", { width: 10, height: 10, subdivisions: 4 }, scene).createOrUpdateSubmeshesOctree();
+            const custom = () => scene._getDefaultMeshCandidates();
+            scene.getActiveMeshCandidates = custom;
+
+            scene.createOrUpdateSelectionOctree();
+
+            expect(scene.getActiveMeshCandidates).toBe(custom);
+        });
+
+        it.each([true, false])("replaces a function set before with the octree of the scene (submesh octree created in between: %s)", (withSubmeshOctree) => {
+            const custom = () => scene._getDefaultMeshCandidates();
+            scene.getActiveMeshCandidates = custom;
+            const ground = MeshBuilder.CreateGround("ground", { width: 10, height: 10, subdivisions: 4 }, scene);
+            if (withSubmeshOctree) {
+                ground.createOrUpdateSubmeshesOctree();
+            }
+
+            scene.createOrUpdateSelectionOctree();
+
+            expect(scene.getActiveMeshCandidates).not.toBe(custom);
+        });
+
+        it("keeps a function set after the octree of the scene when that octree is updated", () => {
+            MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            scene.createOrUpdateSelectionOctree();
+            const custom = () => scene._getDefaultMeshCandidates();
+            scene.getActiveMeshCandidates = custom;
+
+            scene.createOrUpdateSelectionOctree();
+
+            expect(scene.getActiveMeshCandidates).toBe(custom);
+        });
+    });
+
     describe("picking with a submesh octree", () => {
         it("should not hit a mesh when the ray only crosses empty blocks", () => {
             const engine = new NullEngine();
