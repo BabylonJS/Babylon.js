@@ -513,6 +513,9 @@ class _InternalAbstractMeshDataInfo {
     public _physicsImpostor: Nullable<PhysicsImpostor> | undefined = undefined;
 }
 
+// Given to the collider when the vertices are in the order of the indices
+const NoIndices: IndicesArray = [];
+
 /**
  * Class used to store all common mesh properties
  */
@@ -2498,15 +2501,45 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             return this;
         }
 
+        const indices = <IndicesArray>this.getIndices();
+        const { indexStart, indexCount, verticesStart, verticesCount } = subMesh;
+        const triangleStrip = subMesh.getMaterial()?.fillMode === Constants.MATERIAL_TriangleStripDrawMode;
+
+        // Submeshes that share a vertex buffer can each have all its vertices in their range. With more vertices than indices, some are not used:
+        // only the vertices of the triangles are transformed then, and kept in the order of the indices
+        const geometry = this.geometry;
+        const followIndices = !triangleStrip && !!geometry && !!indices && indexCount > 0 && verticesCount > indexCount && indexStart + indexCount <= indices.length;
+        const lastIndices = subMesh._lastColliderIndices;
+        const sameVertices = followIndices
+            ? !!lastIndices &&
+              lastIndices.geometryId === geometry.uniqueId &&
+              lastIndices.geometryVersion === geometry._boundingSnapshotVersion &&
+              lastIndices.start === indexStart &&
+              lastIndices.count === indexCount
+            : !lastIndices;
+
         // Transformation
-        if (!subMesh._lastColliderWorldVertices || !subMesh._lastColliderTransformMatrix!.equals(transformMatrix)) {
+        if (!subMesh._lastColliderWorldVertices || !sameVertices || !subMesh._lastColliderTransformMatrix!.equals(transformMatrix)) {
             subMesh._lastColliderTransformMatrix = transformMatrix.clone();
-            subMesh._lastColliderWorldVertices = [];
+            const worldVertices: Vector3[] = (subMesh._lastColliderWorldVertices = []);
             subMesh._trianglePlanes = [];
-            const start = subMesh.verticesStart;
-            const end = subMesh.verticesStart + subMesh.verticesCount;
-            for (let i = start; i < end; i++) {
-                subMesh._lastColliderWorldVertices.push(Vector3.TransformCoordinates(this._positions[i], transformMatrix));
+            if (followIndices) {
+                subMesh._lastColliderIndices = { geometryId: geometry.uniqueId, geometryVersion: geometry._boundingSnapshotVersion, start: indexStart, count: indexCount };
+                const transformed = new Map<number, Vector3>();
+                for (let i = indexStart; i < indexStart + indexCount; i++) {
+                    const index = indices[i];
+                    let vertex = transformed.get(index);
+                    if (!vertex) {
+                        vertex = Vector3.TransformCoordinates(this._positions[index], transformMatrix);
+                        transformed.set(index, vertex);
+                    }
+                    worldVertices.push(vertex);
+                }
+            } else {
+                subMesh._lastColliderIndices = null;
+                for (let i = verticesStart; i < verticesStart + verticesCount; i++) {
+                    worldVertices.push(Vector3.TransformCoordinates(this._positions[i], transformMatrix));
+                }
             }
         }
 
@@ -2514,14 +2547,14 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         collider._collide(
             subMesh._trianglePlanes,
             subMesh._lastColliderWorldVertices,
-            <IndicesArray>this.getIndices(),
-            subMesh.indexStart,
-            subMesh.indexStart + subMesh.indexCount,
-            subMesh.verticesStart,
+            followIndices ? NoIndices : indices,
+            indexStart,
+            indexStart + indexCount,
+            verticesStart,
             !!subMesh.getMaterial(),
             this,
             this._shouldConvertRHS(),
-            subMesh.getMaterial()?.fillMode === Constants.MATERIAL_TriangleStripDrawMode
+            triangleStrip
         );
         return this;
     }
