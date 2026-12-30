@@ -3839,7 +3839,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (data instanceof Array) {
             view = new Float32Array(data);
-        } else if (ArrayBuffer.isView(data)) {
+        } else if (ArrayBuffer.isView(data) || typeof data === "number") {
+            // WebGPU fills a new buffer with zeros: with only a size, there is nothing to upload
             view = data;
         } else {
             view = new Uint8Array(data);
