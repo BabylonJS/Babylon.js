@@ -55,9 +55,17 @@ var uvOffset: vec2f =  vec2f(0.0, 0.0);
 		normalW = normalize(TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV).xyz  * 2.0 - 1.0);
 		normalW = normalize(mat3x3f(uniforms.normalMatrix[0].xyz, uniforms.normalMatrix[1].xyz, uniforms.normalMatrix[2].xyz) * normalW);
 	#elif !defined(DETAIL)
-		normalW = perturbNormal(TBN, TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV + uvOffset).xyz, uniforms.vBumpInfos.y);
+		#ifdef BUMP_TWOCHANNEL
+			normalW = perturbNormalBase(TBN, decodeTwoChannelNormal(TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV + uvOffset).xy), uniforms.vBumpInfos.y);
+		#else
+			normalW = perturbNormal(TBN, TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV + uvOffset).xyz, uniforms.vBumpInfos.y);
+		#endif
     #else
-        var bumpNormal: vec3f = TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV + uvOffset).xyz * 2.0 - 1.0;
+        #ifdef BUMP_TWOCHANNEL
+            var bumpNormal: vec3f = decodeTwoChannelNormal(TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV + uvOffset).xy);
+        #else
+            var bumpNormal: vec3f = TEXRD(bumpSampler, bumpSamplerSampler, fragmentInputs.vBumpUV + uvOffset).xyz * 2.0 - 1.0;
+        #endif
         // Reference for normal blending: https://blog.selfshadow.com/publications/blending-in-detail/
         #if DETAIL_NORMALBLENDMETHOD == 0 // whiteout
             detailNormal = vec3f(detailNormal.xy * uniforms.vDetailInfos.z, detailNormal.z);

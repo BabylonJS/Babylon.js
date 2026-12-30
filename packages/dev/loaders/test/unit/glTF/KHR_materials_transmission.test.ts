@@ -18,6 +18,7 @@ import { Vector3 } from "core/Maths/math.vector";
 import "core/Rendering/depthPeelingSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
 import { OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
+import { PBRMaterialLoadingAdapter } from "loaders/glTF/2.0/pbrMaterialLoadingAdapter";
 import { TransmissionHelper } from "loaders/glTF/2.0/Extensions/transmissionHelper";
 import "loaders/glTF";
 
@@ -1129,5 +1130,368 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         camera.layerMask = 0x2;
         opaqueRenderTarget.render();
         expect(getRenderedMeshes()).not.toContain(opaqueMesh);
+    });
+});
+
+describe("TransmissionHelper – materials added by the application", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine({
+            renderHeight: 256,
+            renderWidth: 256,
+            textureSize: 256,
+            deterministicLockstep: false,
+            lockstepMaxSteps: 1,
+        });
+        engine.getCaps().standardDerivatives = true;
+
+        scene = new Scene(engine);
+        new FreeCamera("camera", new Vector3(0, 0, 0), scene);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    /**
+     * Gets the scene's helper, with the PBR and OpenPBR implementations registered.
+     */
+    function getHelper(): TransmissionHelper {
+        const helper = TransmissionHelper.GetOrCreate(scene);
+        helper.addMaterialImpl({ materialClass: PBRMaterial, adapterClass: PBRMaterialLoadingAdapter });
+        helper.addMaterialImpl({ materialClass: OpenPBRMaterial, adapterClass: OpenPBRMaterialLoadingAdapter });
+        return helper;
+    }
+
+    function createGlass(name: string): PBRMaterial {
+        const glass = new PBRMaterial(name, scene);
+        glass.subSurface.isRefractionEnabled = true;
+        glass.subSurface.refractionIntensity = 1;
+        return glass;
+    }
+
+    /**
+     * Renders the helper's target and returns the meshes it drew.
+     */
+    function drawnMeshes(helper: TransmissionHelper): Set<AbstractMesh> {
+        const render = vi.spyOn(Mesh.prototype, "render");
+        (helper.getOpaqueTarget() as RenderTargetTexture).render();
+        const drawn = new Set(render.mock.calls.map(([subMesh]) => subMesh.getMesh()));
+        render.mockRestore();
+        return drawn;
+    }
+
+    it("should bind the capture to PBR and OpenPBR materials without a glTF, and dispose a helper it created with the last of them", async () => {
+        const helper = getHelper();
+        expect(TransmissionHelper.GetOrCreate(scene)).toBe(helper);
+        const target = helper.getOpaqueTarget() as RenderTargetTexture;
+        const disposed = vi.fn();
+        target.onDisposeObservable.add(disposed);
+
+        const opaque = CreateBox("opaque", {}, scene);
+        const pbrBox = CreateBox("pbr", {}, scene);
+        const pbr = createGlass("pbr");
+        pbrBox.material = pbr;
+        const openPBRBox = CreateBox("openpbr", {}, scene);
+        const openPBR = new OpenPBRMaterial("openpbr", scene);
+        openPBR.transmissionWeight = 1;
+        openPBRBox.material = openPBR;
+        helper.addMaterial(pbr);
+        helper.addMaterial(openPBR);
+        expect(pbr.subSurface.refractionTexture).toBe(target);
+        expect(openPBR.backgroundRefractionTexture).toBe(target);
+
+        await scene.whenReadyAsync();
+        const drawn = drawnMeshes(helper);
+        expect(drawn).toContain(opaque);
+        expect(drawn).not.toContain(pbrBox);
+        expect(drawn).not.toContain(openPBRBox);
+
+        pbr.dispose();
+        expect(TransmissionHelper.GetOrCreate(scene)).toBe(helper);
+        expect(disposed).not.toHaveBeenCalled();
+        openPBR.dispose();
+        expect(disposed).toHaveBeenCalledTimes(1);
+        expect((scene as any)._transmissionHelper).toBeUndefined();
+    });
+
+    it("should keep the capture for an added material whose mesh is out of the scene when the last glTF container is disposed", async () => {
+        const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        container.addAllToScene();
+        await scene.whenReadyAsync();
+        const helper = getHelper();
+        expect(helper).toBe(getTransmissionHelper(scene));
+        const target = helper.getOpaqueTarget() as RenderTargetTexture;
+        const disposed = vi.fn();
+        target.onDisposeObservable.add(disposed);
+
+        // Built outside the scene's mesh list, to be added to it later.
+        const box = CreateBox("box", {}, scene);
+        scene.removeMesh(box);
+        const glass = createGlass("glass");
+        box.material = glass;
+        helper.addMaterial(glass);
+        container.dispose();
+        await scene.whenReadyAsync();
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        expect(disposed).not.toHaveBeenCalled();
+
+        scene.addMesh(box);
+        await scene.whenReadyAsync();
+        expect(glass.subSurface.refractionTexture).toBe(target);
+        expect(drawnMeshes(helper)).not.toContain(box);
+
+        glass.dispose();
+        expect(disposed).toHaveBeenCalledTimes(1);
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+    });
+
+    it("should move the meshes of an added material out of the capture and back when its transmission is turned on and off in place", async () => {
+        const helper = getHelper();
+        const box = CreateBox("box", {}, scene);
+        const material = new PBRMaterial("material", scene);
+        box.material = material;
+        const instance = box.createInstance("instance");
+        helper.addMaterial(material);
+        await scene.whenReadyAsync();
+        expect(material.subSurface.refractionTexture).toBeNull();
+        // An instance is drawn by its source mesh's draw call.
+        const opaqueMeshes = (helper as any)._opaqueMeshesCache as AbstractMesh[];
+        expect(drawnMeshes(helper)).toContain(box);
+        expect(opaqueMeshes).toContain(instance);
+
+        material.subSurface.isRefractionEnabled = true;
+        material.subSurface.refractionIntensity = 1;
+        helper.addMaterial(material);
+        expect(material.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+        expect(drawnMeshes(helper)).not.toContain(box);
+        expect(opaqueMeshes).not.toContain(instance);
+
+        material.subSurface.refractionIntensity = 0;
+        helper.addMaterial(material);
+        expect(material.subSurface.refractionTexture).toBeNull();
+        expect(drawnMeshes(helper)).toContain(box);
+        expect(opaqueMeshes).toContain(instance);
+    });
+
+    it("should leave the opaque submeshes of a MultiMaterial mesh in the capture once its sub-material is added", async () => {
+        const helper = getHelper();
+        const box = CreateBox("box", {}, scene);
+        const verticesCount = box.getTotalVertices();
+        new SubMesh(1, 0, verticesCount, 18, 18, box);
+        box.subMeshes[0].indexCount = 18;
+        const glass = new PBRMaterial("glass", scene);
+        const multi = new MultiMaterial("multi", scene);
+        multi.subMaterials = [new PBRMaterial("opaque", scene), glass];
+        box.material = multi;
+        await scene.whenReadyAsync();
+
+        glass.subSurface.isRefractionEnabled = true;
+        glass.subSurface.refractionIntensity = 1;
+        helper.addMaterial(glass);
+        const render = vi.spyOn(Mesh.prototype, "render");
+        (helper.getOpaqueTarget() as RenderTargetTexture).render();
+        const drawnSubMeshes = render.mock.calls.map(([subMesh]) => subMesh);
+        render.mockRestore();
+        expect(drawnSubMeshes).toHaveLength(1);
+        expect(drawnSubMeshes[0].materialIndex).toBe(0);
+    });
+
+    it("should unbind a removed material and not bind it again until it is added again", async () => {
+        const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        container.addAllToScene();
+        await scene.whenReadyAsync();
+        const helper = getHelper();
+        const target = helper.getOpaqueTarget() as RenderTargetTexture;
+        const disposed = vi.fn();
+        target.onDisposeObservable.add(disposed);
+
+        const box = CreateBox("box", {}, scene);
+        const glass = createGlass("glass");
+        box.material = glass;
+        helper.addMaterial(glass);
+        await scene.whenReadyAsync();
+        expect(glass.subSurface.refractionTexture).toBe(target);
+
+        helper.removeMaterial(glass);
+        expect(glass.subSurface.refractionTexture).toBeNull();
+        // Classified again: the helper binds the translucent materials of the meshes it classifies, but this one.
+        box.material = null;
+        box.material = glass;
+        await scene.whenReadyAsync();
+        expect(glass.subSurface.refractionTexture).toBeNull();
+
+        helper.addMaterial(glass);
+        expect(glass.subSurface.refractionTexture).toBe(target);
+        helper.removeMaterial(glass);
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        expect(disposed).not.toHaveBeenCalled();
+        container.dispose();
+        expect(disposed).toHaveBeenCalledTimes(1);
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+    });
+
+    it("should dispose a helper it created when its last added material is removed", () => {
+        const helper = getHelper();
+        const target = helper.getOpaqueTarget() as RenderTargetTexture;
+        const glass = createGlass("glass");
+        helper.addMaterial(glass);
+        helper.removeMaterial(glass);
+        expect(target.getInternalTexture()).toBeNull();
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+        expect(() => helper.addMaterial(glass)).toThrow();
+        // The next one is a new helper.
+        expect(getHelper()).not.toBe(helper);
+    });
+
+    for (const created of ["by GetOrCreate", "explicitly"]) {
+        it(`should rebind an added material out of the scene when the target is recreated, for a helper created ${created}`, () => {
+            const helper = created === "explicitly" ? new TransmissionHelper({}, scene) : TransmissionHelper.GetOrCreate(scene);
+            helper.addMaterialImpl({ materialClass: OpenPBRMaterial, adapterClass: OpenPBRMaterialLoadingAdapter });
+            const glass = new OpenPBRMaterial("glass", scene);
+            glass.transmissionWeight = 1;
+            helper.addMaterial(glass);
+            const previousTarget = helper.getOpaqueTarget();
+            helper.updateOptions({ renderSize: 256 });
+            expect(helper.getOpaqueTarget()).not.toBe(previousTarget);
+            expect(glass.backgroundRefractionTexture).toBe(helper.getOpaqueTarget());
+
+            glass.dispose();
+            // An explicitly created helper is left to its owner.
+            expect(getTransmissionHelper(scene)).toBe(created === "explicitly" ? helper : undefined);
+        });
+    }
+
+    it("should share its helper with the glTF loader", async () => {
+        const helper = getHelper();
+        const glass = createGlass("glass");
+        helper.addMaterial(glass);
+        const container = await LoadAssetContainerAsync(`data:${buildTransmissionGltf()}`, scene);
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        container.addAllToScene();
+        await scene.whenReadyAsync();
+        expect((scene.getMaterialByName("transmissive_mat") as PBRMaterial).subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+
+        glass.dispose();
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        container.dispose();
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+    });
+
+    it("should refuse a material of a class it has no implementation for", () => {
+        const helper = TransmissionHelper.GetOrCreate(scene);
+        const glass = createGlass("glass");
+        expect(() => helper.addMaterial(glass)).toThrow(/addMaterialImpl/);
+        expect(glass.subSurface.refractionTexture).toBeNull();
+    });
+
+    it("should stop at the first deferred disposal when the last material is added and removed twice while a mesh waits to be classified", async () => {
+        const helper = getHelper();
+        const box = CreateBox("box", {}, scene);
+        const glass = createGlass("glass");
+        helper.addMaterial(glass);
+        helper.removeMaterial(glass);
+        helper.addMaterial(glass);
+        helper.removeMaterial(glass);
+        for (let i = 0; i < 4; i++) {
+            await nextTick();
+        }
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+        // A disposed helper neither tracks the scene's meshes again nor waits for them.
+        expect((helper as any)._materialObservers.size).toBe(0);
+        expect((helper as any)._pendingClassifications.size).toBe(0);
+        expect(box.onMaterialChangedObservable.hasObservers()).toBe(false);
+    });
+
+    it("should not bind a removed material again when the scene's next helper classifies its mesh", async () => {
+        const helper = getHelper();
+        const box = CreateBox("box", {}, scene);
+        const glass = createGlass("glass");
+        box.material = glass;
+        helper.addMaterial(glass);
+        await scene.whenReadyAsync();
+        helper.removeMaterial(glass);
+        expect(getTransmissionHelper(scene)).toBeUndefined();
+        const own = new RenderTargetTexture("own", 16, scene);
+        glass.subSurface.refractionTexture = own;
+
+        const next = getHelper();
+        expect(next).not.toBe(helper);
+        const other = createGlass("other");
+        next.addMaterial(other);
+        await scene.whenReadyAsync();
+        expect(other.subSurface.refractionTexture).toBe(next.getOpaqueTarget());
+        expect(glass.subSurface.refractionTexture).toBe(own);
+        expect((next as any)._transparentMeshesCache).toContain(box);
+    });
+
+    it("should unbind its capture from the materials it is bound to when it is disposed, so that they can be drawn", async () => {
+        const helper = new TransmissionHelper({}, scene);
+        helper.addMaterialImpl({ materialClass: PBRMaterial, adapterClass: PBRMaterialLoadingAdapter });
+        helper.addMaterialImpl({ materialClass: OpenPBRMaterial, adapterClass: OpenPBRMaterialLoadingAdapter });
+        const openPBR = new OpenPBRMaterial("openpbr", scene);
+        openPBR.transmissionWeight = 1;
+        helper.addMaterial(openPBR);
+        const pbr = createGlass("pbr");
+        helper.addMaterial(pbr);
+        // A copy shares the capture without being tracked yet.
+        const copy = pbr.clone("copy");
+        const target = helper.getOpaqueTarget();
+        expect(openPBR.backgroundRefractionTexture).toBe(target);
+        expect(copy.subSurface.refractionTexture).toBe(target);
+        const own = new RenderTargetTexture("own", 16, scene);
+        const appBound = createGlass("appBound");
+        appBound.subSurface.refractionTexture = own;
+
+        helper.dispose();
+        expect(openPBR.backgroundRefractionTexture).toBeNull();
+        expect(pbr.subSurface.refractionTexture).toBeNull();
+        expect(copy.subSurface.refractionTexture).toBeNull();
+        expect(appBound.subSurface.refractionTexture).toBe(own);
+        const box = CreateBox("box", {}, scene);
+        box.material = openPBR;
+        await scene.whenReadyAsync();
+        expect(openPBR.isReady(box)).toBe(true);
+    });
+
+    it("should bind the other materials to a new target when a material is disposed with its textures, so that they can be drawn", async () => {
+        const helper = getHelper();
+        const disposedWithTextures = createGlass("disposedWithTextures");
+        const glass = createGlass("glass");
+        helper.addMaterial(disposedWithTextures);
+        helper.addMaterial(glass);
+        const target = helper.getOpaqueTarget() as RenderTargetTexture;
+        disposedWithTextures.dispose(false, true);
+        expect(target.getInternalTexture()).toBeNull();
+
+        const box = CreateBox("box", {}, scene);
+        box.material = glass;
+        const ready = await Promise.race([scene.whenReadyAsync().then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000))]);
+        expect(ready).toBe(true);
+        expect(getTransmissionHelper(scene)).toBe(helper);
+        expect(helper.getOpaqueTarget()).not.toBe(target);
+        expect(glass.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+    });
+
+    it("should leave the application's PBR settings alone, and still apply the glTF defaults to the materials it loads", async () => {
+        const helper = getHelper();
+        const added = createGlass("added");
+        const untracked = createGlass("untracked");
+        const classified = createGlass("classified");
+        CreateBox("box", {}, scene).material = classified;
+        helper.addMaterial(added);
+        helper.removeMaterial(untracked);
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+        expect((helper as any)._transparentMeshesCache.some((mesh: AbstractMesh) => mesh.material === classified)).toBe(true);
+        helper.removeMaterial(added);
+        expect(added.enableSpecularAntiAliasing).toBe(false);
+        expect(untracked.enableSpecularAntiAliasing).toBe(false);
+        expect(classified.enableSpecularAntiAliasing).toBe(false);
+        expect((scene.getMaterialByName("transmissive_mat") as PBRMaterial).enableSpecularAntiAliasing).toBe(true);
+        expect((scene.getMaterialByName("opaque_mat") as PBRMaterial).enableSpecularAntiAliasing).toBe(true);
     });
 });

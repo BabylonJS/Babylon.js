@@ -3642,6 +3642,47 @@ describe("ThinNativeEngine", () => {
             expect(texture._loadError?.message).toContain("TextureLoader failed to load data");
         });
 
+        it("passes the reason a loader gives for a failed load to onError", async () => {
+            const { engine } = createEngine();
+            const useFallbackTexture = EngineStore.UseFallbackTexture;
+            EngineStore.UseFallbackTexture = false;
+            onTestFinished(() => {
+                EngineStore.UseFallbackTexture = useFallbackTexture;
+            });
+            const loadError = new Error("the format is not supported");
+            const loader = {
+                loadData: (_data: ArrayBufferView, _texture: InternalTexture, callback: (...args: any[]) => void) => callback(0, 0, false, false, () => {}, true, loadError),
+            };
+            vi.spyOn(AbstractEngine, "GetCompatibleTextureLoader").mockResolvedValue(loader as any);
+            const onError = vi.fn();
+
+            engine.createTexture("texture.ktx2", false, false, null, undefined, null, onError, new Uint8Array(4));
+            await flushAsync();
+
+            expect(onError).toHaveBeenCalledExactlyOnceWith("TextureLoader failed to load data: the format is not supported", loadError);
+        });
+
+        it("names the url and passes the exception when the file request of an image fails", async () => {
+            const { engine } = createEngine();
+            const useFallbackTexture = EngineStore.UseFallbackTexture;
+            EngineStore.UseFallbackTexture = false;
+            onTestFinished(() => {
+                EngineStore.UseFallbackTexture = useFallbackTexture;
+            });
+            const requestError = new Error("the request failed");
+            vi.spyOn(AbstractEngine, "GetCompatibleTextureLoader").mockReturnValue(null);
+            vi.spyOn(engine, "_loadFile").mockImplementation((_url, _onSuccess, _onProgress, _offlineProvider, _useArrayBuffer, onError) => {
+                onError?.(undefined, requestError);
+                return {} as any;
+            });
+            const onError = vi.fn();
+
+            engine.createTexture("texture.png", false, false, null, undefined, null, onError);
+            await flushAsync();
+
+            expect(onError).toHaveBeenCalledExactlyOnceWith("Unable to load texture.png", requestError);
+        });
+
         it("keeps one URL raw-cube cache entry through rebuild and removes it on disposal", async () => {
             RegisterEnginesExtensionsEngineRawTexture();
             const { engine } = createEngine();

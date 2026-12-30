@@ -73,7 +73,7 @@ export class _KTXTextureLoader implements IInternalTextureLoader {
     public loadData(
         data: ArrayBufferView,
         texture: InternalTexture,
-        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed: boolean) => void,
+        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed: boolean, loadError?: any) => void,
         options?: any,
         ownsData?: boolean
     ): void {
@@ -107,7 +107,7 @@ export class _KTXTextureLoader implements IInternalTextureLoader {
                 rawData = KhronosTextureContainer2._ReadRawData(data, texture, 1);
             } catch (error) {
                 Logger.Warn(`Failed to load KTX2 texture data: ${error.message}`);
-                callback(0, 0, false, false, () => {}, true);
+                callback(0, 0, false, false, () => {}, true, error);
                 return;
             }
             if (rawData) {
@@ -135,12 +135,12 @@ export class _KTXTextureLoader implements IInternalTextureLoader {
                 },
                 (error) => {
                     Logger.Warn(`Failed to load KTX2 texture data: ${error.message}`);
-                    callback(0, 0, false, false, () => {}, true);
+                    callback(0, 0, false, false, () => {}, true, error);
                 }
             );
         } else {
             Logger.Error("texture missing KTX identifier");
-            callback(0, 0, false, false, () => {}, true);
+            callback(0, 0, false, false, () => {}, true, "texture missing KTX identifier");
         }
     }
 }

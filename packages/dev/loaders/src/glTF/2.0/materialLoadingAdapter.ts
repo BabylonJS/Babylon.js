@@ -27,6 +27,13 @@ export interface IMaterialLoadingAdapter {
     finalizeAsync(loader: GLTFLoader): Promise<void>;
 
     /**
+     * Applies the defaults of a material loaded from glTF. The glTF loader calls it once, when it creates the adapter of a material
+     * it loads. Creating an adapter doesn't change its material: an adapter can also be created for a material the application
+     * built, as the transmission helper does.
+     */
+    applyLoadingDefaults?(): void;
+
+    /**
      * Whether the material should be treated as unlit
      */
     isUnlit: boolean;
