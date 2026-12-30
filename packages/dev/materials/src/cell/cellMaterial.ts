@@ -270,7 +270,7 @@ export class CellMaterial extends PushMaterial {
                         onCompiled: this.onCompiled,
                         requester: drawWrapper,
                         onError: this.onError,
-                        indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights - 1 },
+                        indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
                         extraInitializationsAsync: CellMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },

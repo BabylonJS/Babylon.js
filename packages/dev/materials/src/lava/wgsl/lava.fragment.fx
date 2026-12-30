@@ -29,10 +29,7 @@ varying vColor: vec4f;
 #include<helperFunctions>
 
 // Lights
-#include<lightUboDeclaration>[0]
-#include<lightUboDeclaration>[1]
-#include<lightUboDeclaration>[2]
-#include<lightUboDeclaration>[3]
+#include<lightUboDeclaration>[0..maxSimultaneousLights]
 
 
 #include<lightsFragmentFunctions>
@@ -150,10 +147,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     var aggShadow: f32 = 0.;
 	var numLights: f32 = 0.;
 
-#include<lightFragment>[0]
-#include<lightFragment>[1]
-#include<lightFragment>[2]
-#include<lightFragment>[3]
+#include<lightFragment>[0..maxSimultaneousLights]
 
 #endif
 

@@ -259,7 +259,7 @@ export class SimpleMaterial extends PushMaterial {
                         onCompiled: this.onCompiled,
                         requester: drawWrapper,
                         onError: this.onError,
-                        indexParameters: { maxSimultaneousLights: this._maxSimultaneousLights - 1 },
+                        indexParameters: { maxSimultaneousLights: this._maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
                         extraInitializationsAsync: SimpleMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },

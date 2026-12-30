@@ -30,10 +30,7 @@ varying vec4 vColor;
 #include<helperFunctions>
 
 // Lights
-#include<__decl__lightFragment>[0]
-#include<__decl__lightFragment>[1]
-#include<__decl__lightFragment>[2]
-#include<__decl__lightFragment>[3]
+#include<__decl__lightFragment>[0..maxSimultaneousLights]
 
 
 #include<lightsFragmentFunctions>
@@ -151,10 +148,7 @@ void main(void) {
     float aggShadow = 0.;
 	float numLights = 0.;
     
-#include<lightFragment>[0]
-#include<lightFragment>[1]
-#include<lightFragment>[2]
-#include<lightFragment>[3]
+#include<lightFragment>[0..maxSimultaneousLights]
 
 #endif
 

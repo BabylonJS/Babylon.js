@@ -288,7 +288,7 @@ export class NormalMaterial extends PushMaterial {
                 uniformBuffersNames: uniformBuffers,
                 samplers: samplers,
                 defines: defines,
-                maxSimultaneousLights: 4,
+                maxSimultaneousLights: this.maxSimultaneousLights,
                 shaderLanguage: this._shaderLanguage,
             });
 
@@ -305,7 +305,7 @@ export class NormalMaterial extends PushMaterial {
                         onCompiled: this.onCompiled,
                         requester: drawWrapper,
                         onError: this.onError,
-                        indexParameters: { maxSimultaneousLights: 4 },
+                        indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
                         extraInitializationsAsync: NormalMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },
@@ -385,7 +385,7 @@ export class NormalMaterial extends PushMaterial {
 
         // Lights
         if (scene.lightsEnabled && !this.disableLighting) {
-            BindLights(scene, mesh, this._activeEffect, defines);
+            BindLights(scene, mesh, this._activeEffect, defines, this.maxSimultaneousLights);
         }
 
         // View
