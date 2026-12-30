@@ -535,6 +535,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 "bakedVertexAnimationTexture",
                 "depthValues",
                 "selectionId",
+                "alphaCutOff",
+                "alphaTestFactor",
             ];
 
             AddClipPlaneUniforms(uniforms);
@@ -807,12 +809,14 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             }
 
             if (!renderingMaterial) {
-                // Alpha test
+                // Alpha test, with the material's cutoff and the constants its alpha test multiplies the texture's alpha by
                 if (material && material.needAlphaTestingForMesh(effectiveMesh)) {
                     const alphaTexture = material.getAlphaTestTexture();
                     if (alphaTexture) {
                         effect.setTexture("diffuseSampler", alphaTexture);
                         effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
+                        effect.setFloat("alphaCutOff", (material as any).alphaCutOff ?? 0.4);
+                        effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
                     }
                 }
 

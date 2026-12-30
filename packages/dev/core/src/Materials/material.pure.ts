@@ -1613,11 +1613,32 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * return such a texture, because the passes that use it read the alpha channel. The depth renderer and the geometry
      * buffer renderer can read the red channel, and use this texture first. The shadow generator uses it to alpha test a
      * material that alpha tests all passes alike (see _alphaTestsAllPassesAlike()), as a material that returns one should,
-     * and as the material's opacity texture when useOpacityTextureForTransparentShadow is set.
+     * and reads the red channel of the material's opacity texture (see _getOpacityTexture()) when it is this texture.
      * @returns the texture whose red channel the alpha test reads, or null if the alpha test does not read a red channel
      * @internal
      */
     public _getRedChannelAlphaTestTexture(): Nullable<BaseTexture> {
+        return null;
+    }
+
+    /**
+     * Gets the texture that holds the material's opacity apart from its color, which the shadow generator reads for the
+     * transparent shadow of the material when useOpacityTextureForTransparentShadow is set. It reads its red channel when
+     * it is the texture that _getRedChannelAlphaTestTexture() returns, and its alpha channel otherwise.
+     * @returns the material's opacityTexture, or null if it has none
+     * @internal
+     */
+    public _getOpacityTexture(): Nullable<BaseTexture> {
+        return (this as any).opacityTexture ?? null;
+    }
+
+    /**
+     * Gets the texture whose alpha channel holds the material's opacity because the material chose that channel, whatever
+     * the texture's getAlphaFromRGB. A soft transparent shadow then reads that channel rather than the texture's luminance.
+     * @returns the texture whose alpha channel the material chose to read, or null if it chose none
+     * @internal
+     */
+    public _getAlphaChannelOpacityTexture(): Nullable<BaseTexture> {
         return null;
     }
 

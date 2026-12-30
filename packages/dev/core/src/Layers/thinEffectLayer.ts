@@ -600,8 +600,11 @@ export class ThinEffectLayer {
                 }
 
                 if (needAlphaTest) {
+                    // The material's cutoff, which the alpha test compares with the texture's alpha times the material's
+                    // alpha test factor
+                    const alphaCutOff: number = (material as any).alphaCutOff ?? 0.4;
                     defines.push("#define ALPHATEST");
-                    defines.push("#define ALPHATESTVALUE 0.4");
+                    defines.push(`#define ALPHATESTVALUE ${alphaCutOff}${alphaCutOff % 1 === 0 ? "." : ""}`);
                 }
                 if (!diffuseTexture.gammaSpace) {
                     defines.push("#define DIFFUSE_ISLINEAR");
@@ -745,6 +748,7 @@ export class ThinEffectLayer {
                 "bakedVertexAnimationTime",
                 "bakedVertexAnimationTexture",
                 "glowIntensity",
+                "alphaTestFactor",
             ];
 
             AddClipPlaneUniforms(uniforms);
@@ -1076,6 +1080,9 @@ export class ThinEffectLayer {
 
                     if (textureMatrix) {
                         effect.setMatrix("diffuseMatrix", textureMatrix);
+                    }
+                    if (needAlphaTest) {
+                        effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
                     }
                 }
 

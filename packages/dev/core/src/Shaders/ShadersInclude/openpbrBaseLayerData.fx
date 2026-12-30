@@ -120,7 +120,11 @@ geometry_thickness = vGeometryThickness;
 // _____________________________ Alpha Information _______________________________
 // Alpha-tested coverage uses the geometry opacity texture, or else the base color texture alpha.
 #ifdef GEOMETRY_OPACITY
-    alpha *= opacityFromTexture.r;
+    #ifdef GEOMETRY_OPACITY_FROM_TEXTURE_ALPHA
+        alpha *= opacityFromTexture.a;
+    #else
+        alpha *= opacityFromTexture.r;
+    #endif
     alpha *= vGeometryOpacityInfos.y;
 #elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
     alpha *= baseColorFromTexture.a;

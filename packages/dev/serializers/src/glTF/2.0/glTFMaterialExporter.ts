@@ -39,7 +39,7 @@ import { PBRBaseMaterial } from "core/Materials/PBR/pbrBaseMaterial";
 import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
-import { CreateFactorOperand, CreateTextureOperand, MultiplyTexturesAsync } from "core/Materials/Textures/textureProcessor";
+import { CreateFactorOperand, CreateTextureOperand, MultiplyTexturesAsync, TextureChannel } from "core/Materials/Textures/textureProcessor";
 import {
     EncodeDisplayGammaRGBAsSRGB,
     GetCachedImageAsync,
@@ -217,13 +217,14 @@ export function _ConvertToGLTFPBRMetallicRoughness(babylonStandardMaterial: Stan
  */
 /**
  * Splits the opacity of an OpenPBR material between the alpha of its exported base color factor and, when the product is
- * above 1, the export's other means. The material multiplies its geometry opacity by the red channel of its geometry
- * opacity texture and by that texture's level; OpenPBR does not use the material alpha. glTF limits the factor to [0, 1],
- * so a product above 1 leaves the factor at 1, and:
+ * above 1, the export's other means. The material multiplies its geometry opacity by the red channel (or, with
+ * useGeometryOpacityFromTextureAlpha, the alpha channel) of its geometry opacity texture and by that texture's level;
+ * OpenPBR does not use the material alpha. glTF limits the factor to [0, 1], so a product above 1 leaves the factor at 1,
+ * and:
  * - a material that alpha tests without blending (MASK) keeps the texture as it is, and divides its alpha cutoff by the
  *   product instead: `sample * product >= cutoff` is `sample >= cutoff / product`, filtered or not, and with a constant
  *   opacity alone as well;
- * - a blended material scales the texture's alpha, which the export bakes as min(1, red * scale) per texel (see
+ * - a blended material scales the texture's alpha, which the export bakes as min(1, opacity * scale) per texel (see
  *   _MergeOpenPBRBaseColorOpacityAsync). Filtering the clamped texels approximates clamping the filtered sample, which
  *   the material does, where neighboring texels straddle the clamp. Without a texture, an opacity above 1 draws as 1.
  * @param material The OpenPBR material
@@ -252,6 +253,13 @@ export interface _IOpenPBRBaseColorOpacityMerge {
     baseColorTexture: Nullable<BaseTexture>;
     /** The geometry opacity texture to merge */
     opacityTexture: BaseTexture;
+    /** The channel of the geometry opacity texture that holds the opacity: 0 for red, 3 for alpha */
+    opacityChannel: number;
+    /**
+     * Whether the base color texture's alpha multiplies the opacity, as it does when the material blends with it. It does so
+     * with the opacity texture on another UV set as well: the merge then leaves that texture out, and keeps the base color alpha.
+     */
+    multipliesBaseColorAlpha: boolean;
     /** The sampling mode of the merged texture */
     samplingMode: number;
     /** The scale of the merged texture's alpha (see _GetOpenPBRBaseColorAlpha) */
@@ -266,6 +274,9 @@ export interface _IOpenPBRBaseColorOpacityMerge {
  * shows over the whole surface, and the opacity only at its edges: take the base color texture's, as the merge takes its
  * UV set, wrap modes and transform, or else the opacity texture's. The merge keeps only the inputs on the base color
  * texture's UV set, so an opacity texture on another UV set is left out, and gives the merged texture no sampling.
+ * A blended material that uses the alpha of its base color texture blends with that alpha times the opacity, which the
+ * merge then bakes, or with that alpha alone when it leaves the opacity texture out; its alpha test, if any, reads the
+ * opacity alone.
  * @param material The OpenPBR material, which has a geometry opacity texture
  * @param baseColorTexture The base color texture to merge, if any
  * @returns how to merge them
@@ -279,6 +290,8 @@ export function _PlanOpenPBRBaseColorOpacityMerge(material: OpenPBRMaterial, bas
     return {
         baseColorTexture,
         opacityTexture,
+        opacityChannel: material.useGeometryOpacityFromTextureAlpha ? 3 : 0,
+        multipliesBaseColorAlpha: !!baseColorTexture && baseColorTexture.hasAlpha && material.useAlphaFromBaseColorTexture && material.needAlphaBlending(),
         samplingMode: GetEffectiveSamplingMode(samplingSource),
         textureScale: _GetOpenPBRBaseColorAlpha(material).textureScale,
     };
@@ -286,8 +299,9 @@ export function _PlanOpenPBRBaseColorOpacityMerge(material: OpenPBRMaterial, bas
 
 /**
  * Merges the base color of an OpenPBR material with its geometry opacity texture into one texture: the base color in rgb,
- * and in alpha the opacity texture's red channel times the texture scale, at most 1. It reads only the captured merge,
- * not the material, which can change while the textures bake.
+ * and in alpha the channel of the opacity texture that holds the opacity, times the base color alpha when it multiplies
+ * the opacity, times the texture scale, at most 1. It reads only the captured merge, not the material, which can change
+ * while the textures bake.
  * @param name The name of the merged texture
  * @param scene The scene to bake in
  * @param merge How to merge them (see _PlanOpenPBRBaseColorOpacityMerge)
@@ -295,20 +309,41 @@ export function _PlanOpenPBRBaseColorOpacityMerge(material: OpenPBRMaterial, bas
  * @internal
  */
 export async function _MergeOpenPBRBaseColorOpacityAsync(name: string, scene: Scene, merge: _IOpenPBRBaseColorOpacityMerge): Promise<BaseTexture> {
-    const { baseColorTexture, opacityTexture, samplingMode, textureScale } = merge;
-    const merged = await MergeTexturesAsync(
-        name,
-        {
-            ...CreateRGBAConfiguration(
-                baseColorTexture ? CreateTextureInput(baseColorTexture, 0) : CreateConstantInput(1.0),
-                baseColorTexture ? CreateTextureInput(baseColorTexture, 1) : CreateConstantInput(1.0),
-                baseColorTexture ? CreateTextureInput(baseColorTexture, 2) : CreateConstantInput(1.0),
-                CreateTextureInput(opacityTexture, 0)
-            ),
-            sharedSampling: true,
-        },
-        scene
-    );
+    const { baseColorTexture, opacityTexture, opacityChannel, multipliesBaseColorAlpha, samplingMode, textureScale } = merge;
+    // The product of the base color alpha and the opacity, in the red channel of a texture of its own. It takes the UV set,
+    // wrap modes and transform of the base color texture, or bakes both transforms where they differ, as the merge does for
+    // its rgb, and leaves out an opacity texture on another UV set. It is sized as the merge's inputs are, and sampled as the
+    // nearest texel, as the merger samples it at the texel centers of a texture of the same size.
+    const product =
+        multipliesBaseColorAlpha && baseColorTexture
+            ? await MultiplyTexturesAsync(
+                  `${name} (opacity times base color alpha)`,
+                  CreateTextureOperand(baseColorTexture, TextureChannel.A),
+                  CreateTextureOperand(opacityTexture, opacityChannel === 3 ? TextureChannel.A : TextureChannel.R),
+                  scene,
+                  undefined,
+                  undefined,
+                  { samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE }
+              )
+            : null;
+    let merged: ProceduralTexture;
+    try {
+        merged = await MergeTexturesAsync(
+            name,
+            {
+                ...CreateRGBAConfiguration(
+                    baseColorTexture ? CreateTextureInput(baseColorTexture, 0) : CreateConstantInput(1.0),
+                    baseColorTexture ? CreateTextureInput(baseColorTexture, 1) : CreateConstantInput(1.0),
+                    baseColorTexture ? CreateTextureInput(baseColorTexture, 2) : CreateConstantInput(1.0),
+                    product ? CreateTextureInput(product.texture!, 0) : CreateTextureInput(opacityTexture, opacityChannel)
+                ),
+                sharedSampling: true,
+            },
+            scene
+        );
+    } finally {
+        product?.dispose?.();
+    }
     // The merger writes a texture sampled as the nearest texel.
     merged.updateSamplingMode(samplingMode);
     if (textureScale === 1) {
@@ -1039,9 +1074,10 @@ export class GLTFMaterialExporter {
                     if (babylonPBRMaterial.geometryOpacityTexture) {
                         // Merge baseColor and opacity
                         // The merge bakes input transforms, so the cache key must include each input's sampling state, the
-                        // scale of the opacity and the sampling mode of the result, captured once with the merge
+                        // channel, scale and base color alpha of the opacity and the sampling mode of the result, captured once
+                        // with the merge
                         const merge = _PlanOpenPBRBaseColorOpacityMerge(babylonPBRMaterial, albedoTexture);
-                        const mergedId = `baseColorOpacity|${GetSampledTextureKey(merge.baseColorTexture, "none")}|${GetSampledTextureKey(merge.opacityTexture, "none")}|${merge.textureScale}|${merge.samplingMode}`;
+                        const mergedId = `baseColorOpacity|${GetSampledTextureKey(merge.baseColorTexture, "none")}|${GetSampledTextureKey(merge.opacityTexture, "none")}|${merge.opacityChannel}|${merge.multipliesBaseColorAlpha}|${merge.textureScale}|${merge.samplingMode}`;
                         const glTFTexture = this._textureMap.get(mergedId);
                         if (glTFTexture) {
                             glTFPbrMetallicRoughness.baseColorTexture = glTFTexture;

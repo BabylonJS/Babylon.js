@@ -131,6 +131,37 @@ describe("OpenPBRMaterial alpha test texture", () => {
             expect(material._getRedChannelAlphaTestTexture()).toBeNull();
         });
 
+        it.each(transparencyModes)(
+            "is the geometry opacity texture, read from its alpha channel, when useGeometryOpacityFromTextureAlpha is set in the %s transparency mode",
+            (_, mode) => {
+                const material = new OpenPBRMaterial("mat", scene);
+                material.transparencyMode = mode;
+                const geometryOpacityTexture = createTexture();
+                material.geometryOpacityTexture = geometryOpacityTexture;
+                material.useGeometryOpacityFromTextureAlpha = true;
+
+                // The passes that read the alpha channel of getAlphaTestTexture() read the channel the color pass reads.
+                expect(material.getAlphaTestTexture()).toBe(geometryOpacityTexture);
+                expect(material._getRedChannelAlphaTestTexture()).toBeNull();
+
+                // The color pass alpha tests the geometry opacity texture, not the base color alpha, when it has both.
+                withBaseColorAlpha(material);
+                expect(material.getAlphaTestTexture()).toBe(geometryOpacityTexture);
+                expect(material._getRedChannelAlphaTestTexture()).toBeNull();
+
+                // Back to the red channel.
+                material.useGeometryOpacityFromTextureAlpha = false;
+                expect(material.getAlphaTestTexture()).toBeNull();
+                expect(material._getRedChannelAlphaTestTexture()).toBe(geometryOpacityTexture);
+
+                // Without a geometry opacity texture, the selection changes nothing.
+                material.useGeometryOpacityFromTextureAlpha = true;
+                material.geometryOpacityTexture = null;
+                expect(material.getAlphaTestTexture()).toBe(mode === Material.MATERIAL_OPAQUE ? null : material.baseColorTexture);
+                expect(material._getRedChannelAlphaTestTexture()).toBeNull();
+            }
+        );
+
         it("is null while scene textures are disabled, as the color pass then samples no texture", () => {
             const material = new OpenPBRMaterial("mat", scene);
             material.transparencyMode = Material.MATERIAL_ALPHATEST;
@@ -141,7 +172,13 @@ describe("OpenPBRMaterial alpha test texture", () => {
             material.geometryOpacityTexture = createTexture(false);
             expect(material._getRedChannelAlphaTestTexture()).toBeNull();
 
+            material.useGeometryOpacityFromTextureAlpha = true;
+            expect(material.getAlphaTestTexture()).toBeNull();
+            expect(material._getRedChannelAlphaTestTexture()).toBeNull();
+
             scene.texturesEnabled = true;
+            expect(material.getAlphaTestTexture()).toBe(material.geometryOpacityTexture);
+            material.useGeometryOpacityFromTextureAlpha = false;
             expect(material._getRedChannelAlphaTestTexture()).toBe(material.geometryOpacityTexture);
             material.geometryOpacityTexture = null;
             expect(material.getAlphaTestTexture()).toBe(baseColorTexture);
@@ -172,6 +209,15 @@ describe("OpenPBRMaterial alpha test texture", () => {
             withBaseColorAlpha(material);
             material.geometryOpacityTexture = createTexture(false);
             material.geometryOpacityTexture.level = 0.5;
+            expect(material._getAlphaTestFactor()).toBe(0.25);
+        });
+
+        it("is the geometry opacity times the level of the geometry opacity texture, whose alpha channel the color pass alpha tests", () => {
+            const material = alphaTestedMaterial();
+            withBaseColorAlpha(material);
+            material.geometryOpacityTexture = createTexture();
+            material.geometryOpacityTexture.level = 0.5;
+            material.useGeometryOpacityFromTextureAlpha = true;
             expect(material._getAlphaTestFactor()).toBe(0.25);
         });
 
@@ -296,6 +342,30 @@ describe("OpenPBRMaterial alpha test texture", () => {
             expect(depthDefines).toContain("#define ALPHAFROMRED");
         });
 
+        it.each([
+            ["", {}],
+            [", when the shadow generator uses the opacity texture", { useOpacityTextureForTransparentShadow: true }],
+        ])("alpha test the alpha channel of the geometry opacity texture in the shadow and depth maps when the material reads it%s", async (_name, options) => {
+            const texture = (material.geometryOpacityTexture = createTexture());
+            material.useGeometryOpacityFromTextureAlpha = true;
+
+            const shadowDefines = await shadowDefinesAsync(options);
+            expect(shadowDefines).toContain("#define ALPHATEXTURE");
+            expect(shadowDefines).toContain("#define ALPHATESTVALUE 0.25");
+            expect(shadowDefines).toContain("#define ALPHATESTFACTOR");
+            expect(shadowDefines).not.toContain("#define ALPHAFROMRED");
+            expect((generator as unknown as { _opacityTexture: unknown })._opacityTexture).toBe(texture);
+
+            const depthDefines = await depthDefinesAsync();
+            expect(depthDefines).toContain("#define ALPHATEST");
+            expect(depthDefines).not.toContain("#define ALPHAFROMRED");
+
+            // Back to the red channel, on the same material.
+            material.useGeometryOpacityFromTextureAlpha = false;
+            expect(await shadowDefinesAsync(options)).toContain("#define ALPHAFROMRED");
+            expect(await depthDefinesAsync()).toContain("#define ALPHAFROMRED");
+        });
+
         it("alpha test the geometry opacity texture in the shadow map when it uses the opacity texture", async () => {
             material.geometryOpacityTexture = createTexture(false);
 
@@ -380,6 +450,25 @@ describe("OpenPBRMaterial alpha test texture", () => {
             expect(generator.isReady(mesh.subMeshes[0], false, true)).toBe(false);
         });
 
+        it.each([
+            ["", false],
+            [", when the shadow generator uses the opacity texture", true],
+        ])(
+            "dither the soft shadow of a blended caster with the alpha channel of the geometry opacity texture when the material reads it%s",
+            async (_name, useOpacityTextureForTransparentShadow) => {
+                material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+                withBaseColorAlpha(material);
+                const texture = (material.geometryOpacityTexture = createTexture());
+                material.useGeometryOpacityFromTextureAlpha = true;
+
+                const shadowDefines = await shadowDefinesAsync({ useOpacityTextureForTransparentShadow, enableSoftTransparentShadow: true });
+                expect(shadowDefines).toContain("#define ALPHATEXTURE");
+                expect(shadowDefines).not.toContain("#define ALPHAFROMRED");
+                expect(shadowDefines).not.toContain("#define ALPHATESTVALUE");
+                expect((generator as unknown as { _opacityTexture: unknown })._opacityTexture).toBe(texture);
+            }
+        );
+
         it("dither the soft shadow of a blended caster with the luminance of a texture that gets its alpha from RGB", async () => {
             material.transparencyMode = Material.MATERIAL_ALPHABLEND;
             withBaseColorAlpha(material).getAlphaFromRGB = true;
@@ -399,6 +488,40 @@ describe("OpenPBRMaterial alpha test texture", () => {
                 expect(alphaFromRGBValues()).not.toEqual([]);
             });
             expect(new Set(alphaFromRGBValues())).toEqual(new Set([1]));
+        });
+
+        // The soft transparent shadow of a blended caster takes the luminance of a texture that gets its alpha from RGB, unless
+        // the material chose the channel it reads: with useGeometryOpacityFromTextureAlpha, it reads the alpha whatever
+        // getAlphaFromRGB says. Without a geometry opacity texture, the base color texture's luminance is the control.
+        it.each([
+            ["the alpha channel of the geometry opacity texture", true, false, 0],
+            ["the alpha channel of the geometry opacity texture, when the shadow generator uses the opacity texture", true, true, 0],
+            ["the luminance of the base color texture, as a control", false, false, 1],
+        ])("dither the soft shadow of a blended caster with %s", async (_name, withOpacityTexture, useOpacityTextureForTransparentShadow, expected) => {
+            material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            withBaseColorAlpha(material).getAlphaFromRGB = true;
+            if (withOpacityTexture) {
+                material.geometryOpacityTexture = createTexture();
+                material.geometryOpacityTexture.getAlphaFromRGB = true;
+                material.useGeometryOpacityFromTextureAlpha = true;
+            }
+            (scene.activeCamera as FreeCamera).setTarget(Vector3.Zero());
+            const generator = new ShadowGenerator(64, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
+            generator.transparencyShadow = true;
+            generator.enableSoftTransparentShadow = true;
+            generator.useOpacityTextureForTransparentShadow = useOpacityTextureForTransparentShadow;
+            generator.addShadowCaster(mesh);
+            const setFloat2 = vi.spyOn(Effect.prototype, "setFloat2");
+            const alphaFromRGBValues = () =>
+                setFloat2.mock.calls
+                    .filter(([uniform], call) => uniform === "softTransparentShadowSM" && (setFloat2.mock.contexts[call] as Effect).name === "shadowMap")
+                    .map(([, , y]) => y);
+            await vi.waitFor(() => {
+                scene.render();
+                expect(alphaFromRGBValues()).not.toEqual([]);
+            });
+            expect(new Set(alphaFromRGBValues())).toEqual(new Set([expected]));
+            expect((generator as unknown as { _opacityTexture: unknown })._opacityTexture).toBe(withOpacityTexture ? material.geometryOpacityTexture : material.baseColorTexture);
         });
 
         it("bind the geometry opacity as the depth renderer's alpha test factor", async () => {

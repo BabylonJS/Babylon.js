@@ -60,6 +60,13 @@ export const OpenPBRMaterialBaseProperties: FunctionComponent<{ material: OpenPB
                 material={material}
             />
             <BoundProperty
+                component={CheckboxPropertyLine}
+                label="Alpha from Base Color Texture"
+                target={material}
+                propertyKey="useAlphaFromBaseColorTexture"
+                description="When enabled, the alpha channel of the base color texture multiplies the geometry opacity, as glTF's base color alpha does."
+            />
+            <BoundProperty
                 component={SyncedSliderPropertyLine}
                 label="Base Metalness"
                 target={material}
@@ -145,6 +152,13 @@ export const OpenPBRMaterialSpecularProperties: FunctionComponent<{ material: Op
                 defaultValue={null}
                 onLink={(texture) => void texture}
                 material={material}
+            />
+            <BoundProperty
+                component={CheckboxPropertyLine}
+                label="Specular Weight from Texture Alpha"
+                target={material}
+                propertyKey="useSpecularWeightFromTextureAlpha"
+                description="When enabled, the specular weight is read from the alpha channel of the specular weight texture, as glTF's KHR_materials_specular stores it, rather than from its red channel."
             />
             <BoundProperty
                 component={Color3PropertyLine}
@@ -520,6 +534,13 @@ export const OpenPBRMaterialCoatProperties: FunctionComponent<{ material: OpenPB
                 material={material}
             />
             <BoundProperty
+                component={CheckboxPropertyLine}
+                label="Coat Roughness from Green Channel"
+                target={material}
+                propertyKey="useCoatRoughnessFromGreenChannel"
+                description="When enabled, the coat roughness is read from the green channel of the coat roughness texture, as glTF's KHR_materials_clearcoat stores it, rather than from its red channel."
+            />
+            <BoundProperty
                 component={SyncedSliderPropertyLine}
                 label="Coat Roughness Anisotropy"
                 target={material}
@@ -792,6 +813,13 @@ export const OpenPBRMaterialGeometryProperties: FunctionComponent<{ material: Op
                 defaultValue={null}
                 onLink={(texture) => void texture}
                 material={material}
+            />
+            <BoundProperty
+                component={CheckboxPropertyLine}
+                label="Geometry Opacity from Texture Alpha"
+                target={material}
+                propertyKey="useGeometryOpacityFromTextureAlpha"
+                description="When enabled, the geometry opacity is read from the alpha channel of the geometry opacity texture rather than from its red channel."
             />
             <BoundProperty
                 component={CheckboxPropertyLine}

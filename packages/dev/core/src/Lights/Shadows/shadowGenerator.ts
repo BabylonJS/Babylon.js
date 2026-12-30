@@ -900,6 +900,9 @@ export class ShadowGenerator implements IShadowGenerator {
     private _usesMaterialAlphaTest = false;
     // Whether the shadow map reads the alpha of _opacityTexture from its red channel (see Material._getRedChannelAlphaTestTexture())
     private _alphaFromRed = false;
+    // Whether the material reads the alpha of _opacityTexture from a channel it chose, red or alpha, whatever the texture's
+    // getAlphaFromRGB (see Material._getAlphaChannelOpacityTexture()), so a soft transparent shadow must not take its luminance
+    private _alphaChannelChosen = false;
 
     /**
      * @internal
@@ -1539,7 +1542,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
             if (isTransparent && this.enableSoftTransparentShadow) {
                 // A material's own alpha test, or a texture whose red channel holds the alpha, keeps its channel rather than the luminance
-                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest && !this._alphaFromRed;
+                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest && !this._alphaChannelChosen;
                 effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
@@ -1801,6 +1804,7 @@ export class ShadowGenerator implements IShadowGenerator {
         this._opacityTexture = null;
         this._usesMaterialAlphaTest = false;
         this._alphaFromRed = false;
+        this._alphaChannelChosen = false;
 
         if (!material) {
             return false;
@@ -1860,15 +1864,15 @@ export class ShadowGenerator implements IShadowGenerator {
                     // testing: a hard transparent shadow is solid, and does not wait for the texture. A custom shadow map shader can
                     // read it in any case.
                     if (this.useOpacityTextureForTransparentShadow) {
-                        // A texture whose red channel holds the alpha that the material tests is its opacity texture
-                        const redChannelTexture = material._getRedChannelAlphaTestTexture();
-                        this._alphaFromRed = !!redChannelTexture;
-                        this._opacityTexture = redChannelTexture ?? (material as any).opacityTexture;
+                        // The opacity texture, read from its red channel when the material alpha tests that channel of it
+                        this._opacityTexture = material._getOpacityTexture();
+                        this._alphaFromRed = !!this._opacityTexture && this._opacityTexture === material._getRedChannelAlphaTestTexture();
                     } else {
                         this._opacityTexture = material.getAlphaTestTexture();
                     }
                 }
                 if (this._opacityTexture) {
+                    this._alphaChannelChosen = this._alphaFromRed || this._opacityTexture === material._getAlphaChannelOpacityTexture();
                     if (!this._opacityTexture.isReady()) {
                         return false;
                     }

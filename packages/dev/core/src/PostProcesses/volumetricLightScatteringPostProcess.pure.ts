@@ -340,6 +340,8 @@ export class VolumetricLightScatteringPostProcess extends PostProcess {
                 "bakedVertexAnimationTextureSizeInverted",
                 "bakedVertexAnimationTime",
                 "bakedVertexAnimationTexture",
+                "alphaCutOff",
+                "alphaTestFactor",
             ];
             const samplers = ["diffuseSampler", "morphTargets", "boneSampler", "bakedVertexAnimationTexture"];
 
@@ -495,13 +497,15 @@ export class VolumetricLightScatteringPostProcess extends PostProcess {
                 } else {
                     effect.setMatrix("viewProjection", scene.getTransformMatrix());
 
-                    // Alpha test
+                    // Alpha test, with the material's cutoff and the constants its alpha test multiplies the texture's alpha by
                     if (material.needAlphaTestingForMesh(effectiveMesh)) {
                         const alphaTexture = material.getAlphaTestTexture();
 
                         if (alphaTexture) {
                             effect.setTexture("diffuseSampler", alphaTexture);
                             effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
+                            effect.setFloat("alphaCutOff", (material as any).alphaCutOff ?? 0.4);
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
                         }
                     }
 

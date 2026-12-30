@@ -5,6 +5,8 @@ varying vUV: vec2f;
 #if defined(ALPHATEST)
 var diffuseSamplerSampler: sampler;
 var diffuseSampler: texture_2d<f32>;
+uniform alphaCutOff: f32;
+uniform alphaTestFactor: f32;
 #endif
 
 
@@ -15,7 +17,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #if defined(ALPHATEST)
     let diffuseColor: vec4f = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV);
 
-    if (diffuseColor.a < 0.4) {
+    if (diffuseColor.a * uniforms.alphaTestFactor < uniforms.alphaCutOff) {
         discard;
     }
 #endif
