@@ -16,6 +16,7 @@ import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type Mesh } from "../Meshes/mesh.pure";
 import { Color4 } from "../Maths/math.color.pure";
 import { _WarnImport } from "../Misc/devTools";
+import { GetColorAttachmentBytesPerSample } from "../Materials/Textures/textureHelper.functions";
 import { type Observer } from "../Misc/observable.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type ThinEngine } from "../Engines/thinEngine.pure";
@@ -300,7 +301,8 @@ export class GeometryBufferRenderer {
     private _enableIrradiance: boolean = false;
     private _enableObjectId: boolean = false;
     private _enableMeshBlendTag: boolean = false;
-    private _depthFormat: number;
+    // undefined until a caller asks for one
+    private _depthFormat?: number;
     private _clearColor = new Color4(0, 0, 0, 0);
     private _clearDepthColor = new Color4(0, 0, 0, 1); // sets an invalid value by default - depth in the depth texture is view.z, so 0 is not possible because view.z can't be less than camera.minZ
 
@@ -505,12 +507,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not object's depths are enabled for the G buffer.
      */
     public set enableDepth(enable: boolean) {
-        this._enableDepth = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableDepth", "_depthIndex", enable);
     }
 
     /**
@@ -524,12 +521,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not object's normals are enabled for the G buffer.
      */
     public set enableNormal(enable: boolean) {
-        this._enableNormal = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableNormal", "_normalIndex", enable);
     }
 
     /**
@@ -543,13 +535,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not objects positions are enabled for the G buffer.
      */
     public set enablePosition(enable: boolean) {
-        this._enablePosition = enable;
-
-        // PrePass handles index and texture links
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enablePosition", "_positionIndex", enable);
     }
 
     /**
@@ -563,15 +549,10 @@ export class GeometryBufferRenderer {
      * Sets whether or not objects velocities are enabled for the G buffer.
      */
     public set enableVelocity(enable: boolean) {
-        this._enableVelocity = enable;
+        this._setOutput("_enableVelocity", "_velocityIndex", enable);
 
         if (!enable) {
             this._previousTransformationMatrices = {};
-        }
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
         }
     }
 
@@ -586,12 +567,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not object's linear velocities are enabled for the G buffer.
      */
     public set enableVelocityLinear(enable: boolean) {
-        this._enableVelocityLinear = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableVelocityLinear", "_velocityLinearIndex", enable);
     }
 
     /**
@@ -609,12 +585,7 @@ export class GeometryBufferRenderer {
      * pbr.useMetallnessFromMetallicTextureBlue = true;
      */
     public set enableReflectivity(enable: boolean) {
-        this._enableReflectivity = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableReflectivity", "_reflectivityIndex", enable);
     }
 
     /**
@@ -625,12 +596,7 @@ export class GeometryBufferRenderer {
     }
 
     public set enableScreenspaceDepth(enable: boolean) {
-        this._enableScreenspaceDepth = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableScreenspaceDepth", "_screenspaceDepthIndex", enable);
     }
 
     /**
@@ -644,12 +610,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not objects irradiance are enabled for the G buffer.
      */
     public set enableIrradiance(enable: boolean) {
-        this._enableIrradiance = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableIrradiance", "_irradianceIndex", enable);
     }
 
     /**
@@ -675,23 +636,9 @@ export class GeometryBufferRenderer {
             throw new Error("GeometryBufferRenderer: object ID textures currently require samples to be 1");
         }
 
-        if (enable && !this._enableObjectId && !this._linkedWithPrePass) {
-            const engine = this._scene.getEngine();
-            const maxDrawBuffers = Math.min(engine.getCaps().maxDrawBuffers ?? 1, 8);
-            const attachmentCount = this._assignRenderTargetIndices()[0] + 1;
-            if (engine.getCaps().drawBuffersExtension && attachmentCount > maxDrawBuffers) {
-                throw new Error(`GeometryBufferRenderer: ${attachmentCount} color attachments were requested, but this engine supports at most ${maxDrawBuffers}`);
-            }
-        }
-
-        this._enableObjectId = enable;
+        this._setOutput("_enableObjectId", "_objectIdIndex", enable);
         if (!enable) {
             this._objectIdIndex = -1;
-        }
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
         }
     }
 
@@ -732,23 +679,11 @@ export class GeometryBufferRenderer {
             if (this.samples !== 1) {
                 throw new Error("GeometryBufferRenderer: mesh-blending tag textures require samples to be 1");
             }
-            if (!this._enableMeshBlendTag) {
-                const maxDrawBuffers = Math.min(engine.getCaps().maxDrawBuffers ?? 1, 8);
-                const attachmentCount = this._assignRenderTargetIndices()[0] + 1;
-                if (engine.getCaps().drawBuffersExtension && attachmentCount > maxDrawBuffers) {
-                    throw new Error(`GeometryBufferRenderer: ${attachmentCount} color attachments were requested, but this engine supports at most ${maxDrawBuffers}`);
-                }
-            }
         }
 
-        this._enableMeshBlendTag = enable;
+        this._setOutput("_enableMeshBlendTag", "_meshBlendTagIndex", enable);
         if (!enable) {
             this._meshBlendTagIndex = -1;
-        }
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
         }
     }
 
@@ -802,19 +737,20 @@ export class GeometryBufferRenderer {
      * @param ratioOrDimensions How big is the buffer related to the main canvas (default: 1). You can also directly pass a width and height for the generated textures
      * @param depthFormat Format of the depth texture (default: Constants.TEXTUREFORMAT_DEPTH16)
      * @param textureTypesAndFormats The types, formats and optional sampling modes of textures to create as render targets.
-     * If not provided, all textures will be RGBA and float or half float, depending on the engine capabilities.
+     * If not provided, all textures will be RGBA and float or half float, depending on the engine capabilities. Where the engine limits the
+     * bytes per sample (WebGPU) and they do not fit, the textures without a provided format get smaller ones.
      */
     constructor(
         scene: Scene,
         ratioOrDimensions: number | { width: number; height: number } = 1,
-        depthFormat = Constants.TEXTUREFORMAT_DEPTH16,
+        depthFormat?: number,
         textureTypesAndFormats?: { [key: number]: IGeometryBufferTextureTypeAndFormat }
     ) {
         this._scene = scene;
         this._ratioOrDimensions = ratioOrDimensions;
         this._useUbo = scene.getEngine().supportsUniformBuffers;
         this._depthFormat = depthFormat;
-        this._textureTypesAndFormats = textureTypesAndFormats || {};
+        this._textureTypesAndFormats = { ...textureTypesAndFormats };
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         this._initShaderSourceAsync();
@@ -824,6 +760,38 @@ export class GeometryBufferRenderer {
 
         // Render target
         this._createRenderTargets();
+    }
+
+    /**
+     * @internal
+     * Takes over what a later caller of Scene.enableGeometryBufferRenderer asks for, as far as the renderer does not have it yet
+     */
+    public _addRequestedFormats(depthFormat?: number, textureTypesAndFormats?: { [key: number]: IGeometryBufferTextureTypeAndFormat }): void {
+        // in the order of the texture type constants
+        const enabled = [
+            this._enableDepth,
+            this._enableNormal,
+            this._enablePosition,
+            this._enableVelocity,
+            this._enableReflectivity,
+            this._enableScreenspaceDepth,
+            this._enableVelocityLinear,
+            this._enableIrradiance,
+        ];
+        for (const key in textureTypesAndFormats) {
+            const type = Number(key);
+            if (!enabled[type]) {
+                this._textureTypesAndFormats[type] ??= textureTypesAndFormats[type];
+            }
+        }
+
+        if (depthFormat !== undefined && this._depthFormat === undefined) {
+            this._depthFormat = depthFormat;
+            if (depthFormat !== Constants.TEXTUREFORMAT_DEPTH16 && !this._linkedWithPrePass) {
+                this.dispose();
+                this._createRenderTargets();
+            }
+        }
     }
 
     private _shadersLoaded = false;
@@ -1559,13 +1527,12 @@ export class GeometryBufferRenderer {
         return [count, textureNames, textureTypesAndFormats];
     }
 
-    protected _createRenderTargets(): void {
+    // The types, formats and sampling modes of the color textures: the requested ones, and for the others the best the engine can render
+    private _getColorTextureSettings(requested: Array<IGeometryBufferTextureTypeAndFormat | undefined>): [number[], number[], number[]] {
         const engine = this._scene.getEngine();
-        const [count, textureNames, textureTypesAndFormat] = this._assignRenderTargetIndices();
-
         const maxDrawBuffers = Math.min(engine.getCaps().maxDrawBuffers ?? 1, 8);
-        if (engine.getCaps().drawBuffersExtension && count > maxDrawBuffers) {
-            throw new Error(`GeometryBufferRenderer: ${count} color attachments were requested, but this engine supports at most ${maxDrawBuffers}`);
+        if (engine.getCaps().drawBuffersExtension && requested.length > maxDrawBuffers) {
+            throw new Error(`GeometryBufferRenderer: ${requested.length} color attachments were requested, but this engine supports at most ${maxDrawBuffers}`);
         }
 
         let type = Constants.TEXTURETYPE_UNSIGNED_BYTE;
@@ -1575,23 +1542,103 @@ export class GeometryBufferRenderer {
             type = Constants.TEXTURETYPE_HALF_FLOAT;
         }
 
-        const dimensions = this._getRenderTargetDimensions();
-
         const textureTypes: number[] = [];
         const textureFormats: number[] = [];
         const samplingModes: number[] = [];
 
-        for (const typeAndFormat of textureTypesAndFormat) {
-            if (typeAndFormat) {
-                textureTypes.push(typeAndFormat.textureType);
-                textureFormats.push(typeAndFormat.textureFormat);
-                samplingModes.push(typeAndFormat.samplingMode ?? Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
-            } else {
-                textureTypes.push(type);
-                textureFormats.push(Constants.TEXTUREFORMAT_RGBA);
-                samplingModes.push(Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
+        for (const typeAndFormat of requested) {
+            textureTypes.push(typeAndFormat?.textureType ?? type);
+            textureFormats.push(typeAndFormat?.textureFormat ?? Constants.TEXTUREFORMAT_RGBA);
+            samplingModes.push(typeAndFormat?.samplingMode ?? Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
+        }
+
+        const maxBytes = engine.getCaps().maxColorAttachmentBytesPerSample;
+        if (maxBytes !== undefined) {
+            const depthIndices = [this._enableDepth ? this._depthIndex : -1, this._enableScreenspaceDepth ? this._screenspaceDepthIndex : -1];
+            const positionIndex = this._enablePosition ? this._positionIndex : -1;
+            let bytes = GetColorAttachmentBytesPerSample(textureTypes, textureFormats);
+
+            // As far as needed, for the textures without a requested format: one channel for the depths, which loses nothing, then half
+            // floats for the others except the position, then for the position too. Half float depths would show as stripes in the reflections
+            for (let step = 0; step < 3 && bytes > maxBytes; step++) {
+                for (let i = 0; i < requested.length; i++) {
+                    if (requested[i]) {
+                        continue;
+                    }
+                    if (depthIndices.indexOf(i) !== -1) {
+                        textureFormats[i] = Constants.TEXTUREFORMAT_RED;
+                    } else if (step === 2 || (step === 1 && i !== positionIndex)) {
+                        textureTypes[i] = Constants.TEXTURETYPE_HALF_FLOAT;
+                    }
+                }
+                bytes = GetColorAttachmentBytesPerSample(textureTypes, textureFormats);
+            }
+
+            if (bytes > maxBytes) {
+                throw new Error(
+                    `GeometryBufferRenderer: the color attachments take ${bytes} bytes per sample, but this engine supports at most ${maxBytes}. ` +
+                        `Enable fewer textures, or create the WebGPUEngine with the option setMaximumLimits.`
+                );
             }
         }
+
+        return [textureTypes, textureFormats, samplingModes];
+    }
+
+    private _setOutput(
+        enabledKey:
+            | "_enableDepth"
+            | "_enableNormal"
+            | "_enablePosition"
+            | "_enableVelocity"
+            | "_enableVelocityLinear"
+            | "_enableReflectivity"
+            | "_enableScreenspaceDepth"
+            | "_enableIrradiance"
+            | "_enableObjectId"
+            | "_enableMeshBlendTag",
+        indexKey:
+            | "_depthIndex"
+            | "_normalIndex"
+            | "_positionIndex"
+            | "_velocityIndex"
+            | "_velocityLinearIndex"
+            | "_reflectivityIndex"
+            | "_screenspaceDepthIndex"
+            | "_irradianceIndex"
+            | "_objectIdIndex"
+            | "_meshBlendTagIndex",
+        enable: boolean
+    ): void {
+        const wasEnabled = this[enabledKey];
+        const index = this[indexKey];
+
+        this[enabledKey] = enable;
+
+        // PrePass handles index and texture links
+        if (this._linkedWithPrePass) {
+            return;
+        }
+
+        try {
+            this._getColorTextureSettings(this._assignRenderTargetIndices()[2]);
+        } catch (e) {
+            // The engine cannot render one more texture: keep the current ones
+            this[enabledKey] = wasEnabled;
+            this._assignRenderTargetIndices();
+            this[indexKey] = index;
+            throw e;
+        }
+
+        this.dispose();
+        this._createRenderTargets();
+    }
+
+    protected _createRenderTargets(): void {
+        const engine = this._scene.getEngine();
+        const [count, textureNames, textureTypesAndFormat] = this._assignRenderTargetIndices();
+        const [textureTypes, textureFormats, samplingModes] = this._getColorTextureSettings(textureTypesAndFormat);
+        const dimensions = this._getRenderTargetDimensions();
 
         const normalType = textureTypes[this._normalIndex];
         this._normalsAreUnsigned = normalType === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV || normalType === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
@@ -1601,7 +1648,14 @@ export class GeometryBufferRenderer {
             dimensions,
             count,
             this._scene,
-            { generateMipMaps: false, generateDepthTexture: true, types: textureTypes, formats: textureFormats, samplingModes, depthTextureFormat: this._depthFormat },
+            {
+                generateMipMaps: false,
+                generateDepthTexture: true,
+                types: textureTypes,
+                formats: textureFormats,
+                samplingModes,
+                depthTextureFormat: this._depthFormat ?? Constants.TEXTUREFORMAT_DEPTH16,
+            },
             textureNames.concat("gBuffer_DepthBuffer")
         );
         if (!this.isSupported) {

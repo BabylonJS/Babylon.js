@@ -2399,6 +2399,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             maxRenderTextureSize: this._deviceLimits.maxTextureDimension2D,
             maxVertexAttribs: this._deviceLimits.maxVertexAttributes,
             maxDrawBuffers: 8,
+            maxColorAttachmentBytesPerSample: this._deviceLimits.maxColorAttachmentBytesPerSample,
             maxVaryingVectors: this._deviceLimits.maxInterStageShaderVariables,
             maxFragmentUniformVectors: Math.floor(this._deviceLimits.maxUniformBufferBindingSize / 4),
             maxVertexUniformVectors: Math.floor(this._deviceLimits.maxUniformBufferBindingSize / 4),

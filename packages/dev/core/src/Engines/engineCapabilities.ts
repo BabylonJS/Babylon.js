@@ -15,6 +15,8 @@ export interface EngineCapabilities {
     maxSamples?: number;
     /** Maximum draw buffers */
     maxDrawBuffers?: number;
+    /** Maximum number of bytes per sample of the color outputs of a fragment shader (undefined when the engine has no such limit) */
+    maxColorAttachmentBytesPerSample?: number;
     /** Maximum cube texture size */
     maxCubemapTextureSize: number;
     /** Maximum render texture size */

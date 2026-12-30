@@ -82,3 +82,39 @@ export function HasStencilAspect(format: number): boolean {
         format === Constants.TEXTUREFORMAT_STENCIL8
     );
 }
+
+/**
+ * Gets the bytes per sample a set of color attachments costs against the WebGPU limit maxColorAttachmentBytesPerSample
+ * @param types Texture types of the attachments, in attachment order
+ * @param formats Texture formats of the attachments, in attachment order
+ * @returns The number of bytes per sample
+ * @internal
+ */
+export function GetColorAttachmentBytesPerSample(types: number[], formats: number[]): number {
+    // https://www.w3.org/TR/webgpu/#abstract-opdef-calculating-color-attachment-bytes-per-sample
+    let total = 0;
+    for (let i = 0; i < types.length; i++) {
+        const type = types[i];
+        const format = formats[i];
+        let alignment = 4;
+        // rgb10a2 and rg11b10ufloat
+        let cost = 8;
+        if (type !== Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV && type !== Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV) {
+            if (type === Constants.TEXTURETYPE_UNSIGNED_BYTE || type === Constants.TEXTURETYPE_BYTE) {
+                alignment = 1;
+            } else if (type === Constants.TEXTURETYPE_HALF_FLOAT || type === Constants.TEXTURETYPE_SHORT || type === Constants.TEXTURETYPE_UNSIGNED_SHORT) {
+                alignment = 2;
+            }
+            let channels = 4;
+            if (format === Constants.TEXTUREFORMAT_RED || format === Constants.TEXTUREFORMAT_RED_INTEGER) {
+                channels = 1;
+            } else if (format === Constants.TEXTUREFORMAT_RG || format === Constants.TEXTUREFORMAT_RG_INTEGER) {
+                channels = 2;
+            }
+            // The normalized 8 bit formats of four channels cost twice their size
+            cost = alignment === 1 && channels === 4 && format !== Constants.TEXTUREFORMAT_RGBA_INTEGER ? 8 : alignment * channels;
+        }
+        total = Math.ceil(total / alignment) * alignment + cost;
+    }
+    return total;
+}
