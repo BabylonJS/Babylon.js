@@ -345,4 +345,133 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
         expect(result.alsoEmissive.specularColor![2]).toBe(result.alsoEmissive.emissive![2]);
         expect(result.alsoEmissive.roots, "the texture resolves to its export as stored").toEqual(result.alsoEmissive.emissive);
     });
+
+    // A DXT5 texture that is both the emissive texture and the metallic reflectance texture (the glTF specular weight, read
+    // from alpha). glTF cannot store it and it has no image file, so the emissive slot reads it back by drawing it, and the
+    // weight reuses that image, alpha included. The engine's color writes are:
+    // - on: on throughout;
+    // - offAtTheDraw: off from when the readback creates its render target, back on in a microtask, after the draw, so they
+    //   are on both before and after the readback;
+    // - off: off throughout;
+    // - offWithScissor: off throughout, with a scissor test on the first texel.
+    for (const colorWrites of ["on", "offAtTheDraw", "off", "offWithScissor"] as const) {
+        test(`reuses for the specular weight the alpha the emissive slot drew from a shared DXT5 texture (color writes ${colorWrites})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+            const result = await page.evaluate(async (colorWrites) => {
+                const scene = window.scene!;
+                const engine = scene.getEngine();
+                if (!engine.getCaps().s3tc) {
+                    return { unsupported: true as const };
+                }
+                const material = new BABYLON.PBRMaterial("specular", scene);
+                material.metallic = 0;
+                material.roughness = 0.5;
+                material.metallicF0Factor = 0.5;
+                material.emissiveColor = BABYLON.Color3.White();
+                BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene).material = material;
+                // One DXT5 block, which every texel of the 4x4 texture takes: alpha 200, and the RGB565 color (16, 32, 8), which
+                // decodes to (132, 130, 66).
+                const block = new Uint8Array([200, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x84, 0x08, 0x84, 0, 0, 0, 0]);
+                const shared = new BABYLON.Texture(null, scene, true, false, BABYLON.Texture.NEAREST_SAMPLINGMODE);
+                shared._texture = engine.createRawTexture(
+                    block,
+                    4,
+                    4,
+                    BABYLON.Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5,
+                    false,
+                    false,
+                    BABYLON.Texture.NEAREST_SAMPLINGMODE,
+                    "COMPRESSED_RGBA_S3TC_DXT5_EXT"
+                );
+                shared.name = "shared";
+                shared.gammaSpace = false;
+                material.emissiveTexture = shared;
+                material.metallicReflectanceTexture = shared;
+
+                // The readback draws into a render target of its own, which it creates right before the draw.
+                const colorWritesAtTheDraws: boolean[] = [];
+                scene.onNewTextureAddedObservable.add((texture) => {
+                    if (!(texture instanceof BABYLON.RenderTargetTexture)) {
+                        return;
+                    }
+                    if (colorWrites === "offAtTheDraw") {
+                        engine.setColorWrite(false);
+                        queueMicrotask(() => engine.setColorWrite(true));
+                    }
+                    colorWritesAtTheDraws.push(engine.getColorWrite());
+                });
+                const warnings: string[] = [];
+                const warn = BABYLON.Logger.Warn;
+                BABYLON.Logger.Warn = (message) => {
+                    warnings.push(String(message));
+                };
+                const off = colorWrites === "off" || colorWrites === "offWithScissor";
+                engine.setColorWrite(!off);
+                if (colorWrites === "offWithScissor") {
+                    engine.enableScissor(0, 0, 1, 1);
+                }
+                let exported: Awaited<ReturnType<typeof BABYLON.GLTF2Export.GLTFAsync>>;
+                let colorWriteAfter: boolean;
+                let scissorAfter: unknown;
+                try {
+                    exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                    colorWriteAfter = engine.getColorWrite();
+                    scissorAfter = engine._scissorRectEnabled ? { ...engine._scissorRect } : null;
+                } finally {
+                    BABYLON.Logger.Warn = warn;
+                    engine.setColorWrite(true);
+                    engine.disableScissor();
+                }
+                const json = JSON.parse(exported.files["rt.gltf"] as string);
+                const gltfMaterial = json.materials[0];
+                // The texels of the image of an exported texture, alpha as stored.
+                const readImageAsync = async (textureIndex: number | undefined) => {
+                    if (textureIndex === undefined) {
+                        return null;
+                    }
+                    const image = json.images[json.textures[textureIndex].source];
+                    const bitmap = await createImageBitmap(exported.files[image.uri] as Blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+                    const context = Object.assign(document.createElement("canvas"), { width: bitmap.width, height: bitmap.height }).getContext("2d")!;
+                    context.drawImage(bitmap, 0, 0);
+                    const pixels = Array.from(context.getImageData(0, 0, bitmap.width, bitmap.height).data);
+                    return Array.from({ length: pixels.length / 4 }, (_, i) => pixels.slice(i * 4, i * 4 + 4));
+                };
+                const emissive = gltfMaterial.emissiveTexture?.index as number | undefined;
+                const weight = gltfMaterial.extensions?.KHR_materials_specular?.specularTexture?.index as number | undefined;
+                return {
+                    unsupported: false as const,
+                    colorWritesAtTheDraws,
+                    colorWriteAfter,
+                    scissorAfter,
+                    emissive: emissive ?? null,
+                    weight: weight ?? null,
+                    imageCount: (json.images?.length ?? 0) as number,
+                    emissiveTexels: await readImageAsync(emissive),
+                    weightTexels: await readImageAsync(weight),
+                    warnings,
+                };
+            }, colorWrites);
+
+            // The test device supports DXT5 compression; skip rather than pass vacuously on one that does not.
+            test.skip(result.unsupported, "DXT5 compressed textures are not supported");
+            if (result.unsupported) {
+                return;
+            }
+            // The texture is drawn once, for the emissive slot, with the color writes the case sets when the readback starts.
+            expect(result.colorWritesAtTheDraws, "the color writes when the readback starts").toEqual([colorWrites === "on"]);
+            // The export leaves the engine's color writes and scissor test as they were.
+            expect(result.colorWriteAfter, "the color writes after the export").toBe(colorWrites === "on" || colorWrites === "offAtTheDraw");
+            expect(result.scissorAfter, "the scissor test after the export").toEqual(colorWrites === "offWithScissor" ? { x: 0, y: 0, width: 1, height: 1 } : null);
+            // The readback writes the texels whatever the engine's color writes, so the emissive image has them, and the
+            // specular weight shares it, with the source alpha. The emissive slot reads the linear texture as previewed, with
+            // its RGB in display gamma (2.2).
+            const texels = Array.from({ length: 16 }, () => [...[132, 130, 66].map((byte) => Math.round(255 * (byte / 255) ** (1 / 2.2))), 200]);
+            expect(result.emissive, "the emissive texture").not.toBeNull();
+            expect(result.weight, "the specular weight shares the emissive texture").toBe(result.emissive);
+            expect(result.imageCount).toBe(1);
+            expect(channel(result.weightTexels!, 3), "the specular weight, in alpha").toEqual(channel(texels, 3));
+            expectTexelsClose(result.emissiveTexels, texels, 2, "the texels of the emissive image");
+            expect(result.warnings.filter((message) => message.includes("is not exported"))).toEqual([]);
+        });
+    }
 });

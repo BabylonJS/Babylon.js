@@ -2287,11 +2287,6 @@ export class GLTFMaterialExporter {
                 // Preserve texture mime type if defined, unless the channels are kept, which needs a lossless image
                 const mimeType = preserveChannels ? ImageMimeType.PNG : this._getImageMimeType(babylonTexture);
                 const size = babylonTexture.getSize();
-                // GetTextureDataAsync reads compressed texels by drawing them into an RGBA target without blending, which writes their alpha
-                // only while the engine writes color. Renderers that disable color writes enable them again before they return, so color
-                // writes that are enabled both before and after the readback were enabled for its draw.
-                const engine = internalTexture.getEngine();
-                const colorWrite = _IsCompressedTextureFormat(babylonTexture.textureFormat) && engine.getColorWrite();
                 // The texels read back are of the image the texture has, which can have been replaced, as while its bytes
                 // were looked up, so they are kept as those of this image only if it is still the texture's.
                 if (babylonTexture.getInternalTexture() !== internalTexture) {
@@ -2301,16 +2296,12 @@ export class GLTFMaterialExporter {
                 if (babylonTexture.getInternalTexture() !== internalTexture) {
                     throw new TextureSourceChangedError();
                 }
-                const wroteAlpha = colorWrite && engine.getColorWrite();
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
                 const imageIndex = await this._exportImageAsync(babylonTexture.name, imageData);
-                if (
-                    wroteAlpha &&
-                    mimeType === ImageMimeType.PNG &&
-                    babylonTexture.getInternalTexture() === internalTexture &&
-                    _IsCompressedTextureFormat(babylonTexture.textureFormat)
-                ) {
+                // GetTextureDataAsync reads compressed texels by drawing them into an RGBA target, without blending and with color
+                // writes on whatever the engine's, so the image has their alpha.
+                if (mimeType === ImageMimeType.PNG && babylonTexture.getInternalTexture() === internalTexture && _IsCompressedTextureFormat(babylonTexture.textureFormat)) {
                     this._alphaPreservingImages.add(imageIndex);
                 }
                 return imageIndex;
