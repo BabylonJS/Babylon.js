@@ -305,6 +305,10 @@ const renderSamplerLimitAsync = async (
                     }
                     // The material's defines are those it created the effect with, before any fallback.
                     const requested = drawWrapper()!.defines!.toString().split("\n");
+                    // PBRMaterial adds this define to its effect when the material doesn't use a uniform buffer, as on some CI devices.
+                    if (material instanceof B.PBRMaterial && !material._uniformBuffer.useUbo) {
+                        requested.push("#define DISABLE_MATERIAL_UNIFORM_BUFFER");
+                    }
                     const current = effect()!;
                     const compiledDefines = current.defines.split("\n");
                     return {
