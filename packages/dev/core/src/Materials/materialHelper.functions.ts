@@ -856,6 +856,43 @@ export function PrepareAttributesForInstances(attribs: string[], defines: Materi
 }
 
 /**
+ * @internal
+ * Adds fallbacks that drop the shadow of every shadowed light, alone at the given rank, before a mesh skinned on the GPU is
+ * switched to CPU skinning.
+ * HandleFallbacksForShadows only removes a light's shadow when SHADOWS is off, so a receiver whose shadow samplers take it past the
+ * fragment texture units would lose its secondary lights, or other features, and never its shadows. Switching to CPU skinning,
+ * which otherwise comes first, would change the mesh and leave the fragment samplers as they are.
+ * The defines of every lower rank are also removed before the switch to CPU skinning (see EffectFallbacks.addFallbackBeforeCPUSkinning).
+ * @param defines The defines of the effect, with its lights prepared
+ * @param fallbacks The effect fallbacks to add to
+ * @param maxSimultaneousLights The maximum number of lights allowed
+ * @param rank The rank of the shadows' fallbacks
+ * @returns the rank, or -1 if no light has a shadow and no fallback was added
+ */
+export function _AddShadowFallbacksBeforeCPUSkinning(defines: any, fallbacks: EffectFallbacks, maxSimultaneousLights: number, rank: number): number {
+    if (!defines["SHADOWS"]) {
+        return -1;
+    }
+    let shadowFallbackRank = -1;
+    for (let lightIndex = 0; lightIndex < maxSimultaneousLights && defines["LIGHT" + lightIndex]; lightIndex++) {
+        if (!defines["SHADOW" + lightIndex]) {
+            continue;
+        }
+        shadowFallbackRank = rank;
+        fallbacks.addFallbackBeforeCPUSkinning(rank, "SHADOW" + lightIndex);
+        // shadowsVertex writes a cascaded shadow's varyings under SHADOWCSM alone, and they are only declared with SHADOW: drop both.
+        if (defines["SHADOWCSM" + lightIndex]) {
+            fallbacks.addFallbackBeforeCPUSkinning(rank, "SHADOWCSM" + lightIndex);
+        }
+        // lightFragment reads the cascade debug color under SHADOWCSMDEBUG alone, and it is only declared with SHADOW.
+        if (defines["SHADOWCSMDEBUG" + lightIndex]) {
+            fallbacks.addFallbackBeforeCPUSkinning(rank, "SHADOWCSMDEBUG" + lightIndex);
+        }
+    }
+    return shadowFallbackRank;
+}
+
+/**
  * This helps decreasing rank by rank the shadow quality (0 being the highest rank and quality)
  * @param defines The defines to update while falling back
  * @param fallbacks The authorized effect fallbacks

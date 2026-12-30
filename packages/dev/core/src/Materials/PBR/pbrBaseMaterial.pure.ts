@@ -51,6 +51,7 @@ import {
     BindIBLParameters,
     BindIBLSamplers,
     HandleFallbacksForShadows,
+    _AddShadowFallbacksBeforeCPUSkinning,
     PrepareAttributesForBakedVertexAnimation,
     PrepareAttributesForBones,
     PrepareAttributesForInstances,
@@ -1433,7 +1434,10 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         // Fallbacks
         const fallbacks = new EffectFallbacks();
-        let fallbackRank = 0;
+        // The first retry drops the shadows and nothing else, before switching a mesh skinned on the GPU to CPU skinning.
+        // The other fallbacks keep their order, after it.
+        const shadowFallbackRank = _AddShadowFallbacksBeforeCPUSkinning(defines, fallbacks, this._maxSimultaneousLights, 0);
+        let fallbackRank = shadowFallbackRank + 1;
         if (defines.USESPHERICALINVERTEX) {
             fallbacks.addFallback(fallbackRank++, "USESPHERICALINVERTEX");
         }
@@ -1472,7 +1476,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             fallbacks.addFallback(fallbackRank++, "BUMP");
         }
 
-        fallbackRank = HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights, fallbackRank);
+        // With a single light this returns 0, and the fallbacks below could then share the shadows' rank: keep them after it.
+        fallbackRank = Math.max(HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights, fallbackRank), shadowFallbackRank + 1);
 
         if (defines.SPECULARTERM) {
             fallbacks.addFallback(fallbackRank++, "SPECULARTERM");
@@ -1511,7 +1516,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         if (defines.MULTIVIEW) {
-            fallbacks.addFallback(0, "MULTIVIEW");
+            // After the shadows, which a retry drops on their own.
+            fallbacks.addFallback(shadowFallbackRank + 1, "MULTIVIEW");
         }
 
         //Attributes
