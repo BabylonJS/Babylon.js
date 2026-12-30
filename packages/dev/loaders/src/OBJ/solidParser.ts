@@ -615,7 +615,8 @@ export class SolidParser {
         lineLines.push(currentGroup);
 
         for (let i = 0; i < linesOBJ.length; i++) {
-            const line = linesOBJ[i].trim().replace(/\s\s/g, " ");
+            // Values can be separated by tabs or by any number of spaces
+            const line = linesOBJ[i].trim().replace(/\s+/g, " ");
 
             // Comment or newLine
             if (line.length === 0 || line.charAt(0) === "#") {
@@ -641,7 +642,7 @@ export class SolidParser {
         const lines = lineLines.flat();
         // Look at each line
         for (let i = 0; i < lines.length; i++) {
-            let line = lines[i].trim().replace(/\s\s/g, " ");
+            let line = lines[i];
             let result;
             if (/^[fl]\s.*-/.test(line)) {
                 line = this._resolveRelativeIndices(line);
