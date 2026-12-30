@@ -309,8 +309,10 @@ export class CSG2 implements IDisposable {
             }
         }
 
+        // Flag 2 tells Manifold that a run has normals, so it flips them on the faces cut by subtract().
+        const runFlags = structure.some((c) => c.kind === VertexBuffer.NormalKind) ? new Uint8Array(runOriginalID?.length ?? 1).fill(2) : undefined;
         // eslint-disable-next-line @typescript-eslint/naming-convention
-        const manifoldMesh = new ManifoldMesh({ numProp: numProp, vertProperties, triVerts, runIndex, runOriginalID });
+        const manifoldMesh = new ManifoldMesh({ numProp: numProp, vertProperties, triVerts, runIndex, runOriginalID, runFlags });
         // In Manifold v3.5.5, merge() updates the mesh in place and returns a boolean.
         // In Manifold v4.0.0, merge() leaves the mesh alone and returns a merged copy.
         const merged = manifoldMesh.merge();
