@@ -311,7 +311,7 @@ export class GridMaterial extends PushMaterial {
         PrepareDefinesForMisc(mesh, scene, this._useLogarithmicDepth, false, this.fogEnabled, false, defines, undefined, undefined, undefined, this._isVertexOutputInvariant);
 
         // Values that need to be evaluated on every frame
-        PrepareDefinesForFrameBoundValues(scene, scene.getEngine(), this, defines, !!useInstances);
+        PrepareDefinesForFrameBoundValues(scene, scene.getEngine(), this, defines, !!useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
         // Get correct effect
         if (defines.isDirty) {
@@ -412,7 +412,7 @@ export class GridMaterial extends PushMaterial {
         this._activeEffect.setFloat("visibility", mesh.visibility);
 
         // Matrices
-        if (!defines.INSTANCES || defines.THIN_INSTANCE) {
+        if (!defines.INSTANCES || defines.THIN_INSTANCES) {
             this.bindOnlyWorldMatrix(world);
         }
         this.bindView(effect);

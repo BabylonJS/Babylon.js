@@ -57,6 +57,7 @@ class MixMaterialDefines extends MaterialDefines {
     public NUM_BONE_INFLUENCERS = 0;
     public BonesPerMesh = 0;
     public INSTANCES = false;
+    public THIN_INSTANCES = false;
     public INSTANCESCOLOR = false;
     public MIXMAP2 = false;
     public IMAGEPROCESSINGPOSTPROCESS = false;
@@ -268,7 +269,7 @@ export class MixMaterial extends PushMaterial {
         defines._needNormals = PrepareDefinesForLights(scene, mesh, defines, false, this._maxSimultaneousLights, this._disableLighting);
 
         // Values that need to be evaluated on every frame
-        PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false);
+        PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, null, subMesh.getRenderingMesh().hasThinInstances);
 
         // Attribs
         PrepareDefinesForAttributes(mesh, defines, true, true);

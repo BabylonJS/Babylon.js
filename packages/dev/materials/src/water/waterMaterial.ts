@@ -69,6 +69,7 @@ class WaterMaterialDefines extends MaterialDefines implements IImageProcessingCo
     public NUM_BONE_INFLUENCERS = 0;
     public BonesPerMesh = 0;
     public INSTANCES = false;
+    public THIN_INSTANCES = false;
     public INSTANCESCOLOR = false;
     public SPECULARTERM = false;
     public LOGARITHMICDEPTH = false;
@@ -402,7 +403,7 @@ export class WaterMaterial extends PushMaterial {
             }
         }
 
-        PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false);
+        PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, null, subMesh.getRenderingMesh().hasThinInstances);
 
         PrepareDefinesForMisc(
             mesh,
