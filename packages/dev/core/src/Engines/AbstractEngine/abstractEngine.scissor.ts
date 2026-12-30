@@ -1,5 +1,4 @@
 import { type IViewportLike } from "../../Maths/math.like";
-import { type Nullable } from "../../types";
 
 /** This file must only contain pure code and pure imports */
 
@@ -8,9 +7,15 @@ declare module "../abstractEngine.pure" {
     export interface AbstractEngine {
         /**
          * @internal
-         * The rectangle of the scissor test, as enableScissor last set it, or null (or undefined) while the test is disabled
+         * The rectangle enableScissor last set, in an object it reuses (undefined until it is first called)
          */
-        _scissorRect?: Nullable<IViewportLike>;
+        _scissorRect?: IViewportLike;
+
+        /**
+         * @internal
+         * Whether the scissor test is enabled: enableScissor sets it and disableScissor clears it
+         */
+        _scissorRectEnabled?: boolean;
 
         /**
          * Enable scissor test on a specific rectangle (ie. render will only be executed on a specific portion of the screen)

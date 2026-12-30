@@ -41,7 +41,7 @@ for (const engineName of ["webgl2", "webgpu"] as const) {
                         return {
                             pixels: Array.from(pixels),
                             colorWrite: engine.getColorWrite(),
-                            scissor: engine._scissorRect ?? null,
+                            scissor: engine._scissorRectEnabled ? { ...engine._scissorRect } : null,
                             // The states WebGL itself has
                             scissorTest: gl ? gl.isEnabled(gl.SCISSOR_TEST) : null,
                             scissorBox: gl ? Array.from(gl.getParameter(gl.SCISSOR_BOX) as Int32Array) : null,

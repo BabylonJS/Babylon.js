@@ -408,11 +408,13 @@ async function ReadPixelsUsingRTT(
             // The post process sets the alpha mode, depth, culling and stencil states it draws with, and leaves depth test
             // and write on, so the caller's states are restored once it has drawn. So that the draw writes every channel of
             // every texel whatever the caller's states, it also turns color writes on, the scissor test off and, on WebGL, the
-            // rasterizer on, and restores them too. Each engine records the scissor rectangle enableScissor sets
-            // (_scissorRect), and WebGL whether setRasterizerState discards the rasterizer.
+            // rasterizer on, and restores them too. Each engine records whether the scissor test is enabled
+            // (_scissorRectEnabled) and the rectangle enableScissor set (_scissorRect), and WebGL whether
+            // setRasterizerState discards the rasterizer.
             const alphaMode = engine.getAlphaMode();
             const colorWrite = engine.getColorWrite();
-            const scissor = engine._scissorRect;
+            // A copy, as the engine reuses its rectangle
+            const scissor = engine._scissorRectEnabled && engine._scissorRect ? { ...engine._scissorRect } : null;
             const rasterizerDiscard = !!(engine as Engine)._rasterizerDiscard;
             const depthCullingState = engine.depthCullingState;
             const { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, zOffsetUnits } = depthCullingState;

@@ -416,7 +416,7 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
                 try {
                     exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
                     colorWriteAfter = engine.getColorWrite();
-                    scissorAfter = engine._scissorRect ?? null;
+                    scissorAfter = engine._scissorRectEnabled ? { ...engine._scissorRect } : null;
                 } finally {
                     BABYLON.Logger.Warn = warn;
                     engine.setColorWrite(true);
