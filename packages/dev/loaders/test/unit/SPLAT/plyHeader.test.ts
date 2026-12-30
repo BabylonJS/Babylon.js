@@ -75,6 +75,41 @@ describe("SPLAT loader PLY header", () => {
         expect(Array.from(mesh.getIndices()!)).toEqual([2, 1, 0, 2, 1, 0, 3, 2, 0, 3, 2, 1]);
     });
 
+    // A fan of triangles around the first corner would overlap and leave this polygon
+    it.each([
+        ["a concave polygon", [0, 1, 2, 3, 4], -2.5],
+        ["a concave polygon in the other direction", [4, 3, 2, 1, 0], 2.5],
+        ["a concave polygon that starts at another corner", [1, 2, 3, 4, 0], -2.5],
+    ])("covers %s exactly once", async (_name, face, expectedArea) => {
+        const positions = [
+            [0, 0, 1],
+            [2, 0, 1],
+            [2, 2, 1],
+            [1, 0.5, 1],
+            [0, 2, 1],
+        ];
+        const indices = (await loadAsync({ positions, faces: [face] })).getIndices()!;
+
+        const areas: number[] = [];
+        for (let i = 0; i < indices.length; i += 3) {
+            const [a, b, c] = [positions[indices[i]], positions[indices[i + 1]], positions[indices[i + 2]]];
+            areas.push(((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2);
+        }
+        expect(areas.map(Math.sign)).toEqual(new Array(3).fill(Math.sign(expectedArea)));
+        expect(areas.reduce((sum, area) => sum + area, 0)).toBeCloseTo(expectedArea);
+    });
+
+    it("does not load a PLY with a concave face that takes too long to split", async () => {
+        const star = Array.from({ length: 2000 }, (_, i) => {
+            const radius = i % 2 ? 1 : 2;
+            return [radius * Math.cos((i * Math.PI) / 1000), radius * Math.sin((i * Math.PI) / 1000), 0];
+        });
+
+        await expect(loadAsync({ positions: star, faces: [star.map((_, i) => i)], faceLengthType: "int" })).rejects.toThrow(
+            "A concave PLY face has 2000 corners, but at most 1024 are supported."
+        );
+    });
+
     it("skips the other properties of the faces", async () => {
         const mesh = await loadAsync({
             faces: [
@@ -124,6 +159,48 @@ describe("SPLAT loader PLY header", () => {
 
         expect(mesh.rotation.asArray()).toEqual(rotation);
         expect(mesh.scaling.y).toBe(scalingY);
+    });
+
+    it("reads the metadata stored after compressed splats", async () => {
+        const header = new TextEncoder().encode(
+            [
+                "ply",
+                "format binary_little_endian 1.0",
+                "element chunk 1",
+                "property float min_x",
+                "element vertex 1",
+                "property uint packed_position",
+                "element safe_orbit_camera_radius_min 1",
+                "property float safe_orbit_camera_radius_min",
+                "element up_axis 1",
+                "property uchar up_axis",
+                "end_header\n",
+            ].join("\n")
+        );
+        const ply = new Uint8Array(header.length + 13);
+        ply.set(header);
+        new DataView(ply.buffer).setFloat32(header.length + 8, 0.75, true);
+        ply[header.length + 12] = 1;
+
+        const mesh = (await new SPLATFileLoader().importMeshAsync(null, scene, ply.buffer, "")).meshes[0] as GaussianSplattingMesh;
+
+        expect(mesh.safeOrbitCameraLimits).toEqual({ radiusMin: 0.75 });
+        expect(mesh.rotation.asArray()).toEqual([0, 0, Math.PI]);
+    });
+
+    it.each<[string, NonNullable<IPlyOptions["elements"]>[number], string]>([
+        ["more rows than data", { name: "edge", type: "int", values: [0, 1], count: 3 }, "PLY edge count is 3, but only 2 fit in the data."],
+        ["more lists than data", { name: "strip", type: "int", countType: "int", values: [0], count: 3 }, "PLY strip count is 3, but only 2 fit in the data."],
+        // A length of 255 reads as -1
+        ["a negative list length", { name: "strip", type: "int", countType: "char", values: new Array(255).fill(0) }, "PLY strip 0 has a list of -1 values"],
+    ])("does not load a PLY with %s", async (_name, element, message) => {
+        await expect(loadAsync({ elements: [element] })).rejects.toThrow(message);
+    });
+
+    it("does not load a PLY that ends inside a face", async () => {
+        const ply = BuildSplatPly({ faces: [[0, 1, 2]] }).slice(0, -1);
+
+        await expect(new SPLATFileLoader().importMeshAsync(null, scene, ply, "")).rejects.toThrow("PLY face 0 has a list of 3 values, which does not fit in the data.");
     });
 
     it.each(["ascii", "binary_big_endian"])("does not load a PLY with the format %s", async (format) => {
