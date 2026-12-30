@@ -3,12 +3,15 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { type InstancedMesh } from "core/Meshes/instancedMesh";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
+import { TransformNode } from "core/Meshes/transformNode";
+import "core/Meshes/thinInstanceMesh";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
-import { Vector3 } from "core/Maths/math.vector";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { STLFileLoader } from "loaders/STL/stlFileLoader.pure";
 import { STLExport } from "serializers/stl/stlSerializer";
@@ -284,6 +287,231 @@ describe("STLExport", () => {
                 const copy = operation === "cloned" ? source.clone("copy") : Mesh.MergeMeshes([source], false)!;
                 expect(STLExport.CreateSTL([copy], false)).toBe(expected);
             }
+        });
+    });
+
+    describe("transforms", () => {
+        /** The center of each solid, back in the axes of the scene. */
+        function GetCenters(stl: string): number[][] {
+            return stl
+                .split("endsolid")
+                .slice(0, -1)
+                .map((solid) => {
+                    const vertices = Array.from(solid.matchAll(/vertex (\S+) (\S+) (\S+)/g), (match) => [Number(match[1]), Number(match[3]), Number(match[2])]);
+                    return [0, 1, 2].map((axis) => {
+                        const values = vertices.map((vertex) => vertex[axis]);
+                        return Math.round((Math.min(...values) + Math.max(...values)) * 500) / 1000 + 0;
+                    });
+                });
+        }
+
+        /** The centers of the bounding boxes in the scene. */
+        function GetSceneCenters(meshes: AbstractMesh[]): number[][] {
+            return meshes.map((mesh) => {
+                mesh.computeWorldMatrix(true);
+                mesh.refreshBoundingInfo({});
+                return mesh
+                    .getBoundingInfo()
+                    .boundingBox.centerWorld.asArray()
+                    .map((value) => Math.round(value * 1000) / 1000 + 0);
+            });
+        }
+
+        function Export(meshes: Array<Mesh | InstancedMesh>): string {
+            return STLExport.CreateSTL(meshes, false, "out", false, true, false, false, true) as string;
+        }
+
+        it("exports clones where they are and leaves them there", () => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            mesh.position.x = 5;
+            const clone = mesh.clone("clone");
+            clone.position.set(10, 1, 2);
+            clone.scaling.x = -1;
+            const centers = [
+                [5, 0, 0],
+                [10, 1, 2],
+            ];
+
+            const stl = Export([mesh, clone]);
+
+            expect(GetCenters(stl)).toEqual(centers);
+            expect(GetSignedVolume(stl.split("endsolid")[1])).toBeCloseTo(1);
+            expect(GetSceneCenters([mesh, clone])).toEqual(centers);
+            expect(Export([mesh, clone])).toBe(stl);
+        });
+
+        it("exports a hierarchy where it is and leaves it there, whatever the order of the meshes", () => {
+            const root = new TransformNode("root", scene);
+            root.position.x = 5;
+            const parent = CreateBox("parent", { size: 1 }, scene);
+            parent.parent = root;
+            parent.position.y = 2;
+            const child = CreateBox("child", { size: 1 }, scene);
+            child.parent = parent;
+            child.position.z = 3;
+            const centers = [
+                [5, 2, 3],
+                [5, 2, 0],
+            ];
+
+            const stl = Export([child, parent]);
+
+            expect(GetCenters(stl)).toEqual(centers);
+            expect(GetSceneCenters([child, parent])).toEqual(centers);
+            expect(Export([child, parent])).toBe(stl);
+        });
+
+        it("leaves the instances of an exported mesh where they are", () => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            mesh.position.x = 5;
+            const instance = mesh.createInstance("instance");
+            instance.position.x = 10;
+            const thin = CreateBox("thin", { size: 1 }, scene);
+            thin.position.x = 5;
+            engine.getCaps().instancedArrays = true;
+            thin.thinInstanceAdd([Matrix.Identity(), Matrix.RotationY(1)]);
+            const thinPositions = thin.getVerticesData(VertexBuffer.PositionKind)!.slice();
+
+            const stl = Export([mesh, instance, thin]);
+
+            expect(GetCenters(stl)).toEqual([
+                [5, 0, 0],
+                [10, 0, 0],
+                [5, 0, 0],
+            ]);
+            expect(GetSceneCenters([mesh, instance])).toEqual([
+                [5, 0, 0],
+                [10, 0, 0],
+            ]);
+            expect(thin.position.x).toBe(5);
+            expect(thin.getVerticesData(VertexBuffer.PositionKind)).toEqual(thinPositions);
+        });
+
+        it("still bakes the transform of a mesh that nothing else depends on", () => {
+            const mesh = CreateBox("mesh", { size: 1 }, scene);
+            mesh.position.x = 5;
+
+            expect(GetCenters(Export([mesh]))).toEqual([[5, 0, 0]]);
+            expect(mesh.position.x).toBe(0);
+            expect(GetSceneCenters([mesh])).toEqual([[5, 0, 0]]);
+        });
+    });
+
+    describe("meshes without an index buffer", () => {
+        /** A box with 3 vertices per triangle. Without indices it is like the ones that the glTF loader creates for primitives without indices. */
+        function createBox(withIndices: boolean): Mesh {
+            const box = CreateBox("box", { size: 1 }, scene);
+            box.convertToUnIndexedMesh();
+            const mesh = new Mesh("mesh", scene);
+            mesh.isUnIndexed = !withIndices;
+            mesh.setVerticesData(VertexBuffer.PositionKind, box.getVerticesData(VertexBuffer.PositionKind)!);
+            if (withIndices) {
+                mesh.setIndices(Array.from({ length: 36 }, (_, i) => i));
+            }
+            return mesh;
+        }
+
+        const exportToBytes = (mesh: Mesh) => new Uint8Array((STLExport.CreateSTL([mesh], false, "out", true) as DataView).buffer as ArrayBuffer);
+
+        it("writes their facets", () => {
+            const stl = STLExport.CreateSTL([createBox(false)], false) as string;
+
+            expect(stl.match(/endfacet/g)).toHaveLength(12);
+            expect(stl).toBe(STLExport.CreateSTL([createBox(true)], false));
+        });
+
+        it("writes their facets to a binary STL, also for instances", () => {
+            const [binary, expected] = [false, true].map((withIndices) => {
+                const mesh = createBox(withIndices);
+                return STLExport.CreateSTL([mesh, mesh.createInstance("instance")], false, "out", true, true, false, true) as DataView;
+            });
+
+            expect(binary.getUint32(80, true)).toBe(24);
+            expect(new Uint8Array(binary.buffer as ArrayBuffer)).toEqual(new Uint8Array(expected.buffer as ArrayBuffer));
+        });
+
+        it("follows the side orientation of the material of each submesh", () => {
+            const material = new MultiMaterial("multi", scene);
+            material.subMaterials.push(new StandardMaterial("front", scene), new StandardMaterial("back", scene));
+            material.subMaterials[1]!.sideOrientation = Material.ClockWiseSideOrientation;
+
+            const [stl, expected] = [false, true].map((withIndices) => {
+                const mesh = createBox(withIndices);
+                mesh.material = material;
+                mesh.subMeshes = [];
+                new SubMesh(0, 0, 18, 0, withIndices ? 18 : 0, mesh);
+                new SubMesh(1, 18, 18, withIndices ? 18 : 0, withIndices ? 18 : 0, mesh);
+                return STLExport.CreateSTL([mesh], false) as string;
+            });
+
+            expect(stl.match(/endfacet/g)).toHaveLength(12);
+            expect(stl).toBe(expected);
+        });
+
+        it("keeps the facets of a mirrored mesh facing outwards, in the file and in the scene", () => {
+            const [mesh, expected] = [createBox(false), createBox(true)];
+            for (const box of [mesh, expected]) {
+                box.position.x = 5;
+                box.scaling.x = -2;
+            }
+
+            const stl = STLExport.CreateSTL([mesh], false) as string;
+
+            expect(GetSignedVolume(stl)).toBeCloseTo(2);
+            expect(mesh.scaling.x).toBe(-2);
+            expect(STLExport.CreateSTL([mesh], false)).toBe(stl);
+            expect(exportToBytes(mesh)).toEqual(exportToBytes(expected));
+            expect(stl).toBe(STLExport.CreateSTL([expected], false));
+        });
+
+        it("writes nothing if they have no geometry", () => {
+            const mesh = new Mesh("mesh", scene);
+            mesh.isUnIndexed = true;
+
+            expect(STLExport.CreateSTL([mesh], false)).not.toContain("facet");
+        });
+
+        it("writes only the vertices that its submeshes draw", () => {
+            const [mesh, expected] = [createBox(false), createBox(true)];
+            expected.setIndices([12, 13, 14, 15, 16, 17, 3, 4, 5]);
+            mesh.subMeshes = [];
+            new SubMesh(0, 12, 6, 0, 0, mesh);
+            new SubMesh(0, 3, 4, 0, 0, mesh);
+
+            expect(exportToBytes(mesh)).toEqual(exportToBytes(expected));
+            expect(STLExport.CreateSTL([mesh], false)).toBe(STLExport.CreateSTL([expected], false));
+        });
+
+        it.each([
+            ["wireframe", Material.WireFrameFillMode, [1, 2, 3]],
+            ["point cloud", Material.PointFillMode, [1, 2, 3]],
+            ["triangle strip", Material.TriangleStripDrawMode, [1, 2, 3, 3, 2, 4, 3, 4, 5]],
+            ["triangle fan", Material.TriangleFanDrawMode, [1, 2, 3, 1, 3, 4, 1, 4, 5]],
+            ["line strip", Material.LineStripDrawMode, []],
+            ["point list", Material.PointListDrawMode, []],
+        ])("writes the facets of a %s", (_, fillMode, indices) => {
+            const createMesh = (withIndices: boolean) => {
+                const mesh = new Mesh("mesh", scene);
+                mesh.isUnIndexed = !withIndices;
+                mesh.setVerticesData(VertexBuffer.PositionKind, [9, 9, 9, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 2, 0, 2]);
+                if (withIndices) {
+                    mesh.setIndices(indices);
+                } else {
+                    mesh.material = new StandardMaterial("material", scene);
+                    mesh.material.fillMode = fillMode;
+                    mesh.subMeshes = [];
+                    new SubMesh(0, 1, 5, 0, 0, mesh);
+                }
+                return mesh;
+            };
+
+            expect(exportToBytes(createMesh(false))).toEqual(exportToBytes(createMesh(true)));
+            expect(STLExport.CreateSTL([createMesh(false)], false)).toBe(STLExport.CreateSTL([createMesh(true)], false));
+
+            const mesh = createMesh(false);
+            mesh.material = null;
+            mesh.overrideRenderingFillMode = fillMode;
+            expect(STLExport.CreateSTL([mesh], false)).toBe(STLExport.CreateSTL([createMesh(true)], false));
         });
     });
 });
