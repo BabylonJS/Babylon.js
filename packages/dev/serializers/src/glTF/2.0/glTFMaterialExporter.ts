@@ -255,7 +255,10 @@ export interface _IOpenPBRBaseColorOpacityMerge {
     opacityTexture: BaseTexture;
     /** The channel of the geometry opacity texture that holds the opacity: 0 for red, 3 for alpha */
     opacityChannel: number;
-    /** Whether the base color texture's alpha multiplies the opacity, as it does when the material blends with it */
+    /**
+     * Whether the base color texture's alpha multiplies the opacity, as it does when the material blends with it. It does so
+     * with the opacity texture on another UV set as well: the merge then leaves that texture out, and keeps the base color alpha.
+     */
     multipliesBaseColorAlpha: boolean;
     /** The sampling mode of the merged texture */
     samplingMode: number;
@@ -272,7 +275,8 @@ export interface _IOpenPBRBaseColorOpacityMerge {
  * UV set, wrap modes and transform, or else the opacity texture's. The merge keeps only the inputs on the base color
  * texture's UV set, so an opacity texture on another UV set is left out, and gives the merged texture no sampling.
  * A blended material that uses the alpha of its base color texture blends with that alpha times the opacity, which the
- * merge then bakes; its alpha test, if any, reads the opacity alone.
+ * merge then bakes, or with that alpha alone when it leaves the opacity texture out; its alpha test, if any, reads the
+ * opacity alone.
  * @param material The OpenPBR material, which has a geometry opacity texture
  * @param baseColorTexture The base color texture to merge, if any
  * @returns how to merge them
@@ -287,7 +291,7 @@ export function _PlanOpenPBRBaseColorOpacityMerge(material: OpenPBRMaterial, bas
         baseColorTexture,
         opacityTexture,
         opacityChannel: material.useGeometryOpacityFromTextureAlpha ? 3 : 0,
-        multipliesBaseColorAlpha: !!baseColorTexture && keepsOpacity && baseColorTexture.hasAlpha && material.useAlphaFromBaseColorTexture && material.needAlphaBlending(),
+        multipliesBaseColorAlpha: !!baseColorTexture && baseColorTexture.hasAlpha && material.useAlphaFromBaseColorTexture && material.needAlphaBlending(),
         samplingMode: GetEffectiveSamplingMode(samplingSource),
         textureScale: _GetOpenPBRBaseColorAlpha(material).textureScale,
     };
@@ -306,8 +310,10 @@ export function _PlanOpenPBRBaseColorOpacityMerge(material: OpenPBRMaterial, bas
  */
 export async function _MergeOpenPBRBaseColorOpacityAsync(name: string, scene: Scene, merge: _IOpenPBRBaseColorOpacityMerge): Promise<BaseTexture> {
     const { baseColorTexture, opacityTexture, opacityChannel, multipliesBaseColorAlpha, samplingMode, textureScale } = merge;
-    // The product of the base color alpha and the opacity, in the red channel of a texture of its own. It is sampled as
-    // the nearest texel, as the merger samples it at the texel centers of a texture of the same size.
+    // The product of the base color alpha and the opacity, in the red channel of a texture of its own. It takes the UV set,
+    // wrap modes and transform of the base color texture, or bakes both transforms where they differ, as the merge does for
+    // its rgb, and leaves out an opacity texture on another UV set. It is sized as the merge's inputs are, and sampled as the
+    // nearest texel, as the merger samples it at the texel centers of a texture of the same size.
     const product =
         multipliesBaseColorAlpha && baseColorTexture
             ? await MultiplyTexturesAsync(

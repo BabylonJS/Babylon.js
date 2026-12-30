@@ -450,9 +450,6 @@ test.describe("Merged texture sampling", () => {
         }
     }
 
-    // Two materials share base color, opacity, metalness and roughness images, but the second scales its base color
-    // and metalness. Each merge then has inputs with different transforms, so it bakes them, and the second material
-    // must not reuse the first material's merged (untransformed) textures.
     test("the merged base color alpha holds the channel of the opacity texture that each material reads, times the base color alpha it blends with", async () => {
         await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
         const result = await page.evaluate(async () => {
@@ -484,10 +481,18 @@ test.describe("Merged texture sampling", () => {
                 redTimesBaseColorAlpha: { fromAlpha: false, baseColor: true, baseColorAlpha: true },
                 // An alpha test reads the opacity alone, so the base color alpha stays out of a masked export.
                 alphaMaskedWithBaseColorAlpha: { fromAlpha: true, baseColor: true, baseColorAlpha: true, masked: true },
+                // The merge leaves out an opacity texture on another UV set than the base color texture, but keeps the base
+                // color alpha.
+                baseColorAlphaWithOpacityOnOtherUVSet: { fromAlpha: true, baseColor: true, baseColorAlpha: true, otherUVSet: true },
             };
-            for (const [name, options] of Object.entries(configurations) as [string, { fromAlpha: boolean; baseColor?: boolean; baseColorAlpha?: boolean; masked?: boolean }][]) {
+            const opacityOnOtherUVSet = uniform([64, 255, 255, 192]);
+            opacityOnOtherUVSet.coordinatesIndex = 1;
+            for (const [name, options] of Object.entries(configurations) as [
+                string,
+                { fromAlpha: boolean; baseColor?: boolean; baseColorAlpha?: boolean; masked?: boolean; otherUVSet?: boolean },
+            ][]) {
                 const mat = new BABYLON.OpenPBRMaterial(name, scene);
-                mat.geometryOpacityTexture = opacity;
+                mat.geometryOpacityTexture = options.otherUVSet ? opacityOnOtherUVSet : opacity;
                 mat.useGeometryOpacityFromTextureAlpha = options.fromAlpha;
                 mat.baseColorTexture = options.baseColor ? baseColor : null;
                 mat.useAlphaFromBaseColorTexture = !!options.baseColorAlpha;
@@ -525,6 +530,7 @@ test.describe("Merged texture sampling", () => {
             alphaTimesBaseColorAlpha: ["BLEND", 96],
             redTimesBaseColorAlpha: ["BLEND", 32],
             alphaMaskedWithBaseColorAlpha: ["MASK", 192],
+            baseColorAlphaWithOpacityOnOtherUVSet: ["BLEND", 128],
         } as const;
         for (const [name, [alphaMode, alpha]] of Object.entries(expected)) {
             const actual = result[name];
@@ -536,6 +542,85 @@ test.describe("Merged texture sampling", () => {
         expect(result.alphaTimesBaseColorAlpha.index, message).not.toBe(result.alphaBaseColorAlphaUnused.index);
     });
 
+    // The base color texture repeats twice and is half as wide as the opacity texture. The product of its alpha and the
+    // opacity must take the base color's transform and the opacity's resolution, as the merge does for the base color.
+    test("the product of the base color alpha and the opacity follows the base color texture's transform and size", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const columnTexture = (width: number, texel: (x: number) => number[]) => {
+                const data = new Uint8Array(width * width * 4);
+                for (let y = 0; y < width; y++) {
+                    for (let x = 0; x < width; x++) {
+                        data.set(texel(x), (y * width + x) * 4);
+                    }
+                }
+                const texture = new BABYLON.RawTexture(data, width, width, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false, false, BABYLON.Texture.NEAREST_SAMPLINGMODE);
+                texture.hasAlpha = true;
+                return texture;
+            };
+            // Red, green, blue and white columns, whose alphas alternate between 255 and 128.
+            const baseColor = columnTexture(
+                4,
+                (x) =>
+                    [
+                        [255, 0, 0, 255],
+                        [0, 255, 0, 128],
+                        [0, 0, 255, 255],
+                        [255, 255, 255, 128],
+                    ][x]
+            );
+            baseColor.wrapU = BABYLON.Texture.WRAP_ADDRESSMODE;
+            baseColor.uScale = 2;
+            // An opacity of 1 over the left half, and of one half over the right half.
+            const opacity = columnTexture(8, (x) => (x < 4 ? [255, 0, 0, 255] : [128, 0, 0, 255]));
+
+            const mat = new BABYLON.OpenPBRMaterial("scaled", scene);
+            mat.baseColorTexture = baseColor;
+            mat.useAlphaFromBaseColorTexture = true;
+            mat.geometryOpacityTexture = opacity;
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            box.material = mat;
+
+            const gltf = await BABYLON.GLTF2Export.GLTFAsync(scene, "scaled");
+            const json = JSON.parse(gltf.files["scaled.gltf"] as string);
+            const material = json.materials[0];
+            const info = material.pbrMetallicRoughness.baseColorTexture;
+            const uri = json.images[json.textures[info.index].source].uri as string;
+            const bitmap = await createImageBitmap(gltf.files[uri] as Blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+            const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+            const context = canvas.getContext("2d")!;
+            context.drawImage(bitmap, 0, 0);
+            const row = Array.from(context.getImageData(0, 0, bitmap.width, 1).data);
+            const texels: number[][] = [];
+            for (let x = 0; x < bitmap.width; x++) {
+                texels.push(row.slice(x * 4, x * 4 + 4));
+            }
+            return { alphaMode: material.alphaMode as string, transform: info.extensions?.KHR_texture_transform ?? null, texels };
+        });
+
+        const message = JSON.stringify(result);
+        expect(result.alphaMode, message).toBe("BLEND");
+        // The transforms differ, so the merge bakes them, at the size of the larger opacity texture.
+        expect(result.transform, message).toBeNull();
+        expect(result.texels.length, message).toBe(8);
+        // Each texel holds the base color repeated twice, and its alpha times the opacity at the same place. Without the
+        // base color's transform, the alphas would pair up (255, 255, 128, 128, ...) instead of alternating.
+        const colors = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 255],
+        ];
+        const alphas = [255, 128, 255, 128, 128, 64, 128, 64];
+        result.texels.forEach((texel, x) => {
+            expect(sameTexel(texel, [...colors[x % 4], alphas[x]]), `texel ${x}: ${message}`).toBe(true);
+        });
+    });
+
+    // Two materials share base color, opacity, metalness and roughness images, but the second scales its base color
+    // and metalness. Each merge then has inputs with different transforms, so it bakes them, and the second material
+    // must not reuse the first material's merged (untransformed) textures.
     test("base color/opacity and metallic/roughness merges of shared images bake each material's transforms", async () => {
         const result = await page.evaluate(async () => {
             const scene = window.scene!;
