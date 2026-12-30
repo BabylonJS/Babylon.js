@@ -189,6 +189,8 @@ uniform uSourceOffset : i32;
 uniform uCount : i32;
 uniform uDestWidth : i32;
 uniform uSrcWidth : i32;
+// 1 in the pass that only writes the colors, to its single attachment
+uniform uColorsOnly : i32;
 
 @fragment
 fn main(input : FragmentInputs) -> FragmentOutputs {
@@ -284,10 +286,11 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
         colA = 1.0 / (1.0 + exp(-cLerp.w));
     }
 
-    fragmentOutputs.fragData0 = vec4<f32>(center, 1.0);
+    let color : vec4<f32> = vec4<f32>(clamp(colRgb, vec3<f32>(0.0), vec3<f32>(1.0)), colA);
+    fragmentOutputs.fragData0 = select(vec4<f32>(center, 1.0), color, uniforms.uColorsOnly == 1);
     fragmentOutputs.fragData1 = vec4<f32>(Sigma[0][0], Sigma[0][1], Sigma[0][2], Sigma[1][1]);
     fragmentOutputs.fragData2 = vec4<f32>(Sigma[1][2], Sigma[2][2], 0.0, 0.0);
-    fragmentOutputs.fragData3 = vec4<f32>(clamp(colRgb, vec3<f32>(0.0), vec3<f32>(1.0)), colA);
+    fragmentOutputs.fragData3 = color;
 }
 `;
 
@@ -856,6 +859,8 @@ uniform uUseMap : i32;
 // Region-scoped relayout (hosted compound atlas), both default 0 (standalone square path unchanged).
 uniform uSrcBaseOffset : i32;
 uniform uDstBaseRow : i32;
+// 1 in the pass that only writes the colors, to its single attachment
+uniform uColorsOnly : i32;
 
 @fragment
 fn main(input : FragmentInputs) -> FragmentOutputs {
@@ -871,9 +876,10 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
         srcIdx = (p.y - uniforms.uDstBaseRow) * uniforms.uDstWidth + p.x;
     }
     let s : vec2<i32> = vec2<i32>(srcIdx - (srcIdx / uniforms.uSrcWidth) * uniforms.uSrcWidth, srcIdx / uniforms.uSrcWidth);
-    fragmentOutputs.fragData0 = textureLoad(uSrc0, s, 0);
+    let color : vec4<f32> = textureLoad(uSrc3, s, 0);
+    fragmentOutputs.fragData0 = select(textureLoad(uSrc0, s, 0), color, uniforms.uColorsOnly == 1);
     fragmentOutputs.fragData1 = textureLoad(uSrc1, s, 0);
     fragmentOutputs.fragData2 = textureLoad(uSrc2, s, 0);
-    fragmentOutputs.fragData3 = textureLoad(uSrc3, s, 0);
+    fragmentOutputs.fragData3 = color;
 }
 `;

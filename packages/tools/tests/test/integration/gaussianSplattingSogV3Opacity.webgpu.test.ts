@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "../playwright/publishedBuild.utils";
 import { evaluateInitEngineForVisualization } from "../playwright/visualizationPlaywright.utils";
 
 // Real SOG v3 asset (4 splats, 1x4 lossless webp textures) whose sh0 alpha bytes are 102 / 153 / 204 / 255.
@@ -315,5 +316,126 @@ for (const engineName of ["webgl2", "webgpu"] as const) {
         expect(result.plainMax).toBeLessThan(10);
         expect(result.peak).toBeGreaterThanOrEqual(250);
         expect(result.radius255).toBeGreaterThan(result.radius204 + 8);
+    });
+}
+
+// A WebGPU device that is created without a limit only has 32 bytes per sample for its color attachments.
+// The four textures of a stream take 40, so its colors must be written in a pass of their own, with the same result.
+for (const hosted of [false, true]) {
+    test(`webgpu ${hosted ? "hosted " : ""}SOG v3 stream is the same with the default limits and with the maximum ones`, async ({ page }) => {
+        test.setTimeout(120000);
+        await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
+        await page.route(ROOT + "**", (route) => {
+            const entry = FILES[route.request().url().substring(ROOT.length)];
+            if (entry === undefined) {
+                return route.fulfill({ status: 404 });
+            }
+            return typeof entry === "string"
+                ? route.fulfill({ status: 200, contentType: "image/webp", body: Buffer.from(entry, "base64") })
+                : route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(entry) });
+        });
+        await page.goto(getGlobalConfig().baseUrl + "/empty.html");
+        await page.waitForFunction(() => window.BABYLON?.Tools);
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const supported = await page.evaluate(async () => !!navigator.gpu && !!(await navigator.gpu.requestAdapter()));
+        test.skip(!supported, "WebGPU is not available");
+
+        const result = await page.evaluate(
+            async (args: { hosted: boolean; root: string; lodMeta: any }) => {
+                const B = window.BABYLON as any;
+                const width = 800;
+                const height = 200;
+                const errors: string[] = [];
+
+                const drawAsync = async (options: any) => {
+                    const canvas = document.body.appendChild(document.createElement("canvas"));
+                    const engine = new B.WebGPUEngine(canvas, { antialias: false, ...options });
+                    await engine.initAsync();
+                    engine._device.addEventListener("uncapturederror", (event: any) => errors.push(event.error.message));
+                    engine.setSize(width, height);
+                    const scene = new B.Scene(engine);
+                    scene.clearColor = new B.Color4(0, 0, 0, 1);
+                    const camera = new B.FreeCamera("camera", new B.Vector3(0, 0, -5), scene);
+                    camera.setTarget(B.Vector3.Zero());
+                    camera.fov = 2 * Math.atan(0.2);
+
+                    const createPart = (name: string, count: number) => {
+                        const data = new ArrayBuffer(32 * count);
+                        for (let i = 0; i < count; i++) {
+                            new Float32Array(data, 32 * i, 6).set([-1.8 + (3.6 * i) / count, 0.8, 0, 0.02, 0.02, 0.02]);
+                            new Uint8Array(data, 32 * i + 24, 8).set([255, 0, 0, 255, 255, 128, 128, 128]);
+                        }
+                        const part = new B.GaussianSplattingMesh(name, null, scene, true);
+                        part.updateData(data, undefined, { flipY: false });
+                        return part;
+                    };
+                    const renderAsync = async (isDone: (frame: number) => boolean) => {
+                        for (let frame = 0; frame < 600 && !isDone(frame); frame++) {
+                            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+                            engine.beginFrame();
+                            scene.render();
+                            engine.endFrame();
+                        }
+                    };
+                    const captureAsync = async () => {
+                        await renderAsync((frame) => frame === 30);
+                        engine.beginFrame();
+                        scene.render();
+                        engine.endFrame();
+                        return Array.from((await engine.readPixels(0, 0, width, height)) as Uint8Array);
+                    };
+
+                    // The stream keeps its state in the nodes of the metadata, so each one needs its own
+                    const lodMeta = structuredClone(args.lodMeta);
+                    const compound = args.hosted ? new B.GaussianSplattingCompoundMesh("compound", null, scene, true) : null;
+                    compound?.addParts([createPart("first", 10)], true);
+                    const stream = compound
+                        ? B.AddGaussianSplattingStreamPart(compound, "hosted", lodMeta, args.root, {})
+                        : new B.GaussianSplattingStream("stream", lodMeta, args.root, scene, {});
+                    let settled = false;
+                    stream.whenSettledAsync().then(() => (settled = true));
+                    await renderAsync(() => settled);
+                    const images = [await captureAsync()];
+                    if (compound) {
+                        // A larger atlas: the stream copies its splats out of the old one and into the new one
+                        const oldHeight = compound.centersTexture.getSize().height;
+                        compound.addParts([createPart("second", 20000)], true);
+                        if (compound.centersTexture.getSize().height <= oldHeight) {
+                            errors.push("The atlas did not grow");
+                        }
+                        images.push(await captureAsync());
+                    }
+                    const limit: number = engine.currentLimits.maxColorAttachmentBytesPerSample;
+                    engine.dispose();
+                    canvas.remove();
+                    return { images, limit };
+                };
+
+                const expected = await drawAsync({ setMaximumLimits: true });
+                const actual = await drawAsync({});
+                // The splats of the stream are on the middle rows, the ones of the other parts are above them
+                const countPixels = (image: number[]) => {
+                    let count = 0;
+                    for (let i = 70 * width * 4; i < 130 * width * 4; i += 4) {
+                        count += image[i + 1] > 20 ? 1 : 0;
+                    }
+                    return count;
+                };
+                return {
+                    errors,
+                    limit: actual.limit,
+                    pixels: expected.images.map(countPixels),
+                    differences: actual.images.map((image, n) => image.filter((value, i) => Math.abs(value - expected.images[n][i]) > 1).length),
+                };
+            },
+            { hosted, root: ROOT, lodMeta: FILES["lod-meta.json"] }
+        );
+
+        expect(result.errors).toEqual([]);
+        expect(result.limit).toBe(32);
+        for (const pixels of result.pixels) {
+            expect(pixels).toBeGreaterThan(1000);
+        }
+        expect(result.differences).toEqual(result.pixels.map(() => 0));
     });
 }

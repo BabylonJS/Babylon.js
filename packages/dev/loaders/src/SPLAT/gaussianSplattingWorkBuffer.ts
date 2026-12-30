@@ -7,6 +7,7 @@ import { Mesh } from "core/Meshes/mesh";
 import { VertexData } from "core/Meshes/mesh.vertexData";
 import { Color4 } from "core/Maths/math.color";
 import { Vector3, Vector4 } from "core/Maths/math.vector";
+import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 import { type Texture } from "core/Materials/Textures/texture";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type Scene } from "core/scene";
@@ -34,7 +35,7 @@ import {
     GaussianSplattingWorkBufferRotCopyFragmentShaderWGSL,
 } from "./gaussianSplattingWorkBufferShaders";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
-import { GetWorkBufferAttachmentTypes } from "./gaussianSplattingWorkBufferFormats";
+import { GetWorkBufferAttachmentTypes, GetWorkBufferGpuBytesPerSplat } from "./gaussianSplattingWorkBufferFormats";
 
 /**
  * A unified, GPU-decoded Gaussian Splatting work buffer.
@@ -582,9 +583,7 @@ export class GaussianSplattingWorkBuffer {
                 const engine = this._scene.getEngine();
                 engine.enableScissor(0, firstRow, width, rowCount);
                 try {
-                    this._quad.material = this._material;
-                    this._mrt.renderList = [this._quad];
-                    this._mrt.render();
+                    this._renderCorePass(this._mrt, this._material);
                     // Bake this file's higher-order SH: one pass per packed-u32 SH texture (uShTextureIndex selects the
                     // 16 SH scalars written this pass). Files with fewer coefficients neutral-fill (128) higher bands.
                     if (decodeSh) {
@@ -821,9 +820,38 @@ export class GaussianSplattingWorkBuffer {
         material.setInt("uUseMap", useMap);
         material.setInt("uSrcBaseOffset", srcBaseOffset);
         material.setInt("uDstBaseRow", dstBaseRow);
+        this._renderCorePass(target, material);
+    }
+
+    /**
+     * Renders the quad into the four core textures (centers, covA, covB, colors) of a target.
+     * They take 40 bytes per sample, but WebGPU only guarantees 32: when they do not fit, the colors are written in a pass of their own.
+     * @param target destination MRT
+     * @param material the decode or the copy material
+     */
+    private _renderCorePass(target: MultiRenderTarget, material: ShaderMaterial): void {
+        const engine = this._scene.getEngine();
         this._quad.material = material;
         target.renderList = [this._quad];
+        if (!engine.isWebGPU || (engine as WebGPUEngine).currentLimits.maxColorAttachmentBytesPerSample >= GetWorkBufferGpuBytesPerSplat(engine._caps, 0, false)) {
+            target.render();
+            return;
+        }
+
+        target.onBeforeRenderObservable.addOnce(() => engine.bindAttachments(engine.buildTextureLayout([true, true, true])));
         target.render();
+
+        const colors = target.textures[3].getInternalTexture()!;
+        const colorsTarget = new MultiRenderTarget(target.name + "Colors", target.getSize(), 1, this._scene, { targetTypes: [-1], generateDepthBuffer: false });
+        colors.incrementReferences(); // released with colorsTarget
+        colorsTarget.setInternalTexture(colors, 0);
+        colorsTarget.clearColor = target.clearColor;
+        colorsTarget.skipInitialClear = target.onClearObservable.hasObservers();
+        colorsTarget.renderList = [this._quad];
+        material.setInt("uColorsOnly", 1);
+        colorsTarget.render();
+        material.setInt("uColorsOnly", 0);
+        colorsTarget.dispose();
     }
 
     private _createCopyMaterial(): ShaderMaterial {
@@ -837,7 +865,7 @@ export class GaussianSplattingWorkBuffer {
             },
             {
                 attributes: ["position"],
-                uniforms: ["uDstWidth", "uSrcWidth", "uUseMap", "uSrcBaseOffset", "uDstBaseRow"],
+                uniforms: ["uDstWidth", "uSrcWidth", "uUseMap", "uSrcBaseOffset", "uDstBaseRow", "uColorsOnly"],
                 samplers: ["uMapTex", "uSrc0", "uSrc1", "uSrc2", "uSrc3"],
                 shaderLanguage: this._shaderLanguage,
             }
@@ -1126,6 +1154,7 @@ export class GaussianSplattingWorkBuffer {
                     "uCount",
                     "uDestWidth",
                     "uSrcWidth",
+                    "uColorsOnly",
                 ],
                 samplers: ["sogMeansLTex", "sogMeansUTex", "sogScalesTex", "sogQuatsTex", "sogSh0Tex", "sogCodebookTex"],
                 shaderLanguage: this._shaderLanguage,
