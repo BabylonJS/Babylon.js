@@ -22,6 +22,7 @@ import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMateria
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { GLTFMaterialExporter } from "serializers/glTF/2.0/glTFMaterialExporter";
+import { IndicesArrayToTypedSubarray } from "serializers/glTF/2.0/glTFUtilities";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { Scene } from "core/scene";
 import { KHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
@@ -272,6 +273,41 @@ describe("glTF exporter", () => {
             });
         });
 
+        it.each([false, true])("round trips 8-bit indices as 16-bit ones, useRightHandedSystem: %s", async (useRightHandedSystem) => {
+            const { scene } = testScene;
+            scene.useRightHandedSystem = useRightHandedSystem;
+            const source = CreateTriangleGltf();
+            const sourceIndices = new Uint8Array([1, 2, 0]);
+            source.buffers.push({ byteLength: sourceIndices.byteLength, uri: ToDataUri(sourceIndices) });
+            source.bufferViews.push({ buffer: 1, byteOffset: 0, byteLength: sourceIndices.byteLength });
+            source.accessors[2] = { bufferView: 3, componentType: 5121, count: 3, type: "SCALAR" as IAccessor["type"] };
+
+            const { gltf, bin } = await RoundTripGltfWithBinaryAsync(scene, source);
+
+            const accessor = gltf.accessors[gltf.meshes[0].primitives[0].indices!];
+            expect(accessor).toMatchObject({ componentType: 5123, count: 3 });
+            expect(gltf.bufferViews[accessor.bufferView!].byteLength).toBe(6);
+
+            const imported = CreateTestScene();
+            try {
+                gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+                await ImportGltfAsync(imported.scene, gltf);
+                expect(Array.from(imported.scene.getMeshByName("triangle")!.getIndices()!)).toEqual([1, 2, 0]);
+            } finally {
+                imported.dispose();
+            }
+        });
+
+        it.each([{ type: Uint16Array }, { type: Uint32Array }])("does not copy the indices of a $type.name", ({ type }) => {
+            const indices = new type([0, 1, 2, 2, 1, 3]);
+            const is32Bits = type === Uint32Array;
+
+            expect(IndicesArrayToTypedSubarray(indices, 0, 6, is32Bits)).toBe(indices);
+            const subarray = IndicesArrayToTypedSubarray(indices, 3, 3, is32Bits);
+            expect(subarray).toEqual(new type([2, 1, 3]));
+            expect(subarray.buffer).toBe(indices.buffer);
+        });
+
         it("omits texture coordinates that no texture uses unless exportUnusedUVs is set", async () => {
             const box = CreateBox("box", {}, testScene.scene);
             expect(box.isVerticesDataPresent("uv")).toBe(true);
@@ -338,11 +374,11 @@ describe("glTF exporter", () => {
         });
 
         // https://github.com/BabylonJS/Babylon.js/pull/17244
-        it("exports the requested typed index subarray for a sub mesh", async () => {
+        it.each([{ type: Uint8Array }, { type: Uint16Array }])("exports the requested typed index subarray for a sub mesh ($type.name)", async ({ type }) => {
             const { scene } = testScene;
             const mesh = new Mesh("mesh", scene);
             mesh.setVerticesData("position", [0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 3, 0, 0, 2, 1, 0]);
-            mesh.setIndices(new Uint16Array([0, 1, 2, 3, 4, 5]));
+            mesh.setIndices(new type([0, 1, 2, 3, 4, 5]) as Uint16Array);
             mesh.subMeshes = [];
             const multiMaterial = new MultiMaterial("multi", scene);
             const firstMaterial = new PBRMaterial("a", scene);
