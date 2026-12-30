@@ -213,23 +213,20 @@ export class SSAORenderingPipeline extends PostProcessRenderPipeline {
      * @param disableDepthRender - If the depth renderer should be disabled on the scene
      */
     public override dispose(disableDepthRender: boolean = false): void {
-        for (let i = 0; i < this._scene.cameras.length; i++) {
-            const camera = this._scene.cameras[i];
+        const camera = this._cameras[0];
+        this._detachCameras(this._cameras.slice());
 
-            this._originalColorPostProcess.dispose(camera);
-            this._ssaoPostProcess.dispose(camera);
-            this._blurHPostProcess.dispose(camera);
-            this._blurVPostProcess.dispose(camera);
-            this._ssaoCombinePostProcess.dispose(camera);
-        }
+        this._originalColorPostProcess.dispose(camera);
+        this._ssaoPostProcess.dispose(camera);
+        this._blurHPostProcess.dispose(camera);
+        this._blurVPostProcess.dispose(camera);
+        this._ssaoCombinePostProcess.dispose(camera);
 
         this._randomTexture.dispose();
 
         if (disableDepthRender) {
             this._scene.disableDepthRenderer();
         }
-
-        this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._scene.cameras);
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
