@@ -1445,6 +1445,43 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         });
     }
 
+    private _serializeLODLevels(serializationObject: any): void {
+        const levels = this.getLODLevels();
+        if (!levels.length) {
+            // The object may have been filled by an earlier call
+            delete serializationObject.lodLevels;
+            return;
+        }
+
+        serializationObject.lodLevels = {
+            useScreenCoverage: this.useLODScreenCoverage,
+            // null is a culling level
+            meshUniqueIds: levels.map((level) => level.mesh && level.mesh.uniqueId),
+            // JSON has no NaN and no Infinity, they are stored as strings
+            thresholds: levels.map(({ distanceOrScreenCoverage }) => (isFinite(distanceOrScreenCoverage) ? distanceOrScreenCoverage : String(distanceOrScreenCoverage))),
+        };
+    }
+
+    /**
+     * Restores the levels written by `serialize`, in the same order. A level is skipped when its mesh is not found.
+     * @internal
+     */
+    public _parseLODLevels(parsedLevels: any, meshesByUniqueId: Map<number, Nullable<Mesh>>): void {
+        this.useLODScreenCoverage = parsedLevels.useScreenCoverage;
+        for (let index = 0; index < parsedLevels.meshUniqueIds.length; index++) {
+            const uniqueId = parsedLevels.meshUniqueIds[index];
+            const lodMesh = uniqueId === null ? null : meshesByUniqueId.get(uniqueId);
+            if (uniqueId !== null && (!lodMesh || lodMesh === this || lodMesh._masterMesh)) {
+                continue;
+            }
+            // Not using addLODLevel because it sorts the levels, which changes their order when a threshold is NaN
+            this.getLODLevels().push(new MeshLODLevel(Number(parsedLevels.thresholds[index]), lodMesh ?? null));
+            if (lodMesh) {
+                lodMesh._masterMesh = this;
+            }
+        }
+    }
+
     /**
      * Add a mesh as LOD level triggered at the given distance.
      * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/LOD
@@ -5710,6 +5747,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         if (this.meshBlendingTag !== 0) {
             serializationObject.meshBlendingTag = this.meshBlendingTag;
         }
+
+        // Levels
+        this._serializeLODLevels(serializationObject);
 
         // Instances
         serializationObject.instances = [];
