@@ -108,22 +108,22 @@ export class MixMaterial extends PushMaterial {
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
     public accessor diffuseTexture4: Texture;
 
-    @serializeAsTexture("diffuseTexture1")
+    @serializeAsTexture("diffuseTexture5")
     private _diffuseTexture5: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
     public accessor diffuseTexture5: Texture;
 
-    @serializeAsTexture("diffuseTexture2")
+    @serializeAsTexture("diffuseTexture6")
     private _diffuseTexture6: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
     public accessor diffuseTexture6: Texture;
 
-    @serializeAsTexture("diffuseTexture3")
+    @serializeAsTexture("diffuseTexture7")
     private _diffuseTexture7: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
     public accessor diffuseTexture7: Texture;
 
-    @serializeAsTexture("diffuseTexture4")
+    @serializeAsTexture("diffuseTexture8")
     private _diffuseTexture8: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
     public accessor diffuseTexture8: Texture;
@@ -644,7 +644,17 @@ export class MixMaterial extends PushMaterial {
 
     // Statics
     public static override Parse(source: any, scene: Scene, rootUrl: string): MixMaterial {
-        return SerializationHelper.Parse(() => new MixMaterial(source.name, scene), source, scene, rootUrl);
+        const material = SerializationHelper.Parse(() => new MixMaterial(source.name, scene), source, scene, rootUrl);
+
+        if (source.mixTexture2 && !source.diffuseTexture5) {
+            // Older files have the textures 5 to 8 under the names of the textures 1 to 4
+            material._diffuseTexture5 = material._diffuseTexture1;
+            material._diffuseTexture6 = material._diffuseTexture2;
+            material._diffuseTexture7 = material._diffuseTexture3;
+            material._diffuseTexture8 = material._diffuseTexture4;
+        }
+
+        return material;
     }
 }
 

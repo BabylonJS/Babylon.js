@@ -4,9 +4,7 @@ import { serializeAsTexture, serialize, expandToProperty, serializeAsColor3 } fr
 import { SerializationHelper } from "core/Misc/decorators.serialization";
 import { type Matrix } from "core/Maths/math.vector";
 import { Color3 } from "core/Maths/math.color";
-import { Tags } from "core/Misc/tags";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { Texture } from "core/Materials/Textures/texture";
 import { MaterialDefines } from "core/Materials/materialDefines";
 import { PushMaterial } from "core/Materials/pushMaterial";
 import { MaterialFlags } from "core/Materials/materialFlags";
@@ -422,32 +420,8 @@ export class FireMaterial extends PushMaterial {
     }
 
     public static override Parse(source: any, scene: Scene, rootUrl: string): FireMaterial {
-        const material = new FireMaterial(source.name, scene);
-
-        material.diffuseColor = Color3.FromArray(source.diffuseColor);
-        material.speed = source.speed;
-
-        material.alpha = source.alpha;
-
-        material.id = source.id;
-
-        Tags.AddTagsTo(material, source.tags);
-        material.backFaceCulling = source.backFaceCulling;
-        material.wireframe = source.wireframe;
-
-        if (source._diffuseTexture) {
-            material._diffuseTexture = Texture.Parse(source._diffuseTexture, scene, rootUrl);
-        }
-
-        if (source._distortionTexture) {
-            material._distortionTexture = Texture.Parse(source._distortionTexture, scene, rootUrl);
-        }
-
-        if (source._opacityTexture) {
-            material._opacityTexture = Texture.Parse(source._opacityTexture, scene, rootUrl);
-        }
-
-        return material;
+        // Older files only have the color as "diffuseColor"
+        return SerializationHelper.Parse(() => new FireMaterial(source.name, scene), { diffuse: source.diffuseColor, ...source }, scene, rootUrl);
     }
 }
 

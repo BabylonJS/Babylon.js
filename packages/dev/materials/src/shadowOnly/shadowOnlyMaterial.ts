@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { type Nullable } from "core/types";
+import { serializeAsColor3 } from "core/Misc/decorators";
 import { SerializationHelper } from "core/Misc/decorators.serialization";
 import { type Matrix } from "core/Maths/math.vector";
 import { Color3 } from "core/Maths/math.color";
@@ -110,6 +111,7 @@ export class ShadowOnlyMaterial extends PushMaterial {
      * The color the shadow is rendered with (black by default). Only its RGB is used; shadow
      * strength is written to the material's alpha channel.
      */
+    @serializeAsColor3()
     public shadowColor = Color3.Black();
 
     public override needAlphaBlending(): boolean {
@@ -426,12 +428,17 @@ export class ShadowOnlyMaterial extends PushMaterial {
     }
 
     public override clone(name: string): ShadowOnlyMaterial {
-        return SerializationHelper.Clone<ShadowOnlyMaterial>(() => new ShadowOnlyMaterial(name, this.getScene()), this);
+        const material = SerializationHelper.Clone<ShadowOnlyMaterial>(() => new ShadowOnlyMaterial(name, this.getScene()), this);
+        material._activeLight = this._activeLight;
+        return material;
     }
 
     public override serialize(): any {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.ShadowOnlyMaterial";
+        if (this._activeLight) {
+            serializationObject.activeLightId = this._activeLight.id;
+        }
         return serializationObject;
     }
 
@@ -448,7 +455,12 @@ export class ShadowOnlyMaterial extends PushMaterial {
      * @returns a new ShadowOnly material
      */
     public static override Parse(source: any, scene: Scene, rootUrl: string): ShadowOnlyMaterial {
-        return SerializationHelper.Parse(() => new ShadowOnlyMaterial(source.name, scene), source, scene, rootUrl);
+        const material = SerializationHelper.Parse(() => new ShadowOnlyMaterial(source.name, scene), source, scene, rootUrl);
+        const activeLight = source.activeLightId !== undefined && scene.getLightById(source.activeLightId);
+        if (activeLight) {
+            material._activeLight = activeLight as IShadowLight;
+        }
+        return material;
     }
 }
 
