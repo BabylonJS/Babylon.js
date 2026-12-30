@@ -77,6 +77,7 @@ import { type TAAMaterialManager } from "./PostProcesses/RenderPipeline/Pipeline
 import { type Material } from "./Materials/material.pure";
 import { BeginMaterialDirtyBatch, CanDeferMarkAsDirty, EndMaterialDirtyBatch } from "./Materials/materialDirtyBatch.functions";
 import { type BaseTexture } from "./Materials/Textures/baseTexture.pure";
+import { type Buffer } from "./Buffers/buffer.pure";
 import { type Geometry } from "./Meshes/geometry";
 import { type TransformNode } from "./Meshes/transformNode.pure";
 import { type AbstractMesh } from "./Meshes/abstractMesh.pure";
@@ -7853,8 +7854,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     // Misc.
     /** @internal */
     public _rebuildGeometries(): void {
+        // Geometries can share their buffers: each one is rebuilt once
+        const rebuiltBuffers = new Set<Buffer>();
         for (const geometry of this.geometries) {
-            geometry._rebuild();
+            geometry._rebuild(rebuiltBuffers);
         }
 
         for (const mesh of this.meshes) {

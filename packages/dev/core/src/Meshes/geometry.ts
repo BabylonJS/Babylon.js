@@ -233,7 +233,7 @@ export class Geometry implements IGetSetVerticesData {
     }
 
     /** @internal */
-    public _rebuild(): void {
+    public _rebuild(rebuiltBuffers = new Set<Buffer>()): void {
         if (this._vertexArrayObjects) {
             this._vertexArrayObjects = {};
         }
@@ -244,14 +244,13 @@ export class Geometry implements IGetSetVerticesData {
         }
 
         // Vertex buffers
-        const buffers = new Set<Buffer>();
         for (const key in this._vertexBuffers) {
-            buffers.add(this._vertexBuffers[key].getWrapperBuffer());
+            const buffer = this._vertexBuffers[key].getWrapperBuffer();
+            if (!rebuiltBuffers.has(buffer)) {
+                rebuiltBuffers.add(buffer);
+                buffer._rebuild();
+            }
         }
-
-        buffers.forEach((buffer) => {
-            buffer._rebuild();
-        });
     }
 
     /**

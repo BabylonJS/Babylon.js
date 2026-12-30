@@ -1,3 +1,4 @@
+import { type Buffer } from "./Buffers/buffer.pure";
 import { type Scene } from "./scene";
 import { Mesh } from "./Meshes/mesh.pure";
 import { TransformNode } from "./Meshes/transformNode.pure";
@@ -320,8 +321,9 @@ export class AssetContainer extends AbstractAssetContainer {
         });
 
         this._onContextRestoredObserver = scene.getEngine().onContextRestoredObservable.add(() => {
+            const rebuiltBuffers = new Set<Buffer>();
             for (const geometry of this.geometries) {
-                geometry._rebuild();
+                geometry._rebuild(rebuiltBuffers);
             }
 
             for (const mesh of this.meshes) {
