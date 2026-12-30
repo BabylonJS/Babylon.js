@@ -2476,7 +2476,7 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
     });
 
     it("reports the failure of a synchronous WebGL compilation whose readiness throws before the waiters are notified to the callers that hit the cache", async () => {
-        vi.spyOn(engine, "bindSamplers").mockImplementationOnce(() => {
+        vi.spyOn(engine, "_onEffectCompiled").mockImplementationOnce(() => {
             throw new Error("Sampler binding error");
         });
         const creatorOnError = vi.fn();

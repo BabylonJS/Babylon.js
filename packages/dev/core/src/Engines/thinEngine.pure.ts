@@ -4117,6 +4117,16 @@ export class ThinEngine extends AbstractEngine {
         this._currentEffect = null;
     }
 
+    /**
+     * @internal
+     */
+    public override _onEffectCompiled(effect: Effect): void {
+        if (this._currentEffect === effect) {
+            // compiled again: its next use must bind the new program
+            this._currentEffect = null;
+        }
+    }
+
     private _activateCurrentTexture() {
         if (this._currentTextureChannel !== this._activeChannel) {
             this._gl.activeTexture(this._gl.TEXTURE0 + this._activeChannel);

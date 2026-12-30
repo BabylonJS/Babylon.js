@@ -6,6 +6,8 @@ import { Constants } from "core/Engines/constants";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Ray } from "core/Culling/ray";
 import { Vector3 } from "core/Maths/math.vector";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Scene } from "core/scene";
 import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
@@ -358,6 +360,100 @@ describe("ThinEngine", () => {
                 expect(thinEngine.getCaps().maxUniformBuffersPerShaderStage).toBe(8);
             } finally {
                 thinEngine.dispose();
+            }
+        });
+    });
+
+    describe("effect compiled while another one is in use", () => {
+        type MockProgram = { completed: boolean };
+        type MockUniform = { program: MockProgram; name: string };
+
+        // Compiles like a browser with KHR_parallel_shader_compile, and keeps the program in use and the units of the samplers
+        const createEngine = () => {
+            const { canvas, context, getExtension } = CreateMockWebGL2Canvas();
+            const parallelShaderCompile = { COMPLETION_STATUS_KHR: 0x91b1 };
+            getExtension.mockImplementation((name) => (name === "KHR_parallel_shader_compile" ? (parallelShaderCompile as any) : null));
+            const state = { programs: [] as MockProgram[], current: null as MockProgram | null, units: {} as Record<string, number>, errors: [] as string[] };
+            Object.assign(context, {
+                createShader: () => ({}),
+                createTexture: () => ({}),
+                createFramebuffer: () => ({}),
+                createProgram: () => {
+                    const program = { completed: false };
+                    state.programs.push(program);
+                    return program;
+                },
+                getProgramParameter: (program: MockProgram, name: number) => (name === parallelShaderCompile.COMPLETION_STATUS_KHR ? program.completed : true),
+                getUniformLocation: (program: MockProgram, name: string) => ({ program, name }),
+                useProgram: (program: MockProgram) => (state.current = program),
+                uniform1i: ({ program, name }: MockUniform, value: number) => {
+                    if (program === state.current) {
+                        state.units[name] = value;
+                    } else {
+                        state.errors.push(`${name} is not a uniform of the program in use`);
+                    }
+                },
+            });
+            return { engine: new Engine(canvas), state };
+        };
+
+        beforeEach(() => {
+            vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
+        });
+
+        afterEach(() => {
+            vi.unstubAllGlobals();
+        });
+
+        it("binds the samplers of a procedural texture when one of them reads a procedural texture that gets ready meanwhile", async () => {
+            const { engine, state } = createEngine();
+            const scene = new Scene(engine);
+            try {
+                scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+                const reader = new ProceduralTexture("reader", 1, { fragmentSource: "void main() { /* reader */ }" }, scene);
+                const read = new ProceduralTexture("read", 1, { fragmentSource: "void main() { /* read */ }" }, scene);
+                reader.setTexture("procedural", read);
+                reader.setTexture("raw", RawTexture.CreateRGBATexture(new Uint8Array(4), 1, 1, scene));
+                const onGenerated = vi.fn();
+                reader.onGeneratedObservable.add(onGenerated);
+
+                await vi.waitFor(() => {
+                    scene.render();
+                    expect(state.programs).toHaveLength(2);
+                });
+                expect(onGenerated).not.toHaveBeenCalled();
+                state.programs.forEach((program) => (program.completed = true));
+                scene.render();
+
+                expect(onGenerated).toHaveBeenCalledOnce();
+                expect(state.errors).toEqual([]);
+                expect(state.units).toMatchObject({ procedural: 0, raw: 1 });
+            } finally {
+                scene.dispose();
+                engine.dispose();
+            }
+        });
+
+        it("uses the new program of an effect that is compiled again while it is the current one", async () => {
+            const { engine, state } = createEngine();
+            try {
+                const source = "void main() {}";
+                const effect = engine.createEffect({ vertexSource: source, fragmentSource: source }, [], [], []);
+                await vi.waitFor(() => expect(state.programs).toHaveLength(1));
+                state.programs[0].completed = true;
+                expect(effect.isReady()).toBe(true);
+                engine.enableEffect(effect);
+                expect(state.current).toBe(state.programs[0]);
+
+                effect._rebuildProgram(source, source, vi.fn(), vi.fn());
+                await vi.waitFor(() => expect(state.programs).toHaveLength(2));
+                state.programs[1].completed = true;
+                expect(effect.isReady()).toBe(true);
+                engine.enableEffect(effect);
+
+                expect(state.current).toBe(state.programs[1]);
+            } finally {
+                engine.dispose();
             }
         });
     });
