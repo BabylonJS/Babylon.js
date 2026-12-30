@@ -869,12 +869,15 @@ export class WaterMaterial extends PushMaterial {
     }
 
     public override clone(name: string): WaterMaterial {
-        return SerializationHelper.Clone(() => new WaterMaterial(name, this.getScene()), this);
+        const material = SerializationHelper.Clone(() => new WaterMaterial(name, this.getScene(), this.renderTargetSize.clone()), this);
+        this.getRenderList()?.forEach((mesh) => material.addToRenderList(mesh));
+        return material;
     }
 
     public override serialize(): any {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.WaterMaterial";
+        serializationObject.renderTargetSize = this.renderTargetSize.asArray();
 
         serializationObject.renderList = [];
         if (this._refractionRTT && this._refractionRTT.renderList) {
@@ -910,7 +913,8 @@ export class WaterMaterial extends PushMaterial {
 
     // Statics
     public static override Parse(source: any, scene: Scene, rootUrl: string): WaterMaterial {
-        const mat = SerializationHelper.Parse(() => new WaterMaterial(source.name, scene), source, scene, rootUrl);
+        const renderTargetSize = source.renderTargetSize ? Vector2.FromArray(source.renderTargetSize) : undefined;
+        const mat = SerializationHelper.Parse(() => new WaterMaterial(source.name, scene, renderTargetSize), source, scene, rootUrl);
         mat._waitingRenderList = source.renderList;
 
         return mat;

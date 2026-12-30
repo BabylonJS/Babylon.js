@@ -536,7 +536,9 @@ export class FurMaterial extends PushMaterial {
     }
 
     public override clone(name: string): FurMaterial {
-        return SerializationHelper.Clone(() => new FurMaterial(name, this.getScene()), this);
+        const material = SerializationHelper.Clone(() => new FurMaterial(name, this.getScene()), this);
+        material.furTexture = this.furTexture;
+        return material;
     }
 
     public override serialize(): any {
