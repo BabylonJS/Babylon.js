@@ -9,6 +9,7 @@ import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaus
 import { MaterialHelperGeometryRendering } from "core/Materials/materialHelper.geometryrendering";
 import { type GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { type Effect } from "core/Materials/effect";
+import { Observable } from "core/Misc/observable";
 import "core/Engines/AbstractEngine/abstractEngine.renderPass";
 
 const coreSourceDirectory = fileURLToPath(new URL("../../../src/", import.meta.url));
@@ -97,6 +98,7 @@ describe("Gaussian splatting geometry rendering bindings", () => {
             getWorldMatrix: () => world,
             getWorldMatrixForPart: () => partWorld,
             bindExtraEffectUniforms: vi.fn(),
+            onDisposeObservable: new Observable(),
         } as unknown as GaussianSplattingMesh;
         material.setSourceMesh(source);
         const configuration = MaterialHelperGeometryRendering.CreateConfiguration(renderPassId);
@@ -134,6 +136,12 @@ describe("Gaussian splatting geometry rendering bindings", () => {
         Matrix.TranslationToRef(9, 0, 0, partWorld);
         internals._bindGeometryRendering(effect, defines, false);
         expect(previousTranslation).toBe(9);
+
+        // The parts of another source have not moved from where the parts of the previous one were
+        material.setSourceMesh({ ...source, getWorldMatrixForPart: () => Matrix.Translation(20, 0, 0) } as unknown as GaussianSplattingMesh);
+        frameId.mockReturnValue(6);
+        internals._bindGeometryRendering(effect, defines, false);
+        expect(previousTranslation).toBe(20);
 
         expect(internals._partMotionHistory.has(renderPassId)).toBe(true);
         engine.releaseRenderPassId(renderPassId);

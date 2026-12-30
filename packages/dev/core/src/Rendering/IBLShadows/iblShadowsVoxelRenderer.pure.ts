@@ -836,7 +836,8 @@ export class _IblShadowsVoxelRenderer {
             const renderingMesh = sm.getRenderingMesh();
             const effectiveMesh = sm.getEffectiveMesh();
             const gsVoxelMaterial = this._gsVoxelMaterialCache.get(effectiveMesh.uniqueId);
-            if (!gsVoxelMaterial || !gsVoxelMaterial.isReady()) {
+            // The splat material can be disposed after the voxelization was scheduled
+            if (!effectiveMesh.material || !gsVoxelMaterial || !gsVoxelMaterial.isReady()) {
                 return;
             }
 
@@ -921,12 +922,12 @@ export class _IblShadowsVoxelRenderer {
     }
 
     private _addGsMeshToVoxelRT(mrt: RenderTargetTexture, mesh: GaussianSplattingMesh): void {
+        const gsMaterial = mesh.material as GaussianSplattingMaterial;
+        if (!gsMaterial) {
+            return;
+        }
         let gsVoxelMaterial = this._gsVoxelMaterialCache.get(mesh.uniqueId);
         if (!gsVoxelMaterial) {
-            const gsMaterial = mesh.material as GaussianSplattingMaterial;
-            if (!gsMaterial) {
-                return;
-            }
             const shaderLanguage = this._engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL;
             gsVoxelMaterial = gsMaterial.makeVoxelRenderingMaterial(this._scene, shaderLanguage, this._maxDrawBuffers, mesh.isCompound);
             this._gsVoxelMaterialCache.set(mesh.uniqueId, gsVoxelMaterial);

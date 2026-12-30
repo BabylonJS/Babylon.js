@@ -3,6 +3,7 @@
 import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { type AbstractMesh } from "../../Meshes/abstractMesh.pure";
 import { type Mesh } from "../../Meshes/mesh.pure";
+import { type Node } from "../../node";
 import { type Effect, type IEffectCreationOptions } from "../../Materials/effect.pure";
 import { type Scene } from "../../scene.pure";
 import { Matrix } from "../../Maths/math.vector.pure";
@@ -134,6 +135,9 @@ class GaussianSplattingMaterialDefines extends GaussianSplattingMaterialDefinesB
     /** Defines whether SOG v3 (exponential-map quaternions, squared opacity, 24-bit SH labels) dequantization is enabled */
     public USE_SOG_V3 = false;
 
+    /** The unique id of the source mesh these defines were prepared for */
+    public _sourceMeshId = -1;
+
     /**
      * Constructor of the defines.
      * @param externalProperties External properties (e.g. from material plugins) to add to the defines.
@@ -205,6 +209,13 @@ export class GaussianSplattingMaterial extends PushMaterial {
     // The wrapper created by this material: shadowDepthWrapper can be replaced by one this material does not own
     private _ownShadowDepthWrapper: ShadowDepthWrapper;
     private _isDisposed = false;
+    // The splat meshes that have used this material and are not disposed, in the order they started to use it
+    private _splatMeshes = new Map<GaussianSplattingMesh, Observer<Node>>();
+    /**
+     * True for the material that a splat mesh creates for itself: it is disposed with the last splat mesh that has used it
+     * @internal
+     */
+    public _disposeWithSplatMeshes = false;
 
     /**
      * Instantiates a Gaussian Splatting Material in the given scene
@@ -352,6 +363,9 @@ export class GaussianSplattingMaterial extends PushMaterial {
         "sogShCoeffCount",
     ];
     private _sourceMesh: GaussianSplattingMesh | null = null;
+    // The source that the application has set with setSourceMesh, until it is disposed or stops using this material
+    private _requestedSourceMesh: GaussianSplattingMesh | null = null;
+    private _requestedSourceMeshObserver: Observer<Node> | null = null;
     private _inverseProjection = Matrix.Identity();
     private _geometryProjectionUpdateFlag = -1;
     private _partMotionHistory = new Map<number, IGaussianSplattingPartMotionHistory>();
@@ -382,6 +396,13 @@ export class GaussianSplattingMaterial extends PushMaterial {
 
         if (defines && this._isDirty) {
             defines.markAsUnprocessed();
+        }
+
+        if (defines && defines._sourceMeshId !== this._sourceMesh?.uniqueId) {
+            // The effect was compiled for the format of the previous source, maybe already in this frame
+            defines.markAsUnprocessed();
+            defines._renderId = -1;
+            drawWrapper._wasPreviouslyReady = false;
         }
 
         if (drawWrapper.effect && this.isFrozen) {
@@ -421,6 +442,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
 
         const engine = scene.getEngine();
         const gsMesh = this._sourceMesh;
+        defines._sourceMeshId = gsMesh.uniqueId;
 
         MaterialHelperGeometryRendering.PrepareDefines(engine.currentRenderPassId, gsMesh, defines);
 
@@ -472,8 +494,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         defines["USE_SOG_V3"] = gsMesh.useSog && (gsMesh.sogParams?.version ?? 1) >= 3;
 
         // Compensation
-        const splatMaterial = gsMesh.material as GaussianSplattingMaterial;
-        defines["COMPENSATION"] = splatMaterial?.compensation ?? GaussianSplattingMaterial.Compensation;
+        defines["COMPENSATION"] = this.compensation;
 
         // Get correct effect
         if (defines.isDirty) {
@@ -562,10 +583,10 @@ export class GaussianSplattingMaterial extends PushMaterial {
      * @param mesh mesh this material belongs to
      */
     public setSourceMesh(mesh: GaussianSplattingMesh) {
-        if (this._sourceMesh !== mesh) {
-            this._partMotionHistory.clear();
-        }
-        this._sourceMesh = mesh;
+        this._requestedSourceMeshObserver?.remove();
+        this._requestedSourceMesh = mesh;
+        this._requestedSourceMeshObserver = mesh.onDisposeObservable.add(() => this._updateSourceMesh());
+        this._setSourceMesh(mesh);
     }
 
     /**
@@ -576,20 +597,74 @@ export class GaussianSplattingMaterial extends PushMaterial {
         return this._sourceMesh;
     }
 
+    /** @internal Called by a splat mesh that has started or stopped to use this material */
+    public _onSplatMeshMaterialChanged(mesh: GaussianSplattingMesh): void {
+        if (mesh.material !== this) {
+            if (this._requestedSourceMesh === mesh) {
+                this._requestedSourceMesh = null;
+            }
+        } else if (!mesh.isDisposed() && !this._splatMeshes.has(mesh)) {
+            this._splatMeshes.set(
+                mesh,
+                mesh.onDisposeObservable.add(() => this._removeSplatMesh(mesh))
+            );
+        }
+        this._updateSourceMesh();
+    }
+
+    private _removeSplatMesh(mesh: GaussianSplattingMesh): void {
+        this._splatMeshes.delete(mesh);
+        this._updateSourceMesh();
+        if (this._disposeWithSplatMeshes && !this._splatMeshes.size) {
+            // Without a mesh map, the material would search all the meshes of the scene
+            this.dispose(false, true, !this.meshMap);
+        }
+    }
+
+    // Unless the application has set a source, the first mesh that uses this material provides the data: for the material that a
+    // mesh created for itself, this mesh is the first one.
+    private _updateSourceMesh(): void {
+        if (this._isDisposed) {
+            return;
+        }
+        if (this._requestedSourceMesh?.isDisposed()) {
+            this._requestedSourceMesh = null;
+        }
+        let source = this._requestedSourceMesh;
+        if (!source) {
+            source = this._sourceMesh?.isDisposed() ? null : this._sourceMesh;
+            for (const mesh of this._splatMeshes.keys()) {
+                if (mesh.material === this) {
+                    source = mesh;
+                    break;
+                }
+            }
+        }
+        this._setSourceMesh(source);
+    }
+
+    private _setSourceMesh(mesh: GaussianSplattingMesh | null): void {
+        if (this._sourceMesh === mesh) {
+            return;
+        }
+        this._sourceMesh = mesh;
+        this._partMotionHistory.clear();
+    }
+
     /**
      * Bind material effect for a specific Gaussian Splatting mesh
      * @param mesh Gaussian splatting mesh
      * @param effect Splatting material or node material
      * @param scene scene that contains mesh and camera used for rendering
+     * @param material material that draws the mesh, which is not the one of the mesh in a render pass with a material of its own
      */
-    public static BindEffect(mesh: Mesh, effect: Effect, scene: Scene): void {
+    public static BindEffect(mesh: Mesh, effect: Effect, scene: Scene, material: Nullable<Material> = mesh.material): void {
         const engine = scene.getEngine();
         const camera = scene.activeCamera;
 
         const renderWidth = engine.getRenderWidth() * (camera?.viewport.width ?? 1);
         const renderHeight = engine.getRenderHeight() * (camera?.viewport.height ?? 1);
 
-        const material = mesh.material;
         const gsMaterial = material instanceof GaussianSplattingMaterial ? material : null;
         const gsMesh = gsMaterial?._sourceMesh ?? (mesh.reservedDataStore?._gaussianSplattingSourceMesh as GaussianSplattingMesh | undefined);
 
@@ -719,6 +794,17 @@ export class GaussianSplattingMaterial extends PushMaterial {
         this.getScene().getEngine()._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
         this._renderPassObserver = null;
         this._partMotionHistory.clear();
+        if (!notBoundToMesh) {
+            // Without a mesh map, the material would not find the meshes of a detached asset container
+            for (const mesh of this._splatMeshes.keys()) {
+                if (mesh.material === this) {
+                    mesh.material = null;
+                }
+            }
+        }
+        this._requestedSourceMeshObserver?.remove();
+        this._splatMeshes.forEach((observer) => observer.remove());
+        this._splatMeshes.clear();
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
         this._ownShadowDepthWrapper._removeUser(this._ownShadowDepthWrapper.baseMaterial);
     }
@@ -785,7 +871,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         if (mustRebind) {
             this.bindView(effect);
             this.bindViewProjection(effect);
-            GaussianSplattingMaterial.BindEffect(mesh, this._activeEffect, scene);
+            GaussianSplattingMaterial.BindEffect(mesh, this._activeEffect, scene, this);
             // Clip plane
             BindClipPlane(effect, this, scene);
         } else if (scene.getEngine()._features.needToAlwaysBindUniformBuffers) {
@@ -1057,7 +1143,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         });
 
         shaderMaterial.onBindObservable.add((mesh: AbstractMesh) => {
-            const gsMaterial = mesh.material as GaussianSplattingMaterial;
+            const gsMaterial = (mesh.getMaterialForRenderPass(scene.getEngine().currentRenderPassId) ?? mesh.material) as GaussianSplattingMaterial;
             // Use the source mesh from the material for GS-specific properties (textures, etc.),
             // since the bound mesh may be a camera mesh proxy without those properties.
             const gsMesh = (gsMaterial?.getSourceMesh() ?? mesh) as GaussianSplattingMesh;
