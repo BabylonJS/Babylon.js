@@ -4,6 +4,7 @@ import { AnimationGroup } from "core/Animations/animationGroup";
 import { OptimizeAnimations } from "core/Animations/animation.optimizations";
 import "core/Animations/animatable";
 import { AnimationKeyInterpolation } from "core/Animations/animationKey";
+import { ImportMeshAsync } from "core/Loading/sceneLoader";
 import { CubicEase, PowerEase, QuadraticEase } from "core/Animations/easing";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
@@ -71,6 +72,44 @@ function createAnimatedGltf(): GltfJson {
 }
 
 describe("glTF Exporter - animations", () => {
+    it.each(["gltf", "glb"])("raises the loop event of a reversed group read back from .%s only when it loops", async (extension) => {
+        const { scene, dispose } = CreateTestScene();
+        await ImportGltfAsync(scene, createAnimatedGltf());
+        let source: string | Uint8Array;
+        if (extension === "glb") {
+            const { files } = await GLTF2Export.GLBAsync(scene, "test", { exportWithoutWaitingForScene: true });
+            source = new Uint8Array(await (files["test.glb"] as Blob).arrayBuffer());
+        } else {
+            const { gltf, bin } = await ExportGltfWithBinaryAsync(scene);
+            gltf.buffers[0].uri = ToDataUri(new Uint8Array(bin));
+            source = `data:${JSON.stringify(gltf)}`;
+        }
+        dispose();
+
+        const loaded = CreateTestScene();
+        await ImportMeshAsync(source, loaded.scene, { pluginExtension: `.${extension}` });
+        const [group] = loaded.scene.animationGroups;
+        const play = (jump: boolean) => {
+            const loopSteps: number[] = [];
+            let step = 0;
+            const observer = group.onAnimationGroupLoopObservable.add(() => loopSteps.push(step));
+            group.stop();
+            group.start(true, -1);
+            if (jump) {
+                group.goToFrame(group.from);
+            }
+            for (; step < 15; step++) {
+                loaded.scene._animate(100);
+            }
+            group.onAnimationGroupLoopObservable.remove(observer);
+            return loopSteps;
+        };
+        expect(group.to).toBe(60);
+        expect(play(false)).toEqual([10]);
+        expect(play(true)).toEqual([0, 10]);
+        loaded.dispose();
+    });
+
     let testScene: ReturnType<typeof CreateTestScene>;
 
     beforeEach(() => {

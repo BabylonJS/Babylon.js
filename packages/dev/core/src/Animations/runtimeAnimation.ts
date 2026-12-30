@@ -46,6 +46,11 @@ export class RuntimeAnimation {
     private _currentFrame: number = 0;
 
     /**
+     * Specifies if the current frame was set, by a step or a jump, since the runtime animation was created or reset
+     */
+    private _hasCurrentFrame = false;
+
+    /**
      * The animation used by the runtime animation
      */
     public _animation: Animation;
@@ -366,6 +371,7 @@ export class RuntimeAnimation {
         this._offsetsCache = {};
         this._highLimitsCache = {};
         this._currentFrame = 0;
+        this._hasCurrentFrame = false;
         this._blendingFactor = 0;
 
         // Events
@@ -624,6 +630,7 @@ export class RuntimeAnimation {
         }
 
         this._currentFrame = frame;
+        this._hasCurrentFrame = true;
         const currentValue = this._animation._interpolate(frame, this._animationState);
 
         this.setValue(currentValue, weight);
@@ -858,7 +865,10 @@ export class RuntimeAnimation {
 
             // Reset event/state if looping
             if ((!yoyoMode && ((speedRatio > 0 && this.currentFrame > currentFrame) || (speedRatio < 0 && this.currentFrame < currentFrame))) || (yoyoMode && yoyoLoop)) {
-                this._onLoop();
+                // Without a previous frame there is nothing to loop from
+                if (this._hasCurrentFrame) {
+                    this._onLoop();
+                }
 
                 // Need to reset animation events
                 for (let index = 0; index < events.length; index++) {
@@ -909,6 +919,7 @@ export class RuntimeAnimation {
             this._playbackJumped = this._coreRuntimeAnimation._playbackJumped;
             this._playbackSyncRoot = this._coreRuntimeAnimation._playbackSyncRoot;
         }
+        this._hasCurrentFrame = true;
 
         const currentValue = animation._interpolate(currentFrame, this._animationState);
 
