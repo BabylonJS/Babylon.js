@@ -216,6 +216,8 @@ struct clearcoatOutParams
             #ifdef OBJECTSPACE_NORMALMAP
                 clearCoatNormalW = normalize(clearCoatBumpMapData.xyz  * 2.0 - 1.0);
                 clearCoatNormalW = normalize( mat3x3f(normalMatrix[0].xyz, normalMatrix[1].xyz, normalMatrix[2].xyz) * clearCoatNormalW);
+            #elif defined(CLEARCOAT_BUMP_TWOCHANNEL)
+                clearCoatNormalW = perturbNormalBase(TBNClearCoat, decodeTwoChannelNormal(clearCoatBumpMapData.xy), vClearCoatBumpInfos.y);
             #else
                 clearCoatNormalW = perturbNormal(TBNClearCoat, clearCoatBumpMapData.xyz, vClearCoatBumpInfos.y);
             #endif
