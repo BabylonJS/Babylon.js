@@ -1659,8 +1659,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     /**
      * Specifies that the geometry opacity is read from the alpha channel of the geometry opacity texture rather than from
-     * its red channel. The color pass, and the depth, shadow and geometry buffer passes that alpha test the material, all
-     * read that channel. The texture's getAlphaFromRGB is not used.
+     * its red channel. The color pass and the passes that alpha test the material, such as the depth, shadow, geometry
+     * buffer, outline and glow passes, all read that channel. The texture's getAlphaFromRGB is not used.
      */
     @serialize()
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")

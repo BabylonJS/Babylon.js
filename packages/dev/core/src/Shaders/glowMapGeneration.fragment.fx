@@ -22,6 +22,10 @@ uniform sampler2D emissiveSampler;
     varying vec4 vColor;
 #endif
 
+#ifdef ALPHATEST
+uniform float alphaTestFactor;
+#endif
+
 uniform vec4 glowColor;
 uniform float glowIntensity;
 
@@ -71,7 +75,7 @@ vec4 finalColor = glowColor;
 #endif
 
 #ifdef ALPHATEST
-    if (finalColor.a < ALPHATESTVALUE)
+    if (finalColor.a * alphaTestFactor < ALPHATESTVALUE)
         discard;
 #endif
 

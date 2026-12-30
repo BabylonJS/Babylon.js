@@ -4,6 +4,8 @@ varying vec2 vUV;
 
 #if defined(ALPHATEST)
 uniform sampler2D diffuseSampler;
+uniform float alphaCutOff;
+uniform float alphaTestFactor;
 #endif
 
 
@@ -14,7 +16,7 @@ void main(void)
 #if defined(ALPHATEST)
 	vec4 diffuseColor = texture2D(diffuseSampler, vUV);
 
-	if (diffuseColor.a < 0.4)
+	if (diffuseColor.a * alphaTestFactor < alphaCutOff)
 		discard;
 #endif
 

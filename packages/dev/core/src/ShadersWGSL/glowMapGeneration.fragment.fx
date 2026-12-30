@@ -25,6 +25,10 @@ var emissiveSampler: texture_2d<f32>;
     varying vColor: vec4f;
 #endif
 
+#ifdef ALPHATEST
+uniform alphaTestFactor: f32;
+#endif
+
 uniform glowColor: vec4f;
 uniform glowIntensity: f32;
 
@@ -74,7 +78,7 @@ var finalColor: vec4f = uniforms.glowColor;
 #endif
 
 #ifdef ALPHATEST
-    if (finalColor.a < ALPHATESTVALUE) {
+    if (finalColor.a * uniforms.alphaTestFactor < ALPHATESTVALUE) {
         discard;
     }
 #endif
