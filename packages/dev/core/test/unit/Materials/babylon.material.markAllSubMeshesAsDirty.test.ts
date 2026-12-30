@@ -924,7 +924,8 @@ describe("Material._markAllSubMeshesAsDirty", function () {
         const c = new StandardMaterial("c", scene);
         const meshes = [box("withA", a), box("withB", b), box("unrelated", c)];
         meshes.forEach((mesh) => prepare(mesh));
-        engine.releaseRenderPassId(passes.p2 + 100000); // every submesh's draw wrapper table now has 100001 entries
+        // every submesh's draw wrapper table gets as many entries as after drawing in a pass with a high id
+        meshes.forEach((mesh) => mesh.subMeshes.forEach((sub) => (sub._drawWrappers.length = passes.p2 + 100001)));
         const subMesh = meshes[2].subMeshes[0];
         expect(subMesh._drawWrappers.length).toBe(passes.p2 + 100001);
 
