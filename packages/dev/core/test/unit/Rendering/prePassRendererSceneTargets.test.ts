@@ -15,6 +15,7 @@ import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { PrePassTextureBlock } from "core/Materials/Node/Blocks/Input/prePassTextureBlock";
 import { type NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { Material } from "core/Materials/material";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
@@ -28,6 +29,7 @@ import { SSRRenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipeline
 import { TAARenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/taaRenderingPipeline";
 import "core/Rendering/depthPeelingSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
+import "core/Rendering/subSurfaceSceneComponent";
 import { DepthPeelingRenderer } from "core/Rendering/depthPeelingRenderer";
 // the final effect of the depth peeling renderer (it loads the shader of its thin base class)
 import "core/Shaders/oitFinal.fragment";
@@ -1858,12 +1860,13 @@ describe("PrePassRenderer targets of the scene", () => {
         // per draw of the box by the texture: whether image processing is applied by post-process
         let applyByPostProcess: { camera: string; value: boolean }[] = [];
 
-        // the cameras, and the texture listed by those given, drawing a box; each draw of the box by the texture is recorded
-        const start = async (rendered: Camera[], listing: Camera[]) => {
+        // the cameras, and the texture listed by those given, drawing a box (with a standard material, or the one given); each draw of the box
+        // by the texture is recorded
+        const start = async (rendered: Camera[], listing: Camera[], material?: Material) => {
             scene.activeCameras = rendered;
             const prePass = scene.enablePrePassRenderer()!;
             const box = CreateBox("drawn", {}, scene);
-            box.material = new StandardMaterial("drawn", scene);
+            box.material = material ?? new StandardMaterial("drawn", scene);
             const texture = cameraless();
             texture.renderList = [box];
             listing.forEach((owner) => owner.customRenderTargets.push(texture));
@@ -1988,6 +1991,81 @@ describe("PrePassRenderer targets of the scene", () => {
             expect(next(2)).toEqual([...frame, ...frame]);
             const applied = cameras.map((drawer, index) => ({ camera: drawer.name, value: index === withImageProcessing }));
             expect(applyByPostProcess).toEqual([...applied, ...applied]);
+        });
+
+        // The subsurface scattering of a material composes every draw with the prepass of the texture: a camera without a prepass effect draws it
+        // with its prepass too, so that the scattering applies to its draw.
+        it("draws it with its prepass for every camera when the subsurface scattering of a material composes it", async () => {
+            const cameras = [camera("first"), camera("second")];
+            effect(cameras[0]);
+            const material = new PBRMaterial("scattering", scene);
+            material.subSurface.isScatteringEnabled = true;
+            const { prePass, texture, next } = await start(cameras, cameras, material);
+
+            const frame = frameOf(cameras, cameras);
+            expect(next(2)).toEqual([...frame, ...frame]);
+            const composition = texture._prePassRenderTarget!._beforeCompositionPostProcesses;
+            expect(composition).toEqual([scene.subSurfaceConfiguration!.postProcess]);
+
+            // without scattering, only the camera with the prepass effect draws it with its prepass; with scattering again, both do
+            // (setting it marks the submeshes of the material as dirty, not the prepass)
+            material.subSurface.isScatteringEnabled = false;
+            prePass.markAsDirty();
+            const withoutScattering = frameOf(cameras, [cameras[0]]);
+            expect(next(2)).toEqual([...withoutScattering, ...withoutScattering]);
+            expect(composition).toEqual([]);
+            material.subSurface.isScatteringEnabled = true;
+            prePass.markAsDirty();
+            expect(next(2)).toEqual([...frame, ...frame]);
+        });
+
+        // A draw whose clear selected it without the prepass draws without it: the texture, or the input of the first post-process of the
+        // camera, was prepared and cleared for it, and the prepass target was not. An observer of the image processing setting that the draw
+        // sets can attach a prepass effect to the camera, and update the prepass: the camera draws it with its prepass from its next draw.
+        it.each([
+            ["attaches a prepass effect to the camera drawing it", false],
+            ["attaches a prepass effect to the camera drawing it and updates the prepass", true],
+        ])("draws it into what was cleared for the draw when an observer of the image processing setting %s", async (_name, update) => {
+            const cameras = [camera("first"), camera("second")];
+            effect(cameras[0]);
+            new ImageProcessingPostProcess("imageProcessing", 1, cameras[1]);
+            const { prePass, texture, box, next } = await start(cameras, cameras);
+            // the framebuffer bound when the texture clears, and when it draws the box, for each draw by the second camera
+            const cleared: Nullable<RenderTargetWrapper>[] = [];
+            const drawnInto: Nullable<RenderTargetWrapper>[] = [];
+            texture.onClearObservable.add((clearing) => {
+                if (scene.activeCamera === cameras[1]) {
+                    cleared.push(clearing._currentRenderTarget);
+                }
+                clearing.clear(scene.clearColor, true, true, true);
+            });
+            box.onBeforeRenderObservable.add(() => {
+                if (scene.activeCamera === cameras[1] && cleared.length > drawnInto.length) {
+                    drawnInto.push(engine._currentRenderTarget);
+                }
+            });
+            let attached = false;
+            scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+                if (!attached && scene.activeCamera === cameras[1] && cleared.length > drawnInto.length) {
+                    attached = true;
+                    effect(cameras[1]);
+                    if (update) {
+                        prePass.update();
+                    }
+                }
+            });
+
+            // (the second camera draws it into the input of its image processing post-process)
+            const withoutEffect = frameOf(cameras, [cameras[0]]).map((draw, index) => (index === 1 ? { ...draw, into: "other" as const } : draw));
+            expect(next(1)).toEqual(withoutEffect);
+            expect(attached).toBe(true);
+            expect(drawnInto).toHaveLength(1);
+            expect(drawnInto[0]).toBe(cleared[0]);
+            expect(drawnInto[0]).not.toBe(texture._prePassRenderTarget!.renderTarget);
+
+            expect(next(1)).toEqual(frameOf(cameras, cameras));
+            expect(drawnInto[1]).toBe(texture._prePassRenderTarget!.renderTarget);
+            expect(drawnInto[1]).toBe(cleared[1]);
         });
 
         it("keeps the setting of its object renderer for a draw without the prepass of a texture that disables image processing", async () => {
