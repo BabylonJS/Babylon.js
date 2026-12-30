@@ -1,7 +1,7 @@
 /* eslint-disable jsdoc/require-returns-check */
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { type Nullable, type FloatArray, type IndicesArray, type DeepImmutable } from "../types";
-import { type Matrix, type Vector2, Vector3, Vector4, TmpVectors } from "../Maths/math.vector.pure";
+import { Matrix, type Vector2, Vector3, Vector4, TmpVectors } from "../Maths/math.vector.pure";
 import { VertexBuffer, VertexBufferDeduceStride } from "../Buffers/buffer.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { type Color3, Color4 } from "../Maths/math.color.pure";
@@ -629,6 +629,27 @@ export class VertexData implements IVertexDataLike {
         }
     }
 
+    private static _TransformNormals(normals: FloatArray, transformation: DeepImmutable<Matrix>, offset = 0, length = normals.length) {
+        const determinant = transformation.determinant();
+        if (determinant !== 0) {
+            // The normals do not follow a scaling that is not uniform: they need the inverse transpose, like in the shaders.
+            // It is scaled to be the transformation itself, and to give the same length, when the scaling is uniform.
+            const normalMatrix = transformation.toNormalMatrix(new Matrix());
+            transformation = normalMatrix.scaleToRef(Math.cbrt(determinant) ** 2, normalMatrix);
+        }
+        VertexData._TransformVector3Normals(normals, transformation, offset, length);
+    }
+
+    private static _TransformTangents(tangents: FloatArray, transformation: DeepImmutable<Matrix>, offset = 0, length = tangents.length) {
+        VertexData._TransformVector4Normals(tangents, transformation, offset, length);
+        if (transformation.determinant() < 0) {
+            // The cross product of a mirrored normal and a mirrored tangent is the opposite of the mirrored bitangent
+            for (let index = offset + 3; index < offset + length; index += 4) {
+                tangents[index] = -tangents[index];
+            }
+        }
+    }
+
     @nativeOverride.filter((...args: Parameters<typeof VertexData._FlipFaces>) => !Array.isArray(args[0]))
     private static _FlipFaces(indices: IndicesArray, offset = 0, length = indices.length) {
         for (let index = offset; index < offset + length; index += 3) {
@@ -650,11 +671,11 @@ export class VertexData implements IVertexDataLike {
         }
 
         if (this.normals) {
-            VertexData._TransformVector3Normals(this.normals, matrix);
+            VertexData._TransformNormals(this.normals, matrix);
         }
 
         if (this.tangents) {
-            VertexData._TransformVector4Normals(this.tangents, matrix);
+            VertexData._TransformTangents(this.tangents, matrix);
         }
 
         if (flip && this.indices) {
@@ -1236,9 +1257,9 @@ export class VertexData implements IVertexDataLike {
             kind === VertexBuffer.PositionKind
                 ? VertexData._TransformVector3Coordinates
                 : kind === VertexBuffer.NormalKind
-                  ? VertexData._TransformVector3Normals
+                  ? VertexData._TransformNormals
                   : kind === VertexBuffer.TangentKind
-                    ? VertexData._TransformVector4Normals
+                    ? VertexData._TransformTangents
                     : () => {};
 
         if (source instanceof Float32Array) {
