@@ -1587,9 +1587,8 @@ export class GeometryBufferRenderer {
             }
         }
 
-        this._normalsAreUnsigned =
-            textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV ||
-            textureTypes[GeometryBufferRenderer.NORMAL_TEXTURE_TYPE] === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+        const normalType = textureTypes[this._normalIndex];
+        this._normalsAreUnsigned = normalType === Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV || normalType === Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
 
         this._multiRenderTarget = new MultiRenderTarget(
             "gBuffer",

@@ -456,15 +456,12 @@ export class NodeRenderGraphSSRPostProcessBlock extends NodeRenderGraphBasePostP
         }
 
         if (this.geomNormal.connectedPoint) {
-            if (this.geomNormal.connectedPoint.type === NodeRenderGraphBlockConnectionPointTypes.TextureWorldNormal) {
-                this._frameGraphTask.ssr.normalsAreInWorldSpace = true;
-                this._frameGraphTask.ssr.normalsAreUnsigned = true;
-            }
+            const isWorldNormal = this.geomNormal.connectedPoint.type === NodeRenderGraphBlockConnectionPointTypes.TextureWorldNormal;
+            this._frameGraphTask.ssr.normalsAreInWorldSpace = isWorldNormal;
+            this._frameGraphTask.ssr.normalsAreUnsigned = isWorldNormal;
         }
         if (this.geomDepth.connectedPoint) {
-            if (this.geomDepth.connectedPoint.type === NodeRenderGraphBlockConnectionPointTypes.TextureScreenDepth) {
-                this._frameGraphTask.ssr.useScreenspaceDepth = true;
-            }
+            this._frameGraphTask.ssr.useScreenspaceDepth = this.geomDepth.connectedPoint.type === NodeRenderGraphBlockConnectionPointTypes.TextureScreenDepth;
         }
     }
 
