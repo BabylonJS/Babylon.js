@@ -1,5 +1,6 @@
 import { type Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
+import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
@@ -101,6 +102,20 @@ describe("SSRRenderingPipeline", () => {
         expect(matricesBoundFor(pipeline, cameraB)).toEqual(expectedMatricesOf(cameraB));
 
         pipeline.dispose();
+    });
+
+    it("computes the reflections with the depth in screen space", () => {
+        const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+        const definesWith = (useScreenspaceDepth: boolean) => {
+            const pipeline = new SSRRenderingPipeline("ssr", scene, [camera], false, Constants.TEXTURETYPE_UNSIGNED_BYTE, useScreenspaceDepth);
+            const defines = (pipeline as unknown as { _ssrPostProcess: PostProcess })._ssrPostProcess.getEffect().defines.split("\n");
+            pipeline.dispose();
+            return defines;
+        };
+
+        const defines = definesWith(false);
+        expect(defines).toContain("#define SSR_SUPPORTED");
+        expect(definesWith(true).sort()).toEqual([...defines, "#define SSRAYTRACE_SCREENSPACE_DEPTH"].sort());
     });
 
     it("releases the old blur passes when the last camera is removed and a new one is attached", () => {
