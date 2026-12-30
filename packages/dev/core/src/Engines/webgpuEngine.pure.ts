@@ -3159,6 +3159,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._scissorCached.z = width;
         this._scissorCached.w = height;
         this._scissorEnabled = true;
+        this._scissorRect = { x, y, width, height };
     }
 
     /**
@@ -3167,6 +3168,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     public override disableScissor() {
         this._scissorCached.x = this._scissorCached.y = this._scissorCached.z = this._scissorCached.w = 0;
         this._scissorEnabled = false;
+        this._scissorRect = null;
     }
 
     private _stencilRefsCurrent = -1;

@@ -5,6 +5,7 @@ import { Texture } from "../Materials/Textures/texture.pure";
 import { RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { PassPostProcess } from "../PostProcesses/passPostProcess.pure";
 import { Constants } from "../Engines/constants";
+import { type Engine } from "../Engines/engine.pure";
 import { type Scene } from "../scene";
 import { PostProcess } from "../PostProcesses/postProcess.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
@@ -405,15 +406,35 @@ async function ReadPixelsUsingRTT(
             }
 
             // The post process sets the alpha mode, depth, culling and stencil states it draws with, and leaves depth test
-            // and write on, so the caller's states are restored once it has drawn
+            // and write on, so the caller's states are restored once it has drawn. So that the draw writes every channel of
+            // every texel whatever the caller's states, it also turns color writes on, the scissor test off and, on WebGL, the
+            // rasterizer on, and restores them too. Each engine records the scissor rectangle enableScissor sets
+            // (_scissorRect), and WebGL whether setRasterizerState discards the rasterizer.
             const alphaMode = engine.getAlphaMode();
+            const colorWrite = engine.getColorWrite();
+            const scissor = engine._scissorRect;
+            const rasterizerDiscard = !!(engine as Engine)._rasterizerDiscard;
             const depthCullingState = engine.depthCullingState;
             const { depthTest, depthMask, depthFunc, cull, cullFace, frontFace, zOffset, zOffsetUnits } = depthCullingState;
             const stencilMaterial = engine.stencilStateComposer.stencilMaterial;
             try {
+                engine.setColorWrite(true);
+                if (scissor) {
+                    engine.disableScissor();
+                }
+                if (rasterizerDiscard) {
+                    (engine as Engine).setRasterizerState(true);
+                }
                 scene.postProcessManager.directRender([lodPostProcess], rtt.renderTarget, true);
             } finally {
                 engine.setAlphaMode(alphaMode, true);
+                engine.setColorWrite(colorWrite);
+                if (scissor) {
+                    engine.enableScissor(scissor.x, scissor.y, scissor.width, scissor.height);
+                }
+                if (rasterizerDiscard) {
+                    (engine as Engine).setRasterizerState(false);
+                }
                 // A state the engine has not set since its caches were reset (null) is left as the draw set it, which the GPU
                 // then has: setting it back would apply a null enum
                 Object.assign(

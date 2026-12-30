@@ -24,6 +24,7 @@ export function RegisterThinEngineScissor(): void {
         // Change state
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(x, y, width, height);
+        this._scissorRect = { x, y, width, height };
     };
 
     ThinEngine.prototype.disableScissor = function (): void {
@@ -34,5 +35,6 @@ export function RegisterThinEngineScissor(): void {
         }
 
         gl.disable(gl.SCISSOR_TEST);
+        this._scissorRect = null;
     };
 }

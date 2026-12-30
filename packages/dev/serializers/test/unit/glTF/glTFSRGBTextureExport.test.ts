@@ -1022,8 +1022,11 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         return { material, webGLEngine, fetch };
     }
 
-    it("reuses the image that the emissive slot drew from a shared DXT5 texture for the specular weight, with its alpha", async () => {
-        const { material, fetch } = createSharedDXT5Material();
+    // The readback draws with color writes on whatever the engine's (see ReadPixelsUsingRTT), so the engine's color writes do
+    // not decide whether the drawn image keeps alpha.
+    it.each([true, false])("reuses the image the emissive slot drew from a shared DXT5 texture for the specular weight, with its alpha (color writes %s)", async (colorWrite) => {
+        const { material, fetch, webGLEngine } = createSharedDXT5Material();
+        webGLEngine.setColorWrite(colorWrite);
         // The RGBA texels the draw reads, whose alpha differs from texel to texel
         const drawn = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
         const draw = vi.mocked(GetTextureDataAsync);
@@ -1042,27 +1045,6 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
             const texels = await imageTexelsAsync(specular(material).weight);
             expect(texels.filter((_, i) => i % 4 === 3)).toEqual([40, 80, 120, 160]);
             expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("is not exported"));
-        } finally {
-            warn.mockRestore();
-        }
-    });
-
-    it("omits the specular weight of a shared DXT5 texture that the emissive slot drew on WebGL with color writes disabled", async () => {
-        const { material, webGLEngine } = createSharedDXT5Material();
-        webGLEngine.setColorWrite(false);
-        // The draw writes no channel, so the readback still returns RGBA texels, but not the source's alpha.
-        const draw = vi.mocked(GetTextureDataAsync);
-        draw.mockClear();
-        draw.mockImplementationOnce(async () => new Uint8Array(16));
-        const warn = vi.spyOn(Logger, "Warn");
-        try {
-            const { gltf, specular } = await exportAsync();
-
-            // The emissive slot keeps its image, and the texture is not drawn again for the weight.
-            expect(draw).toHaveBeenCalledTimes(1);
-            expect(gltf.materials![0].emissiveTexture).toBeDefined();
-            expect(specular(material).weight).toBeUndefined();
-            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "shared" is not exported`));
         } finally {
             warn.mockRestore();
         }
