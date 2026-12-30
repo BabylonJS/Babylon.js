@@ -137,7 +137,7 @@ describe.each([true, false])("Material of a Gaussian splat mesh (useMaterialMesh
         expect(shared.getSourceMesh()).toBe(a);
     });
 
-    it("keeps the source that the application sets while the source uses it, or if it never has", () => {
+    it("keeps the source that the application sets until this source is disposed or stops using it", () => {
         const [a, b, c] = ["a", "b", "c"].map(createSplats);
         const material = new GaussianSplattingMaterial("user", scene);
         a.material = material;
@@ -149,10 +149,17 @@ describe.each([true, false])("Material of a Gaussian splat mesh (useMaterialMesh
         b.material = null;
         expect(material.getSourceMesh()).toBe(a);
 
+        // b does not use it anymore, and is still the choice of the application
+        material.setSourceMesh(b);
+        c.material = null;
+        expect(material.getSourceMesh()).toBe(b);
+
         const unused = createSplats("unused");
         material.setSourceMesh(unused);
-        a.material = null;
+        c.material = material;
         expect(material.getSourceMesh()).toBe(unused);
+        unused.dispose();
+        expect(material.getSourceMesh()).toBe(a);
     });
 
     it("of a child of the splats is only disposed on request", () => {

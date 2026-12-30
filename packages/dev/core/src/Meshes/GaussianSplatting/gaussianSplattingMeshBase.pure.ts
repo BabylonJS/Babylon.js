@@ -1426,8 +1426,12 @@ export class GaussianSplattingMeshBase extends Mesh {
      */
     public override isReady(completeCheck = false): boolean {
         const sortRequired = this._isSortRequired();
-        // Without a material there is no effect to wait for, and the shadow generators never report one as ready
-        if (!super.isReady(sortRequired && completeCheck && !!this.material, true)) {
+        const checkMaterials = sortRequired && completeCheck;
+        if (!super.isReady(checkMaterials && !!this.material, true)) {
+            return false;
+        }
+        // Without a material, only the one set for the current render pass is drawn: the shadow generators would never be ready
+        if (checkMaterials && !this.material && this.subMeshes?.some((subMesh) => subMesh.getMaterial()?.isReadyForSubMesh(this, subMesh, true) === false)) {
             return false;
         }
 

@@ -13,6 +13,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
+import { Observable } from "core/Misc/observable";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -31,7 +32,7 @@ describe("GaussianSplattingMaterial", () => {
         });
         scene = new Scene(engine);
         material = new GaussianSplattingMaterial("material", scene);
-        material.setSourceMesh({ covariancesATexture: null } as unknown as GaussianSplattingMesh);
+        material.setSourceMesh({ covariancesATexture: null, onDisposeObservable: new Observable() } as unknown as GaussianSplattingMesh);
 
         setFloat2 = vi.fn();
         effect = {

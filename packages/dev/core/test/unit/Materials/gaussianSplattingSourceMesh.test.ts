@@ -70,9 +70,9 @@ describe("Gaussian splat material that draws the splats of another mesh", () => 
     };
     const formatDefines = (defines: string) => defines.split("\n").filter((define) => /SH_DEGREE|IS_COMPOUND|USE_SOG/.test(define));
 
-    const colorDefinesAsync = async (mesh: GaussianSplattingMesh) => {
+    const colorDefinesAsync = async (mesh: GaussianSplattingMesh, material = mesh.material!) => {
         const subMesh = mesh.subMeshes[0];
-        await vi.waitFor(() => expect(mesh.material!.isReadyForSubMesh(mesh, subMesh)).toBe(true));
+        await vi.waitFor(() => expect(material.isReadyForSubMesh(mesh, subMesh)).toBe(true));
         return formatDefines(subMesh.effect!.defines);
     };
 
@@ -98,6 +98,25 @@ describe("Gaussian splat material that draws the splats of another mesh", () => 
 
         source.dispose();
         expect(await colorDefinesAsync(other)).toContain(define);
+    });
+
+    it.each(["disposed", "replaced"])("compiles the effect of a mesh that uses the material only in a render pass when the source is %s", async (change) => {
+        const material = new GaussianSplattingMaterial("shared", scene);
+        const source = createSplats("plain splats");
+        const other = formats["spherical harmonics"]();
+        source.material = material;
+        other.material = material;
+        const mesh = createSplats("splats");
+        engine.currentRenderPassId = engine.createRenderPassId("render pass");
+        mesh.setMaterialForRenderPass(engine.currentRenderPassId, material);
+        expect(await colorDefinesAsync(mesh, material)).toContain("#define SH_DEGREE 0");
+
+        if (change === "disposed") {
+            source.dispose();
+        } else {
+            material.setSourceMesh(other);
+        }
+        expect(await colorDefinesAsync(mesh, material)).toContain("#define SH_DEGREE 1");
     });
 
     it.each(["depth", "shadow"])("draws the %s of the parts of the new source", async (pass) => {

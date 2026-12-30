@@ -380,8 +380,8 @@ export class DepthRenderer {
                 subMesh._renderId = scene.getRenderId();
 
                 if (_IsGaussianSplattingMesh(effectiveMesh)) {
-                    // Splats are not drawn without a material
-                    if (!effectiveMesh.material) {
+                    // Splats are not drawn without a material, unless the application has set one for this render pass
+                    if (!effectiveMesh.material && this._isGaussianSplattingDepthMaterial(material)) {
                         return;
                     }
                     const gsMaterial = this._ensureGaussianSplattingDepthMaterial(effectiveMesh, engine.currentRenderPassId);

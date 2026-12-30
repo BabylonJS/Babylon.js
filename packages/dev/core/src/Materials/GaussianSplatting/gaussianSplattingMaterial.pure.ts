@@ -360,8 +360,9 @@ export class GaussianSplattingMaterial extends PushMaterial {
         "sogShCoeffCount",
     ];
     private _sourceMesh: GaussianSplattingMesh | null = null;
-    // The source that the application has set with setSourceMesh
+    // The source that the application has set with setSourceMesh, until it is disposed or stops using this material
     private _requestedSourceMesh: GaussianSplattingMesh | null = null;
+    private _requestedSourceMeshObserver: Observer<Node> | null = null;
     private _inverseProjection = Matrix.Identity();
     private _geometryProjectionUpdateFlag = -1;
     private _partMotionHistory = new Map<number, IGaussianSplattingPartMotionHistory>();
@@ -572,7 +573,9 @@ export class GaussianSplattingMaterial extends PushMaterial {
      * @param mesh mesh this material belongs to
      */
     public setSourceMesh(mesh: GaussianSplattingMesh) {
+        this._requestedSourceMeshObserver?.remove();
         this._requestedSourceMesh = mesh;
+        this._requestedSourceMeshObserver = mesh.onDisposeObservable.add(() => this._updateSourceMesh());
         this._setSourceMesh(mesh);
     }
 
@@ -586,7 +589,11 @@ export class GaussianSplattingMaterial extends PushMaterial {
 
     /** @internal Called by a splat mesh that has started or stopped to use this material */
     public _onSplatMeshMaterialChanged(mesh: GaussianSplattingMesh): void {
-        if (mesh.material === this && !mesh.isDisposed() && !this._splatMeshes.has(mesh)) {
+        if (mesh.material !== this) {
+            if (this._requestedSourceMesh === mesh) {
+                this._requestedSourceMesh = null;
+            }
+        } else if (!mesh.isDisposed() && !this._splatMeshes.has(mesh)) {
             this._splatMeshes.set(
                 mesh,
                 mesh.onDisposeObservable.add(() => this._removeSplatMesh(mesh))
@@ -604,8 +611,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         }
     }
 
-    // The source that the application has set stays while it uses this material, or if it never has. Otherwise, the first mesh
-    // that uses this material provides the data: for the material that a mesh created for itself, this mesh is the first one.
+    // Unless the application has set a source, the first mesh that uses this material provides the data: for the material that a
+    // mesh created for itself, this mesh is the first one.
     private _updateSourceMesh(): void {
         if (this._isDisposed) {
             return;
@@ -614,7 +621,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
             this._requestedSourceMesh = null;
         }
         let source = this._requestedSourceMesh;
-        if (!source || (this._splatMeshes.has(source) && source.material !== this)) {
+        if (!source) {
             source = this._sourceMesh?.isDisposed() ? null : this._sourceMesh;
             for (const mesh of this._splatMeshes.keys()) {
                 if (mesh.material === this) {
@@ -630,10 +637,16 @@ export class GaussianSplattingMaterial extends PushMaterial {
         if (this._sourceMesh === mesh) {
             return;
         }
+        const hadSourceMesh = !!this._sourceMesh;
         this._sourceMesh = mesh;
         this._partMotionHistory.clear();
-        // The effects were compiled for the format of the previous source. Not only the meshes of the scene: the material would
-        // not find the ones of a detached asset container
+        if (!hadSourceMesh) {
+            // No effect was compiled without a source
+            return;
+        }
+        // The effects were compiled for the format of the previous source. The material only finds the meshes of the scene, which
+        // can also use it in a render pass, and not the ones of a detached asset container
+        this.resetDrawCache();
         for (const other of this._splatMeshes.keys()) {
             if (other.material === this) {
                 other.resetDrawCache();
@@ -792,6 +805,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
                 }
             }
         }
+        this._requestedSourceMeshObserver?.remove();
         this._splatMeshes.forEach((observer) => observer.remove());
         this._splatMeshes.clear();
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);

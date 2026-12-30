@@ -95,23 +95,45 @@ describe("Gaussian splat mesh whose material is disposed after it was drawn", ()
         await vi.waitFor(() => expect(onCompiled).toHaveBeenCalledTimes(1));
     });
 
-    it("is still drawn with the material that is set for a render pass", async () => {
+    it.each(["render target", "depth renderer"])("is still drawn with the material that is set for the render pass of a %s", async (pass) => {
         expect(scene.defaultMaterial).toBeDefined();
+        const override = new GaussianSplattingMaterial("override", scene);
+        override.setSourceMesh(mesh);
+        let target = new RenderTargetTexture("target", 8, scene);
+        if (pass === "depth renderer") {
+            const depthRenderer = scene.enableDepthRenderer();
+            depthRenderer.forceDepthWriteTransparentMeshes = true;
+            target = depthRenderer.getDepthMap();
+        }
+        target.renderList = [mesh];
+        await scene.whenReadyAsync();
+        scene.render();
+
+        target.setMaterialForRendering(mesh, override);
+        mesh.material!.dispose();
+        expect(mesh.material).toBeNull();
+        const draw = vi.spyOn(engine, "drawElementsType");
+        await vi.waitFor(() => {
+            scene.incrementRenderId();
+            target.render();
+            expect(draw).toHaveBeenCalled();
+        });
+    });
+
+    it("keeps a render target waiting for the material that is set for its render pass, and only for this one", async () => {
+        const generator = new ShadowGenerator(16, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
+        generator.addShadowCaster(mesh);
         const override = new GaussianSplattingMaterial("override", scene);
         override.setSourceMesh(mesh);
         const target = new RenderTargetTexture("target", 8, scene);
         target.renderList = [mesh];
         target.setMaterialForRendering(mesh, override);
-        await scene.whenReadyAsync();
-        scene.render();
-
         mesh.material!.dispose();
-        expect(mesh.material).toBeNull();
-        const draw = vi.spyOn(engine, "drawElementsType");
-        await vi.waitFor(() => {
-            target.render();
-            expect(draw).toHaveBeenCalled();
-        });
+
+        const isReady = vi.spyOn(override, "isReadyForSubMesh").mockReturnValue(false);
+        expect(target.isReadyForRendering()).toBe(false);
+        isReady.mockRestore();
+        await vi.waitFor(() => expect(target.isReadyForRendering()).toBe(true));
     });
 
     it("is not voxelized for IBL shadows", async () => {
