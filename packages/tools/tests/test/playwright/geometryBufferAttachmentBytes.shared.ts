@@ -37,6 +37,12 @@ export function testGeometryBufferAttachmentBytes(engineName: "webgl2" | "webgpu
                         engine = new B.Engine(canvas, false, { preserveDrawingBuffer: true });
                     }
                     window.engine = engine;
+                    if (maxBytes && !engine._deviceEnabledExtensions.includes("texture-formats-tier1")) {
+                        return { values: [], errors, unsupported: "The voxel grid of the IBL shadows requires texture-formats-tier1" };
+                    }
+                    if (!engine.getCaps().textureFloatRender) {
+                        return { values: [], errors, unsupported: "Requires float render targets" };
+                    }
                     engine.renderEvenInBackground = true;
                     engine.onEffectErrorObservable.add(({ errors: error }: any) => errors.push(error));
                     const [width, height] = [400, 300];
@@ -236,11 +242,12 @@ export function testGeometryBufferAttachmentBytes(engineName: "webgl2" | "webgpu
                     for (const { name, control, setup } of cases) {
                         values.push({ name, control: controls[control].pixels, ...(await renderAsync(control === "shadows", setup)) });
                     }
-                    return { values, errors };
+                    return { values, errors, unsupported: "" };
                 },
                 { engineName, maxBytes }
             );
 
+            test.skip(!!results.unsupported, results.unsupported);
             const details = JSON.stringify(results);
             expect(results.errors, details).toEqual([]);
             for (const { name, control, pixels } of results.values) {
