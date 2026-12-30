@@ -116,8 +116,9 @@ export class WebGPUShaderProcessorGLSL extends WebGPUShaderProcessor {
     public attributeProcessor(attribute: string, preProcessors: { [key: string]: string }) {
         this._preProcessors = preProcessors;
 
-        const inRegex = /\s*in\s+(\S+)\s+(\S+)\s*;/gm;
-        const attribRegex = /\s*attribute\s+(\S+)\s+(\S+)\s*;/gm;
+        // A precision qualifier, which WebGPU ignores, may come before the type
+        const inRegex = /\s*in\s+(?:(?:highp|mediump|lowp)\s+)?(\S+)\s+(\S+)\s*;/gm;
+        const attribRegex = /\s*attribute\s+(?:(?:highp|mediump|lowp)\s+)?(\S+)\s+(\S+)\s*;/gm;
 
         const regex = this._vertexIsGLES3 ? inRegex : attribRegex;
         const match = regex.exec(attribute);

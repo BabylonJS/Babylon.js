@@ -636,6 +636,17 @@ export class Texture extends BaseTexture {
         this._buffer = buffer;
         this._forcedExtension = forcedExtension;
         this.delayLoadState = Constants.DELAYLOADSTATE_NOTLOADED;
+        // The error of a previous load no longer holds: what waits for the texture, or reads its format, waits for this load, which
+        // reports its own error. A texture loaded from its constructor has no delayed error handler for it.
+        this._loadingError = false;
+        this._errorObject = undefined;
+        if (!this._delayedOnError) {
+            this._delayedOnError = (message?: string, exception?: any) => {
+                this._loadingError = true;
+                this._errorObject = { message, exception };
+                Texture.OnTextureLoadErrorObservable.notifyObservers(this);
+            };
+        }
 
         const existingOnLoad = this._delayedOnLoad;
         const load = () => {
@@ -681,7 +692,8 @@ export class Texture extends BaseTexture {
      * another size, as streaming does, marks no material that is not frozen. With snapshot rendering, the snapshot is recorded again
      * when the image or the defines change. As with the gammaSpace setter, the node material post-processes and procedural textures,
      * which keep their own defines, follow a change of gamma space once they are built again. The IBL CDF maps generated from this texture
-     * (IBL shadows) are generated again from the new image.
+     * (IBL shadows) are generated again from the new image. The image's format and type are also turned into defines: a material
+     * rebuilds the Z of a two-channel normal map.
      * @param source the loaded texture whose image this texture takes
      * @returns true when this texture shows the source's image (replacing a texture with itself included); false when the image cannot be
      * taken, both textures then left unchanged: one of them is not a plain Texture (render target, procedural, raw, dynamic and video
@@ -727,6 +739,8 @@ export class Texture extends BaseTexture {
         // as the getter would set it, and not from this one's, also when both wrappers already share the image
         const gammaSpace = (own._gammaSpace ?? this._gammaSpace) && !own._useSRGBBuffer;
         const isRGBD = this.isRGBD;
+        const format = own.format;
+        const type = own.type;
         const linearSpecularLOD = this.linearSpecularLOD;
         const irradianceTexture = this.irradianceTexture;
         const size = this.getSize();
@@ -771,7 +785,13 @@ export class Texture extends BaseTexture {
         this.delayLoadState = Constants.DELAYLOADSTATE_LOADED;
 
         const gammaChanged = this.gammaSpace !== gammaSpace;
-        const definesChanged = gammaChanged || this.isRGBD !== isRGBD || this.linearSpecularLOD !== linearSpecularLOD || this.irradianceTexture !== irradianceTexture;
+        const definesChanged =
+            gammaChanged ||
+            this.isRGBD !== isRGBD ||
+            image.format !== format ||
+            image.type !== type ||
+            this.linearSpecularLOD !== linearSpecularLOD ||
+            this.irradianceTexture !== irradianceTexture;
         const newSize = this.getSize();
         const uniformsChanged =
             newSize.width !== width ||

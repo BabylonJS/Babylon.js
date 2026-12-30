@@ -54,6 +54,12 @@ export class PBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      */
     constructor(material: Material) {
         this._material = material as PBRMaterial;
+    }
+
+    /**
+     * Applies the defaults of a material loaded from glTF: specular anti-aliasing is enabled.
+     */
+    public applyLoadingDefaults(): void {
         this._material.enableSpecularAntiAliasing = true;
     }
 

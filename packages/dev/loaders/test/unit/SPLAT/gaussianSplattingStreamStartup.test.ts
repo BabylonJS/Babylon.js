@@ -994,6 +994,29 @@ describe("GaussianSplattingStream coarse-first startup", () => {
         expect(stream._isLoadingIdle()).toBe(true);
     });
 
+    // The atlas is reserved before the palette texture gives the exact degree
+    it.each([
+        ["bands", { bands: 2 }, 2, 2],
+        ["a shape of one channel, degree 1", { shape: [10, 3] }, 1, 1],
+        ["a shape of one channel, degree 2", { shape: [10, 8] }, 2, 2],
+        ["a shape of one channel, degree 3", { shape: [10, 15] }, 3, 3],
+        ["a shape of all channels, degree 1", { shape: [10, 9] }, 1, 1],
+        ["a shape of all channels, degree 2", { shape: [10, 24] }, 2, 2],
+        ["a shape of all channels, degree 3", { shape: [10, 45] }, 3, 3],
+        ["neither bands nor shape", {}, 4, 5],
+        ["an invalid shape", { shape: [10, -1] }, 0, 0],
+        ["too many bands", { bands: 100 }, 4, 5],
+    ])("reserves the SH storage of a file with %s", async (_description, shN, shDegree, shTextureCount) => {
+        const stream = makeDormantStream(makeMetadata(), { decodeSh: true });
+        const meta = { count: 10, shN: { files: ["centroids.webp", "labels.webp"], ...shN } };
+        vi.spyOn(stream._downloadManager, "loadFileAsync").mockResolvedValue(new TextEncoder().encode(JSON.stringify(meta)).buffer);
+
+        await stream._gatherCountsAsync([0, 1]);
+
+        expect(stream._streamShDegree).toBe(shDegree);
+        expect(stream._shTextureCount).toBe(shTextureCount);
+    });
+
     it("does not signal coarse readiness when required source metadata is missing", async () => {
         const stream = makeDormantStream();
         vi.spyOn(stream, "_gatherCountsAsync").mockResolvedValue(0);

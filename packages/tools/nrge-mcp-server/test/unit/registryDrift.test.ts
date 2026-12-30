@@ -17,6 +17,8 @@ import { FrameGraph } from "core/FrameGraph/frameGraph";
 import { GetClass } from "core/Misc/typeStore";
 import { NodeRenderGraphBlock } from "core/FrameGraph/Node/nodeRenderGraphBlock";
 import { EffectWrapper } from "core/Materials/effectRenderer";
+import { GetEditableProperties } from "core/Decorators/nodeDecorator";
+import { NodeRenderGraphSelectionOutlineLayerBlock } from "core/FrameGraph/Node/Blocks/Layers/selectionOutlineLayerBlock";
 
 // Side-effect import: register ALL NRGE block types via RegisterClass
 import "core/FrameGraph/Node/Blocks/index";
@@ -179,5 +181,17 @@ describe("Node Render Graph MCP Server – Registry Drift", () => {
         expect(metadata.properties.debugMode).toContain("4=RejectionReason");
         expect(metadata.properties.debugMode).toContain("5=StageWork");
         expect(metadata.properties.debugMode).toContain("default: 0");
+    });
+
+    it("lists every selection outline method the block offers in MCP metadata", () => {
+        const registryOutlineMethod = BlockRegistry.NodeRenderGraphSelectionOutlineLayerBlock.properties?.outlineMethod;
+        const outlineMethod = GetEditableProperties(NodeRenderGraphSelectionOutlineLayerBlock).find((property) => property.propertyName === "outlineMethod");
+        const options = outlineMethod?.options.options ?? [];
+
+        expect(options.map((option) => option.label)).toEqual(["Tridirectional", "Octadirectional", "Antialiased"]);
+        for (const option of options) {
+            expect(registryOutlineMethod).toContain(`${option.label}=${option.value}`);
+        }
+        expect(registryOutlineMethod).toContain("default: Tridirectional=0");
     });
 });

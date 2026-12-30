@@ -89,6 +89,13 @@
 		return perturbNormalBase(cotangentFrame, textureSample * 2.0 - 1.0, scale);
 	}
 
+	// The unit normal whose X and Y a two-channel normal map stores, from its sample in [0, 1]
+	fn decodeTwoChannelNormal(textureSample: vec2f) -> vec3f
+	{
+		let xy: vec2f = textureSample * 2.0 - 1.0;
+		return vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+	}
+
 	// Thanks to http://www.thetenthplanet.de/archives/1180
 	fn cotangent_frame(normal: vec3f, p: vec3f, uv: vec2f, tangentSpaceParams: vec2f) -> mat3x3f
 	{

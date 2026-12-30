@@ -40,7 +40,7 @@ export class _IESTextureLoader implements IInternalTextureLoader {
     public loadData(
         data: ArrayBufferView,
         texture: InternalTexture,
-        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean) => void
+        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean, loadError?: any) => void
     ): void {
         const uint8array = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 
@@ -49,7 +49,7 @@ export class _IESTextureLoader implements IInternalTextureLoader {
             textureData = _LoadIESDataAtSize(uint8array, ProfileTextureWidth);
         } catch (error) {
             Logger.Error("Failed to load IES profile: " + (error as Error).message);
-            callback(0, 0, false, false, () => {}, true);
+            callback(0, 0, false, false, () => {}, true, error);
             return;
         }
 

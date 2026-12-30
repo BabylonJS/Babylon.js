@@ -2111,9 +2111,11 @@ export abstract class AbstractEngine {
                 loader.loadData(
                     data,
                     texture,
-                    (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed) => {
+                    (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed, loadError) => {
                         if (loadFailed) {
-                            onInternalError("TextureLoader failed to load data");
+                            // the reason the loader gives, if any, an error or a message
+                            const reason = typeof loadError === "string" ? loadError : loadError?.message;
+                            onInternalError("TextureLoader failed to load data" + (reason ? `: ${reason}` : ""), loadError);
                         } else {
                             prepareTexture(
                                 texture,
@@ -2154,7 +2156,7 @@ export abstract class AbstractEngine {
                     scene ? scene.offlineProvider : undefined,
                     true,
                     (request?: IWebRequest, exception?: any) => {
-                        onInternalError("Unable to load " + (request ? request.responseURL : url, exception));
+                        onInternalError("Unable to load " + (request ? request.responseURL : url), exception);
                     }
                 );
             } else {

@@ -32,14 +32,15 @@ export interface IInternalTextureLoader {
      * Uploads the 2D texture data to the WebGL texture. It has already been bound once in the callback.
      * @param data contains the texture data
      * @param texture defines the BabylonJS internal texture
-     * @param callback defines the method to call once ready to upload
+     * @param callback defines the method to call once ready to upload. A loader that can't load the data calls it with loadFailed set, and can pass the reason
+     * as loadError, an error or a message, which the onError callback of the texture then receives
      * @param options options to be passed to the loader
      * @param ownsData defines whether nothing else holds data (the engine loaded it from the texture's url, with no offline provider), so its buffer can be transferred
      */
     loadData(
         data: ArrayBufferView,
         texture: InternalTexture,
-        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean) => void,
+        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, loadFailed?: boolean, loadError?: any) => void,
         options?: any,
         ownsData?: boolean
     ): void;

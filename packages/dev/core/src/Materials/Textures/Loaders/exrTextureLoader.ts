@@ -122,7 +122,7 @@ export class _ExrTextureLoader implements IInternalTextureLoader {
     public loadData(
         data: ArrayBufferView,
         texture: InternalTexture,
-        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, failedLoading?: boolean) => void
+        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, failedLoading?: boolean, loadError?: any) => void
     ) {
         const dataView = new DataView(data.buffer);
 
@@ -153,7 +153,7 @@ export class _ExrTextureLoader implements IInternalTextureLoader {
             },
             (error) => {
                 Logger.Error(["Failed to load EXR texture:", error]);
-                callback(0, 0, false, false, () => {}, true);
+                callback(0, 0, false, false, () => {}, true, error);
             }
         );
     }

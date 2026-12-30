@@ -14,11 +14,12 @@ import { type BaseTexture } from "../Materials/Textures/baseTexture";
 import { Color3, Color4 } from "../Maths/math.color.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type InstancedMesh } from "../Meshes/instancedMesh";
-import { type Mesh } from "../Meshes/mesh";
+import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type Scene } from "../scene";
 import { type Nullable } from "../types";
 import { Observable } from "../Misc/observable";
+import { Logger } from "../Misc/logger";
 import { type IThinEffectLayerOptions, ThinEffectLayer } from "./thinEffectLayer";
 
 /**
@@ -69,9 +70,35 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     public static readonly InstanceSelectionIdAttributeName = "instanceSelectionId";
 
     /**
-     * The outline color
+     * The number of outline colors a layer can use (see outlineColors)
      */
-    public outlineColor: Color3 = new Color3(1, 0.5, 0);
+    public static readonly MaxOutlineColors = 8;
+
+    /**
+     * The outline colors, indexed by the color index given to addSelection. Index 0 is outlineColor, and indices without
+     * a color use outlineColor. At most MaxOutlineColors colors are used.
+     * Once a selection is added with a color index other than 0, the selection mask must have one sample: a multisample
+     * resolve would average the color indices along silhouettes.
+     */
+    public readonly outlineColors: Color3[] = [new Color3(1, 0.5, 0)];
+
+    /**
+     * The outline color (outlineColors[0]), used by selections added without a color index
+     */
+    public get outlineColor(): Color3 {
+        // outlineColors can be emptied from outside; selections without a color still need one
+        if (!this.outlineColors[0]) {
+            this.outlineColors[0] = new Color3(1, 0.5, 0);
+        }
+        return this.outlineColors[0];
+    }
+
+    public set outlineColor(value: Color3) {
+        this.outlineColors[0] = value;
+    }
+
+    private readonly _outlineColorsData = new Float32Array(ThinSelectionOutlineLayer.MaxOutlineColors * 4);
+    private _usesOutlineColors = false;
 
     /**
      * The thickness of the edges.
@@ -155,6 +182,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      * @internal
      */
     public _isMaskTextureCompatible(samples: number, format: number): boolean {
+        if (this._usesOutlineColors) {
+            // Color indices are exact in the blue channel, which a multisample resolve averages
+            return samples === 1 && ThinSelectionOutlineLayer._HasBlueChannel(format);
+        }
         if (!this._isAntialiased) {
             return true;
         }
@@ -167,12 +198,31 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      * Gets a mask texture format that can hold this layer's mask
      * @param format the format asked for
      * @returns the format asked for if it can hold the mask, otherwise the two-channel format of the same kind (normalized,
-     * signed normalized, integer or not)
+     * signed normalized, integer or not), or the four-channel one once colors are used
      * @internal
      */
     public _getCompatibleMaskTextureFormat(format: number): number {
         if (this._isMaskTextureCompatible(1, format)) {
             return format;
+        }
+        if (this._usesOutlineColors) {
+            // Colors need the blue channel too: the four-channel format of the same kind
+            switch (format) {
+                case Constants.TEXTUREFORMAT_R16_UNORM:
+                case Constants.TEXTUREFORMAT_RG16_UNORM:
+                case Constants.TEXTUREFORMAT_RGB16_UNORM:
+                    return Constants.TEXTUREFORMAT_RGBA16_UNORM;
+                case Constants.TEXTUREFORMAT_R16_SNORM:
+                case Constants.TEXTUREFORMAT_RG16_SNORM:
+                case Constants.TEXTUREFORMAT_RGB16_SNORM:
+                    return Constants.TEXTUREFORMAT_RGBA16_SNORM;
+                case Constants.TEXTUREFORMAT_R_INTEGER:
+                case Constants.TEXTUREFORMAT_RG_INTEGER:
+                case Constants.TEXTUREFORMAT_RGB_INTEGER:
+                    return Constants.TEXTUREFORMAT_RGBA_INTEGER;
+                default:
+                    return Constants.TEXTUREFORMAT_RGBA;
+            }
         }
         switch (format) {
             case Constants.TEXTUREFORMAT_R16_UNORM:
@@ -194,6 +244,23 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      */
     public _isMaskDepthChannelMissing(format: number): boolean {
         return this._isAntialiased && !ThinSelectionOutlineLayer._HasGreenChannel(format);
+    }
+
+    private static _HasBlueChannel(format: number): boolean {
+        switch (format) {
+            case Constants.TEXTUREFORMAT_RGB:
+            case Constants.TEXTUREFORMAT_RGBA:
+            case Constants.TEXTUREFORMAT_BGRA:
+            case Constants.TEXTUREFORMAT_RGB16_UNORM:
+            case Constants.TEXTUREFORMAT_RGBA16_UNORM:
+            case Constants.TEXTUREFORMAT_RGB16_SNORM:
+            case Constants.TEXTUREFORMAT_RGBA16_SNORM:
+            case Constants.TEXTUREFORMAT_RGB_INTEGER:
+            case Constants.TEXTUREFORMAT_RGBA_INTEGER:
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static _HasGreenChannel(format: number): boolean {
@@ -241,6 +308,14 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
     /** @internal */
     public readonly _meshUniqueIdToSelectionId: number[] = [];
+    /** The selection numbers of instances and of meshes with instances, by unique id @internal */
+    public readonly _instancedMeshUniqueIdToSelectionId: number[] = [];
+    /** The color index of each selected mesh, by unique id @internal */
+    public readonly _meshUniqueIdToColorIndex: number[] = [];
+    /** The selection number of each mesh of _selection @internal */
+    public readonly _selectionIds: number[] = [];
+    /** The color index of each mesh of _selection @internal */
+    public readonly _selectionColorIndices: number[] = [];
     /** @internal */
     public _selection: Nullable<AbstractMesh[]> = [];
     private _instancedBufferSources: Set<Mesh> = new Set();
@@ -431,8 +506,8 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         // ClipPlanes
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
-        // Selection ID
-        if (useInstances) {
+        // Selection ID: instances have one each, in an attribute; the thin instances of a mesh share one, given as a uniform
+        if (useInstances && !subMesh.getRenderingMesh().hasThinInstances) {
             attribs.push(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName);
         }
 
@@ -527,8 +602,14 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
     /** @internal */
     public override _createMergeEffect(): Effect {
         const defines: string[] = [];
-        const uniformsNames = ["screenSize", "outlineColor", "outlineThickness"];
+        const uniformsNames = this._usesOutlineColors
+            ? ["screenSize", "outlineColors", "outlineColorEveryPixel", "outlineThickness"]
+            : ["screenSize", "outlineColor", "outlineThickness"];
         const samplers = ["maskSampler"];
+
+        if (this._usesOutlineColors) {
+            defines.push("#define OUTLINELAYER_COLORS", `#define OUTLINELAYER_MAX_COLORS ${ThinSelectionOutlineLayer.MaxOutlineColors}`);
+        }
 
         switch (this._options.outlineMethod) {
             case Constants.OUTLINELAYER_SAMPLING_TRIDIRECTIONAL:
@@ -657,6 +738,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             (!!renderingMesh._userInstancedBuffersStorage &&
                 ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName in renderingMesh._userInstancedBuffersStorage.vertexBuffers);
 
+        if (hardwareInstancedRendering) {
+            this._bindInstanceSelectionIds(renderingMesh, batch, subMesh._id);
+        }
+
         // When LOD transitions cause a different mesh to render with hardware instancing,
         // the LOD mesh's own instanceSelectionId must reflect the source mesh's value so
         // the "self" draw (representing the source mesh) gets the correct selection ID.
@@ -755,20 +840,20 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 BindClipPlane(effect, material, scene);
 
                 // Selection ID
-                let selectionId = this._meshUniqueIdToSelectionId[renderingMesh.uniqueId];
+                let selectionId = this._getMaskSelectionId(this._meshUniqueIdToSelectionId, renderingMesh.uniqueId);
                 // When using LOD, the rendering mesh is the LOD mesh, not the source mesh.
                 // Look up the selection ID from the master (source) mesh.
                 if (selectionId === undefined && renderingMesh._masterMesh) {
-                    selectionId = this._meshUniqueIdToSelectionId[renderingMesh._masterMesh.uniqueId];
+                    selectionId = this._getMaskSelectionId(this._meshUniqueIdToSelectionId, renderingMesh._masterMesh.uniqueId);
                     if (selectionId === undefined) {
                         // Prefer the ownerMesh (submesh owner) which is the actual instance
                         // being rendered during LOD, then fall back to the master (source) mesh.
                         selectionId =
-                            ownerMesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] ??
-                            renderingMesh._masterMesh.instancedBuffers?.[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName];
+                            this._getMaskSelectionId(this._instancedMeshUniqueIdToSelectionId, ownerMesh.uniqueId) ??
+                            this._getMaskSelectionId(this._instancedMeshUniqueIdToSelectionId, renderingMesh._masterMesh.uniqueId);
                     }
                 }
-                if (!renderingMesh.hasInstances && !renderingMesh.hasThinInstances && !renderingMesh.isAnInstance && selectionId !== undefined) {
+                if (!renderingMesh.hasInstances && !renderingMesh.isAnInstance && selectionId !== undefined) {
                     effect.setFloat("selectionId", selectionId);
                 }
             }
@@ -815,7 +900,23 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             return;
         }
         effect.setFloat2("screenSize", this.textureWidth, this.textureHeight);
-        effect.setColor3("outlineColor", this.outlineColor);
+        if (this._usesOutlineColors) {
+            const colorsData = this._outlineColorsData;
+            const outlineColor = this.outlineColor;
+            for (let i = 0; i < ThinSelectionOutlineLayer.MaxOutlineColors; ++i) {
+                const color = this.outlineColors[i] ?? outlineColor;
+                colorsData[i * 4] = color.r;
+                colorsData[i * 4 + 1] = color.g;
+                colorsData[i * 4 + 2] = color.b;
+                colorsData[i * 4 + 3] = 1;
+            }
+            effect.setFloatArray4("outlineColors", colorsData);
+            // Pixels without outline output their color with zero alpha: unless that leaves the destination unchanged,
+            // they need the color of their selection too
+            effect.setFloat("outlineColorEveryPixel", this._isZeroAlphaNoOp() ? 0 : 1);
+        } else {
+            effect.setColor3("outlineColor", this.outlineColor);
+        }
         effect.setFloat("outlineThickness", this.outlineThickness);
         if (this._isAntialiased && this._useDepthOcclusion) {
             // Camera space Z decreases away from a right-handed camera; a normalized depth grows away from any camera
@@ -946,6 +1047,9 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
     /** @internal */
     public override _addCustomEffectDefines(defines: string[]): void {
+        if (this._usesOutlineColors) {
+            defines.push("#define OUTLINELAYER_COLORS", `#define OUTLINELAYER_MAX_COLORS ${ThinSelectionOutlineLayer.MaxOutlineColors}`);
+        }
         if (this._options.storeCameraSpaceZ) {
             defines.push("#define STORE_CAMERASPACE_Z");
         }
@@ -988,6 +1092,10 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
 
         this._selection.length = 0;
         this._meshUniqueIdToSelectionId.length = 0;
+        this._instancedMeshUniqueIdToSelectionId.length = 0;
+        this._meshUniqueIdToColorIndex.length = 0;
+        this._selectionIds.length = 0;
+        this._selectionColorIndices.length = 0;
 
         this._nextSelectionId = 1;
 
@@ -1056,10 +1164,16 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
      *
      * If a group of meshes is provided, they will outline as a single unit
      * @param meshOrGroup Meshes to add to the selection
+     * @param colorIndex Index in outlineColors of the color to outline them with (default: 0, outlineColor)
      */
-    public addSelection(meshOrGroup: AbstractMesh | AbstractMesh[]): void {
+    public addSelection(meshOrGroup: AbstractMesh | AbstractMesh[], colorIndex = 0): void {
         if (!this._selection) {
             return;
+        }
+
+        if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex >= ThinSelectionOutlineLayer.MaxOutlineColors) {
+            Logger.Warn(`SelectionOutlineLayer: color index ${colorIndex} is not an integer in [0, ${ThinSelectionOutlineLayer.MaxOutlineColors - 1}]; using 0.`);
+            colorIndex = 0;
         }
 
         const nextId = this._nextSelectionId;
@@ -1069,10 +1183,21 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             return;
         }
 
+        if (colorIndex > 0 && !this._usesOutlineColors) {
+            // The mask gets a channel for the color index, and the shaders read it, only once a color is used
+            this._usesOutlineColors = true;
+            this._options.mainTextureFormat = Constants.TEXTUREFORMAT_RGBA;
+            this._disposeMergeEffects();
+            this._onMaskRequirementsChangedObservable.notifyObservers(this);
+        }
+
         for (let meshIndex = 0; meshIndex < group.length; ++meshIndex) {
             const mesh = group[meshIndex];
 
             this._selection.push(mesh); // add to render list
+            this._selectionIds.push(nextId);
+            this._selectionColorIndices.push(colorIndex);
+            this._meshUniqueIdToColorIndex[mesh.uniqueId] = colorIndex;
 
             if (mesh.hasInstances || mesh.isAnInstance) {
                 const sourceMesh = (mesh as InstancedMesh).sourceMesh ?? (mesh as Mesh);
@@ -1082,7 +1207,12 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                 }
                 this._instancedBufferSources.add(sourceMesh);
 
-                mesh.instancedBuffers[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] = nextId;
+                // The value is set again for this layer before each of its mask passes: another layer may select the same mesh
+                this._instancedMeshUniqueIdToSelectionId[mesh.uniqueId] = nextId;
+                mesh.instancedBuffers[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName] = this._getMaskSelectionId(
+                    this._instancedMeshUniqueIdToSelectionId,
+                    mesh.uniqueId
+                )!;
 
                 // Also register instanceSelectionId on LOD meshes so hardware instancing
                 // works during LOD transitions (LOD meshes replace the source mesh as the
@@ -1097,20 +1227,63 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
                         this._instancedBufferSources.add(level.mesh);
                     }
                 }
-            } else if (mesh.hasThinInstances) {
-                const thinInstanceCount = (mesh as Mesh).thinInstanceCount;
-                const selectionIdData = new Float32Array(thinInstanceCount);
-                for (let i = 0; i < thinInstanceCount; i++) {
-                    selectionIdData[i] = nextId;
-                }
-                (mesh as Mesh).thinInstanceSetBuffer(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName, selectionIdData, 1);
             } else {
+                // Plain meshes and the thin instances of a mesh, which share its selection id: the mask pass gets it as a
+                // uniform, set for each layer's own pass
                 this._meshUniqueIdToSelectionId[mesh.uniqueId] = nextId;
             }
         }
         this._nextSelectionId += 1;
 
         this._shouldRender = true;
+    }
+
+    /**
+     * Whether a selection was added with a color index other than 0, so the mask stores color indices
+     * @internal
+     */
+    public get _usesSelectionColors(): boolean {
+        return this._usesOutlineColors;
+    }
+
+    /**
+     * The selection id the mask pass receives for a mesh. With colors, it carries the color index:
+     * (selection - 1) * MaxOutlineColors + colorIndex + 1, which the mask vertex shader splits again.
+     * @param selectionIds the selection numbers to look the mesh up in
+     * @param uniqueId the unique id of the mesh
+     * @returns the id, or undefined if the mesh is not selected
+     */
+    private _getMaskSelectionId(selectionIds: number[], uniqueId: number): number | undefined {
+        const selectionId = selectionIds[uniqueId];
+        if (selectionId === undefined || !this._usesOutlineColors) {
+            return selectionId;
+        }
+        return (selectionId - 1) * ThinSelectionOutlineLayer.MaxOutlineColors + (this._meshUniqueIdToColorIndex[uniqueId] ?? 0) + 1;
+    }
+
+    /**
+     * Writes this layer's selection ids to the instance attribute of the meshes about to be drawn. The attribute is shared
+     * by every layer that selects the mesh, so each layer sets its own values before its mask pass.
+     * @param renderingMesh the mesh drawn
+     * @param batch its instances
+     * @param subMeshId the submesh drawn
+     */
+    private _bindInstanceSelectionIds(renderingMesh: Mesh, batch: _InstancesBatch, subMeshId: number): void {
+        const kind = ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName;
+        const ids = this._instancedMeshUniqueIdToSelectionId;
+
+        const sourceMesh = renderingMesh._masterMesh ?? renderingMesh;
+        if (sourceMesh.instancedBuffers?.[kind] !== undefined) {
+            sourceMesh.instancedBuffers[kind] = this._getMaskSelectionId(ids, sourceMesh.uniqueId) ?? 0;
+        }
+        const instances = batch.visibleInstances[subMeshId];
+        if (instances) {
+            for (const instance of instances) {
+                if (instance.instancedBuffers?.[kind] !== undefined) {
+                    instance.instancedBuffers[kind] = this._getMaskSelectionId(ids, instance.uniqueId) ?? 0;
+                }
+            }
+        }
     }
 
     /**
@@ -1128,11 +1301,11 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         const index = selection.indexOf(mesh);
         if (index !== -1) {
             selection.splice(index, 1);
+            this._selectionIds.splice(index, 1);
+            this._selectionColorIndices.splice(index, 1);
 
             if (mesh.hasInstances) {
                 mesh.removeVerticesData(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName);
-            } else if (mesh.hasThinInstances) {
-                (mesh as Mesh).thinInstanceSetBuffer(ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName, null);
             }
 
             if (mesh.isAnInstance) {

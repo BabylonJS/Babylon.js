@@ -7,7 +7,7 @@ import { SelectionOutlineLayer } from "core/Layers/selectionOutlineLayer";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { type SubMesh } from "core/Meshes/subMesh";
 import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";
-import { Vector3 } from "core/Maths/math.vector";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { type Effect } from "core/Materials/effect";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { Texture } from "core/Materials/Textures/texture";
@@ -16,12 +16,18 @@ import { Effect as EffectClass } from "core/Materials/effect";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Constants } from "core/Engines/constants";
-import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
+import { Color3 } from "core/Maths/math.color";
 import { Logger } from "core/Misc/logger";
+import { ThinSelectionOutlineLayer } from "core/Layers/thinSelectionOutlineLayer";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
+import { ShaderStore } from "core/Engines/shaderStore";
+import { ThinNativeEngine } from "core/Engines/thinNativeEngine";
 
 import "core/Engines/AbstractEngine/abstractEngine.states";
 import "core/Engines/AbstractEngine/abstractEngine.alpha";
 import "core/Layers/effectLayerSceneComponent";
+import "core/Meshes/instancedMesh";
+import "core/Meshes/thinInstanceMesh";
 import "core/Shaders/depth.fragment";
 import "core/Shaders/depth.vertex";
 
@@ -702,6 +708,374 @@ describe("SelectionOutlineLayer", () => {
             const captured = renderAndCaptureCompose(layer);
             expect(captured.composeDraws).toBe(1);
             expect(captured.mergeBounds).toEqual([]);
+        });
+    });
+
+    describe("outline colors", () => {
+        type ThinLayer = ThinSelectionOutlineLayer & { _internalCompose: (effect: Effect, renderIndex: number) => void };
+        const getThin = (layer: SelectionOutlineLayer) => getThinLayer(layer) as unknown as ThinLayer;
+        // The format the mask texture is created with
+        const getMaskFormat = (layer: SelectionOutlineLayer) => (layer as unknown as { _getMainTextureFormat: () => number })._getMainTextureFormat();
+        const colorIndexOf = (layer: SelectionOutlineLayer, mesh: AbstractMesh) => {
+            const thin = getThin(layer);
+            return thin._selectionColorIndices[thin._selection!.indexOf(mesh)];
+        };
+        const selectionIdOf = (layer: SelectionOutlineLayer, mesh: AbstractMesh) => {
+            const thin = getThin(layer);
+            return thin._selectionIds[thin._selection!.indexOf(mesh)];
+        };
+        const composeColors = (layer: SelectionOutlineLayer) => {
+            let uploaded: number[] = [];
+            const effect = {
+                setTexture: vi.fn(),
+                setFloat: vi.fn(),
+                setFloat2: vi.fn(),
+                setFloat4: vi.fn(),
+                setColor3: vi.fn(),
+                setFloatArray4: (_name: string, values: Float32Array) => {
+                    uploaded = Array.from(values);
+                },
+            } as unknown as Effect;
+            vi.spyOn(engine, "drawElementsType").mockImplementation(() => {});
+            getThin(layer)._internalCompose(effect, 0);
+            return uploaded;
+        };
+
+        it("should keep the mask, shaders and samples of a layer without colors, and switch them on with the first color", () => {
+            const layer = new SelectionOutlineLayer("outline", scene, { mainTextureSamples: 4 });
+            const boxes = [0, 1].map((i) => MeshBuilder.CreateBox(`box${i}`, {}, scene));
+
+            layer.addSelection(boxes[0]);
+            layer.addSelection(boxes[0 + 1], 0);
+            // Without colors: the two-channel mask, its samples, and the single outline color
+            expect(getMaskFormat(layer)).toBe(Constants.TEXTUREFORMAT_RG);
+            expect(layer.mainTexture.samples).toBe(4);
+            expect(getMergeEffectOptions(layer).uniformsNames).toContain("outlineColor");
+            expect(getMergeEffectOptions(layer).defines).not.toContain("OUTLINELAYER_COLORS");
+            expect(getSelectionDefines(layer, boxes[0].subMeshes[0])).not.toContain("OUTLINELAYER_COLORS");
+
+            const mask = layer.mainTexture;
+            const colored = MeshBuilder.CreateBox("colored", {}, scene);
+            layer.addSelection(colored, 1);
+            // The mask is created again before the scene next renders, so a selection added while it renders is safe
+            expect(layer.mainTexture).toBe(mask);
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect(layer.mainTexture).not.toBe(mask);
+            // The mask gets a channel for the color index and one sample, which a resolve cannot average
+            expect(getMaskFormat(layer)).toBe(Constants.TEXTUREFORMAT_RGBA);
+            expect(layer.mainTexture.samples).toBe(1);
+            expect(layer.mainTexture.renderList).toBe(getThin(layer)._selection);
+            expect(getMergeEffectOptions(layer).uniformsNames).toContain("outlineColors");
+            expect(getMergeEffectOptions(layer).defines).toContain("#define OUTLINELAYER_COLORS");
+            expect(getSelectionDefines(layer, colored.subMeshes[0])).toContain("#define OUTLINELAYER_COLORS");
+            // The frame graph task creates its mask from the thin layer's options
+            expect(getThin(layer)._options.mainTextureFormat).toBe(Constants.TEXTUREFORMAT_RGBA);
+        });
+
+        it("should give a normalized mask the four-channel normalized format once colors are used", () => {
+            const layer = new SelectionOutlineLayer("outline", scene, {
+                mainTextureType: Constants.TEXTURETYPE_UNSIGNED_SHORT,
+                mainTextureFormat: Constants.TEXTUREFORMAT_RG16_UNORM,
+            });
+            layer.addSelection(MeshBuilder.CreateBox("box", {}, scene));
+            expect(getMaskFormat(layer)).toBe(Constants.TEXTUREFORMAT_RG16_UNORM);
+            // The blue channel for the color index, with a format that still suits the unsigned short type
+            layer.addSelection(MeshBuilder.CreateBox("colored", {}, scene), 1);
+            expect(getMaskFormat(layer)).toBe(Constants.TEXTUREFORMAT_RGBA16_UNORM);
+        });
+
+        it("should give the mask pass ids that carry the color index only once colors are used", () => {
+            const layer = new SelectionOutlineLayer("outline", scene);
+            const thin = getThin(layer) as unknown as { _getMaskSelectionId: (ids: number[], uniqueId: number) => number | undefined };
+            const plainIds = getThin(layer)._meshUniqueIdToSelectionId;
+            const boxes = [0, 1, 2].map((i) => MeshBuilder.CreateBox(`box${i}`, {}, scene));
+
+            layer.addSelection(boxes[0]);
+            layer.addSelection(boxes[1]);
+            expect(boxes.slice(0, 2).map((box) => thin._getMaskSelectionId(plainIds, box.uniqueId))).toEqual([1, 2]);
+
+            layer.addSelection(boxes[2], ThinSelectionOutlineLayer.MaxOutlineColors - 1);
+            const max = ThinSelectionOutlineLayer.MaxOutlineColors;
+            expect(boxes.map((box) => thin._getMaskSelectionId(plainIds, box.uniqueId))).toEqual([1, max + 1, 2 * max + max - 1 + 1]);
+            expect(boxes.map((box) => selectionIdOf(layer, box))).toEqual([1, 2, 3]);
+        });
+
+        it("should warn and use color 0 for a color index out of range", () => {
+            const layer = new SelectionOutlineLayer("outline", scene);
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+
+            for (const colorIndex of [-1, 0.5, ThinSelectionOutlineLayer.MaxOutlineColors]) {
+                layer.clearSelection();
+                layer.addSelection(box, colorIndex);
+                expect(colorIndexOf(layer, box)).toBe(0);
+            }
+            expect(warn).toHaveBeenCalledTimes(3);
+            expect(getMaskFormat(layer)).toBe(Constants.TEXTUREFORMAT_RG);
+        });
+
+        it("should upload every outline color, with outlineColor standing in for missing ones", () => {
+            const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false });
+            layer.addSelection(MeshBuilder.CreateBox("box", {}, scene), 2);
+            layer.outlineColor = new Color3(1, 0, 0);
+            layer.outlineColors[2] = new Color3(0, 0, 1);
+
+            const uploaded = composeColors(layer);
+            expect(uploaded.length).toBe(ThinSelectionOutlineLayer.MaxOutlineColors * 4);
+            expect(uploaded.slice(0, 4)).toEqual([1, 0, 0, 1]);
+            expect(uploaded.slice(4, 8)).toEqual([1, 0, 0, 1]);
+            expect(uploaded.slice(8, 12)).toEqual([0, 0, 1, 1]);
+            expect(uploaded.slice(-4)).toEqual([1, 0, 0, 1]);
+        });
+
+        it("should keep composing when the palette is emptied", () => {
+            const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false });
+            layer.addSelection(MeshBuilder.CreateBox("box", {}, scene), 1);
+
+            layer.outlineColors.length = 0;
+            const uploaded = composeColors(layer);
+            // outlineColor comes back as the default color, and stands in for every index
+            expect(uploaded.slice(0, 4)).toEqual([1, 0.5, 0, 1]);
+            expect(uploaded.slice(-4)).toEqual([1, 0.5, 0, 1]);
+            expect(layer.outlineColor.asArray()).toEqual([1, 0.5, 0]);
+        });
+
+        it("should serialize and parse the outline colors and the color index of each selection", () => {
+            const layer = new SelectionOutlineLayer("outline", scene);
+            const first = MeshBuilder.CreateBox("first", {}, scene);
+            const second = MeshBuilder.CreateBox("second", {}, scene);
+
+            layer.outlineColors[1] = new Color3(0, 1, 0);
+            layer.addSelection(first);
+            layer.addSelection(second, 1);
+
+            const parsedLayer = SelectionOutlineLayer.Parse(layer.serialize(), scene, "");
+
+            expect(parsedLayer.outlineColors.map((color) => color.asArray())).toEqual([
+                [1, 0.5, 0],
+                [0, 1, 0],
+            ]);
+            expect(colorIndexOf(parsedLayer, first)).toBe(0);
+            expect(colorIndexOf(parsedLayer, second)).toBe(1);
+        });
+
+        it("should parse a palette with indices that have no color", () => {
+            const layer = new SelectionOutlineLayer("outline", scene);
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            layer.outlineColors[2] = new Color3(0, 0, 1);
+            layer.addSelection(box, 1);
+
+            // Through JSON, as a saved scene would be: the index without a color becomes null
+            const serialized = JSON.parse(JSON.stringify(layer.serialize()));
+            expect(serialized.outlineColors).toEqual([[1, 0.5, 0], null, [0, 0, 1]]);
+
+            const parsedLayer = SelectionOutlineLayer.Parse(serialized, scene, "");
+            expect(parsedLayer.outlineColors[0].asArray()).toEqual([1, 0.5, 0]);
+            expect(parsedLayer.outlineColors[1]).toBeUndefined();
+            expect(parsedLayer.outlineColors[2].asArray()).toEqual([0, 0, 1]);
+            expect(colorIndexOf(parsedLayer, box)).toBe(1);
+        });
+
+        it("should give a layer saved before outline colors a mask with a color channel once a color is used", () => {
+            // Saved layers store their options, including the two-channel mask format that is the default without colors
+            const saved = JSON.parse(JSON.stringify(new SelectionOutlineLayer("outline", scene).serialize()));
+            delete saved.outlineColors;
+            saved.options.mainTextureFormat = Constants.TEXTUREFORMAT_RG;
+
+            const parsedLayer = SelectionOutlineLayer.Parse(saved, scene, "");
+            parsedLayer.addSelection(MeshBuilder.CreateBox("box", {}, scene), 1);
+            expect(getMaskFormat(parsedLayer)).toBe(Constants.TEXTUREFORMAT_RGBA);
+        });
+
+        it("should serialize the selection and color index of instances and thin instances", () => {
+            const layer = new SelectionOutlineLayer("outline", scene);
+            const source = MeshBuilder.CreateBox("source", {}, scene);
+            const firstInstance = source.createInstance("firstInstance");
+            const secondInstance = source.createInstance("secondInstance");
+            // Thin instances need instanced arrays, which the null engine does not report
+            (engine.getCaps() as { instancedArrays: boolean }).instancedArrays = true;
+            const thinInstanced = MeshBuilder.CreateBox("thin", {}, scene);
+            thinInstanced.thinInstanceAddSelf();
+            thinInstanced.thinInstanceAdd(thinInstanced.getWorldMatrix().clone());
+            const plain = MeshBuilder.CreateBox("plain", {}, scene);
+
+            layer.addSelection(firstInstance, 1);
+            layer.addSelection([secondInstance, thinInstanced], 2);
+            layer.addSelection(plain, 3);
+
+            const serialized = JSON.parse(JSON.stringify(layer.serialize()));
+            const selections = Object.values(serialized.selection) as { meshIds: string[]; colorIndex: number }[];
+            expect(selections).toEqual([
+                { meshIds: ["firstInstance"], colorIndex: 1 },
+                { meshIds: ["secondInstance", "thin"], colorIndex: 2 },
+                { meshIds: ["plain"], colorIndex: 3 },
+            ]);
+
+            // Parsing selects them again with the same colors, in the same groups
+            layer.dispose();
+            const parsedLayer = SelectionOutlineLayer.Parse(serialized, scene, "");
+            expect([firstInstance, secondInstance, thinInstanced, plain].map((mesh) => colorIndexOf(parsedLayer, mesh))).toEqual([1, 2, 2, 3]);
+            expect(selectionIdOf(parsedLayer, secondInstance)).toBe(selectionIdOf(parsedLayer, thinInstanced));
+            expect(new Set([firstInstance, secondInstance, plain].map((mesh) => selectionIdOf(parsedLayer, mesh))).size).toBe(3);
+        });
+
+        it("should keep the selection ids in step with the selection when meshes are removed", () => {
+            const layer = new SelectionOutlineLayer("outline", scene);
+            const thin = getThin(layer);
+            const meshes = [0, 1, 2].map((i) => MeshBuilder.CreateBox(`box${i}`, {}, scene));
+            meshes.forEach((mesh, i) => layer.addSelection(mesh, i + 1));
+
+            layer._disposeMesh(meshes[1]);
+            expect(thin._selection!.map((mesh) => mesh.name)).toEqual(["box0", "box2"]);
+            expect(thin._selectionIds).toEqual([1, 3]);
+            expect(thin._selectionColorIndices).toEqual([1, 3]);
+
+            layer.clearSelection();
+            expect(thin._selectionIds).toEqual([]);
+            expect(thin._selectionColorIndices).toEqual([]);
+        });
+
+        it("should look the outline color up only for pixels that show it", async () => {
+            await import("core/Shaders/selectionOutline.fragment");
+            await import("core/ShadersWGSL/selectionOutline.fragment");
+            // The lookup reads four more mask texels; most pixels of the pass have no outline, and keep the default color
+            // unless the blend state of compose lets them change the destination
+            for (const fragment of [ShaderStore.ShadersStore["selectionOutlinePixelShader"], ShaderStore.ShadersStoreWGSL["selectionOutlinePixelShader"]]) {
+                expect(fragment.split("outlineColorChannel(colorUV)")).toHaveLength(2);
+                expect(fragment).toMatch(/if\s*\(finalOutlineMask\s*>\s*0\.0\s*\|\|\s*(uniforms\.)?outlineColorEveryPixel\s*>\s*0\.0\)\s*\{[^}]*outlineColorChannel\(colorUV\)/);
+            }
+        });
+
+        it("should look the outline color up for every pixel when pixels without outline change the destination", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            for (const [alphaBlendingMode, everyPixel] of [
+                [Constants.ALPHA_COMBINE, 0],
+                [Constants.ALPHA_ADD, 0],
+                [Constants.ALPHA_ONEONE, 1],
+                [Constants.ALPHA_PREMULTIPLIED, 1],
+                [Constants.ALPHA_DISABLE, 1],
+            ]) {
+                const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false, alphaBlendingMode });
+                layer.addSelection(box, 1);
+                expect(getMergeEffectOptions(layer).uniformsNames).toContain("outlineColorEveryPixel");
+                // Compose sets the layer's alpha mode before drawing
+                engine.setAlphaMode(alphaBlendingMode);
+                const floats: Record<string, number> = {};
+                const effect = {
+                    setTexture: vi.fn(),
+                    setFloat: (name: string, value: number) => (floats[name] = value),
+                    setFloat2: vi.fn(),
+                    setFloat4: vi.fn(),
+                    setColor3: vi.fn(),
+                    setFloatArray4: vi.fn(),
+                } as unknown as Effect;
+                vi.spyOn(engine, "drawElementsType").mockImplementation(() => {});
+                getThin(layer)._internalCompose(effect, 0);
+                expect(floats["outlineColorEveryPixel"], `alpha mode ${alphaBlendingMode}`).toBe(everyPixel);
+                layer.dispose();
+            }
+        });
+
+        it("should split the selection id that carries a color at high precision, before the fragment shader", async () => {
+            await import("core/Shaders/selection.vertex");
+            await import("core/Shaders/selection.fragment");
+            const vertex = ShaderStore.ShadersStore["selectionVertexShader"];
+            const fragment = ShaderStore.ShadersStore["selectionPixelShader"];
+            // A mediump float (16 bits on some mobile GPUs) cannot hold every id above 2048, which 256 selections with
+            // colors reach: the id is declared highp where it arrives, in the vertex shader, and split there
+            expect(vertex).toContain("attribute highp float instanceSelectionId;");
+            expect(vertex).toContain("uniform highp float selectionId;");
+            expect(vertex).toMatch(/highp float selectionNumber\s*=\s*floor\(/);
+            // The fragment shader gets the selection number and the color index, which mediump holds exactly
+            const colorsBlock = fragment.slice(fragment.indexOf("#ifdef OUTLINELAYER_COLORS"), fragment.indexOf("#elif defined(INSTANCES)"));
+            expect(colorsBlock).toContain("vSelectionNumber");
+            expect(colorsBlock).not.toContain("selectionId");
+        });
+
+        it("should give a thin-instanced mesh its selection id as a uniform, which follows when colors are switched on", async () => {
+            const camera = new FreeCamera("idsCamera", new Vector3(0, 0, -10), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+            const material = new StandardMaterial("material", scene);
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            box.material = material;
+            // Thin instances need instanced arrays, which the null engine does not report
+            (engine.getCaps() as { instancedArrays: boolean }).instancedArrays = true;
+            const thinInstanced = MeshBuilder.CreateBox("thin", {}, scene);
+            thinInstanced.material = material;
+            thinInstanced.thinInstanceAddSelf();
+            thinInstanced.thinInstanceAdd(Matrix.Translation(2, 0, 0));
+            expect(thinInstanced.thinInstanceCount).toBe(2);
+
+            const layer = new SelectionOutlineLayer("outline", scene, { useDepthOcclusion: false });
+            layer.addSelection(box);
+            layer.addSelection(thinInstanced);
+            // The thin instances share the mesh's selection id: no per-instance buffer, which every layer would share
+            expect(thinInstanced._userThinInstanceBuffersStorage?.data[ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName]).toBeUndefined();
+
+            const renderSelectionIds = async () => {
+                const ids: Record<string, number[]> = {};
+                let drawn = "";
+                const observer = layer.onBeforeRenderMeshToEffect.add((mesh) => (drawn = mesh.name));
+                const setFloat = vi.spyOn(EffectClass.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
+                    if (name === "selectionId") {
+                        (ids[drawn] ??= []).push(value);
+                    }
+                    return this;
+                });
+                try {
+                    for (let i = 0; i < 3; ++i) {
+                        scene.render();
+                        await vi.dynamicImportSettled();
+                    }
+                } finally {
+                    setFloat.mockRestore();
+                    layer.onBeforeRenderMeshToEffect.remove(observer);
+                }
+                return ids;
+            };
+
+            expect(new Set((await renderSelectionIds())["thin"])).toEqual(new Set([2]));
+            // With colors, the id carries the color index: selection 2 with color 0 becomes (2 - 1) * 8 + 0 + 1
+            layer.addSelection(MeshBuilder.CreateBox("colored", {}, scene), 1);
+            expect(new Set((await renderSelectionIds())["thin"])).toEqual(new Set([ThinSelectionOutlineLayer.MaxOutlineColors + 1]));
+        });
+
+        it("should draw an instance selected in two layers with each layer's own selection id", async () => {
+            const camera = new FreeCamera("idsCamera", new Vector3(0, 0, -10), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+            const source = MeshBuilder.CreateBox("source", {}, scene);
+            source.material = new StandardMaterial("sourceMaterial", scene);
+            const instance = source.createInstance("instance");
+            instance.position.x = 2;
+            const kind = ThinSelectionOutlineLayer.InstanceSelectionIdAttributeName;
+
+            const first = new SelectionOutlineLayer("first", scene, { useDepthOcclusion: false });
+            const second = new SelectionOutlineLayer("second", scene, { useDepthOcclusion: false });
+            first.addSelection(MeshBuilder.CreateBox("other", {}, scene));
+            first.addSelection(instance, 1);
+            second.addSelection(instance, 2);
+
+            const drawnIds: Record<string, number[]> = { first: [], second: [] };
+            for (const layer of [first, second]) {
+                layer.onBeforeRenderMeshToEffect.add((mesh) => {
+                    if (mesh === source) {
+                        drawnIds[layer.name].push(instance.instancedBuffers[kind]);
+                    }
+                });
+            }
+            for (let i = 0; i < 3; ++i) {
+                scene.render();
+                await vi.dynamicImportSettled();
+            }
+
+            // Selection 2 with color 1 in the first layer, selection 1 with color 2 in the second
+            const max = ThinSelectionOutlineLayer.MaxOutlineColors;
+            expect(drawnIds.first.length).toBeGreaterThan(0);
+            expect(drawnIds.second.length).toBeGreaterThan(0);
+            expect(new Set(drawnIds.first)).toEqual(new Set([max + 1 + 1]));
+            expect(new Set(drawnIds.second)).toEqual(new Set([2 + 1]));
         });
     });
 });

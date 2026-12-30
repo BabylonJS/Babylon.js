@@ -54,7 +54,11 @@
 #endif
 
 #ifdef GEOMETRY_COAT_NORMAL
-	coatNormalW = perturbNormal(TBN, TEXRD(geometryCoatNormalSampler, vGeometryCoatNormalUV + uvOffset).xyz, vGeometryCoatNormalInfos.y);
+	#ifdef GEOMETRY_COAT_NORMAL_TWOCHANNEL
+		coatNormalW = perturbNormalBase(TBN, decodeTwoChannelNormal(TEXRD(geometryCoatNormalSampler, vGeometryCoatNormalUV + uvOffset).xy), vGeometryCoatNormalInfos.y);
+	#else
+		coatNormalW = perturbNormal(TBN, TEXRD(geometryCoatNormalSampler, vGeometryCoatNormalUV + uvOffset).xyz, vGeometryCoatNormalInfos.y);
+	#endif
 #endif
 
 #ifdef EMISSION_COAT_NORMAL
@@ -78,9 +82,17 @@
 		normalW = normalize(TEXRD(geometryNormalSampler, vGeometryNormalUV).xyz  * 2.0 - 1.0);
 		normalW = normalize(mat3(normalMatrix) * normalW);
 	#elif !defined(DETAIL)
-		normalW = perturbNormal(TBN, TEXRD(geometryNormalSampler, vGeometryNormalUV + uvOffset).xyz, vGeometryNormalInfos.y);
+		#ifdef GEOMETRY_NORMAL_TWOCHANNEL
+			normalW = perturbNormalBase(TBN, decodeTwoChannelNormal(TEXRD(geometryNormalSampler, vGeometryNormalUV + uvOffset).xy), vGeometryNormalInfos.y);
+		#else
+			normalW = perturbNormal(TBN, TEXRD(geometryNormalSampler, vGeometryNormalUV + uvOffset).xyz, vGeometryNormalInfos.y);
+		#endif
     #else
-        vec3 sampledNormal = TEXRD(geometryNormalSampler, vGeometryNormalUV + uvOffset).xyz * 2.0 - 1.0;
+        #ifdef GEOMETRY_NORMAL_TWOCHANNEL
+            vec3 sampledNormal = decodeTwoChannelNormal(TEXRD(geometryNormalSampler, vGeometryNormalUV + uvOffset).xy);
+        #else
+            vec3 sampledNormal = TEXRD(geometryNormalSampler, vGeometryNormalUV + uvOffset).xyz * 2.0 - 1.0;
+        #endif
         // Reference for normal blending: https://blog.selfshadow.com/publications/blending-in-detail/
         #if DETAIL_NORMALBLENDMETHOD == 0 // whiteout
             detailNormal.xy *= vDetailInfos.z;

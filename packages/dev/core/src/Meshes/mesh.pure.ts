@@ -425,6 +425,29 @@ function RestoreThinInstanceMatrices(storage: _ThinInstanceDataStorage): void {
 }
 
 /**
+ * Sets the collision settings that are in the serialized data of a mesh or an instance
+ * @param parsedMesh defines the serialized mesh or instance
+ * @param mesh defines the mesh or instance to update
+ */
+function ParseCollisionSettings(parsedMesh: any, mesh: AbstractMesh): void {
+    if (parsedMesh.collisionMask !== undefined) {
+        mesh.collisionMask = parsedMesh.collisionMask;
+    }
+
+    if (parsedMesh.collisionGroup !== undefined) {
+        mesh.collisionGroup = parsedMesh.collisionGroup;
+    }
+
+    if (parsedMesh.collisionResponse !== undefined) {
+        mesh.collisionResponse = parsedMesh.collisionResponse;
+    }
+
+    if (parsedMesh.collisionRetryCount !== undefined) {
+        mesh.collisionRetryCount = parsedMesh.collisionRetryCount;
+    }
+}
+
+/**
  * @internal
  **/
 class _InternalMeshDataInfo {
@@ -5630,6 +5653,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         serializationObject.alwaysSelectAsActiveMesh = this.alwaysSelectAsActiveMesh;
 
         serializationObject.checkCollisions = this.checkCollisions;
+        serializationObject.collisionMask = this.collisionMask;
+        serializationObject.collisionGroup = this.collisionGroup;
+        serializationObject.collisionResponse = this.collisionResponse;
+        serializationObject.collisionRetryCount = this.collisionRetryCount;
         serializationObject.ellipsoid = this.ellipsoid.asArray();
         serializationObject.ellipsoidOffset = this.ellipsoidOffset.asArray();
         serializationObject.doNotSyncBoundingInfo = this.doNotSyncBoundingInfo;
@@ -5726,6 +5753,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 isVisible: instance.isVisible,
                 isPickable: instance.isPickable,
                 checkCollisions: instance.checkCollisions,
+                collisionMask: instance.collisionMask,
+                collisionGroup: instance.collisionGroup,
+                collisionResponse: instance.collisionResponse,
+                collisionRetryCount: instance.collisionRetryCount,
                 position: instance.position.asArray(),
                 scaling: instance.scaling.asArray(),
             };
@@ -6077,6 +6108,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         mesh.checkCollisions = parsedMesh.checkCollisions;
+        ParseCollisionSettings(parsedMesh, mesh);
         mesh.doNotSyncBoundingInfo = !!parsedMesh.doNotSyncBoundingInfo;
 
         if (parsedMesh.ellipsoid) {
@@ -6310,6 +6342,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (parsedInstance.checkCollisions != undefined && parsedInstance.checkCollisions != null) {
                     instance.checkCollisions = parsedInstance.checkCollisions;
                 }
+                ParseCollisionSettings(parsedInstance, instance);
                 if (parsedInstance.pickable != undefined && parsedInstance.pickable != null) {
                     instance.isPickable = parsedInstance.pickable;
                 }
