@@ -630,10 +630,17 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
             if (this._forceGeometryBuffer) {
                 const geometryBufferRenderer = scene.enableGeometryBufferRenderer();
                 if (geometryBufferRenderer) {
-                    geometryBufferRenderer.enableReflectivity = true;
                     geometryBufferRenderer.useSpecificClearForDepthTexture = true;
-                    geometryBufferRenderer.enableScreenspaceDepth = this._useScreenspaceDepth;
-                    geometryBufferRenderer.enableDepth = !this._useScreenspaceDepth;
+                    // Each of these creates the textures again, which the limit of bytes per sample can forbid: the depth one that
+                    // is not used goes first, and the reflectivity comes last
+                    if (this._useScreenspaceDepth) {
+                        geometryBufferRenderer.enableDepth = false;
+                        geometryBufferRenderer.enableScreenspaceDepth = true;
+                    } else {
+                        geometryBufferRenderer.enableScreenspaceDepth = false;
+                        geometryBufferRenderer.enableDepth = true;
+                    }
+                    geometryBufferRenderer.enableReflectivity = true;
                 }
             } else {
                 const prePassRenderer = scene.enablePrePassRenderer();

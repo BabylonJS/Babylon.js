@@ -23,6 +23,7 @@ import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { GetColorAttachmentBytesPerSample } from "core/Materials/Textures/textureHelper.functions";
 import { Plane } from "core/Maths/math.plane";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
@@ -32,6 +33,7 @@ import { Logger } from "core/Misc/logger";
 import { SmartArray } from "core/Misc/smartArray";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
+import { SSRRenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/ssrRenderingPipeline";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import { Scene } from "core/scene";
@@ -145,6 +147,252 @@ describe("GeometryBufferRenderer color outputs", () => {
             await expectColorOutputs(8);
         } finally {
             renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
+describe("GeometryBufferRenderer color bytes per sample", () => {
+    const {
+        TEXTURETYPE_FLOAT: Float,
+        TEXTURETYPE_HALF_FLOAT: Half,
+        TEXTURETYPE_UNSIGNED_BYTE: Byte,
+        TEXTUREFORMAT_R: R,
+        TEXTUREFORMAT_RG: RG,
+        TEXTUREFORMAT_RGBA: RGBA,
+    } = Constants;
+
+    it.each<{ name: string; textures: number[][]; bytes: number }>([
+        {
+            name: "no padding",
+            textures: [
+                [Float, RGBA],
+                [Half, RGBA],
+                [Half, RG],
+                [Float, R],
+            ],
+            bytes: 32,
+        },
+        {
+            name: "a 32 bit component after a 16 bit one",
+            textures: [
+                [Half, R],
+                [Float, R],
+            ],
+            bytes: 8,
+        },
+        {
+            name: "8 bytes for rgba8unorm, 1 for r8uint",
+            textures: [
+                [Byte, RGBA],
+                [Byte, Constants.TEXTUREFORMAT_RED_INTEGER],
+                [Half, R],
+            ],
+            bytes: 12,
+        },
+        {
+            name: "8 bytes aligned on 4 for the packed types",
+            textures: [
+                [Byte, R],
+                [Constants.TEXTURETYPE_UNSIGNED_INT_2_10_10_10_REV, RGBA],
+                [Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV, RGBA],
+            ],
+            bytes: 20,
+        },
+        {
+            name: "4 bytes for rgba8uint",
+            textures: [[Byte, Constants.TEXTUREFORMAT_RGBA_INTEGER]],
+            bytes: 4,
+        },
+    ])("counts $name", ({ textures, bytes }) => {
+        expect(
+            GetColorAttachmentBytesPerSample(
+                textures.map((texture) => texture[0]),
+                textures.map((texture) => texture[1])
+            )
+        ).toBe(bytes);
+    });
+
+    const createScene = (limit?: number) => {
+        const engine = new NullEngine();
+        const createTarget = mockMultipleRenderTargets(engine);
+        Object.assign(engine.getCaps(), {
+            textureFloat: true,
+            textureFloatLinearFiltering: true,
+            texelFetch: true,
+            maxColorAttachmentBytesPerSample: limit,
+        });
+        const scene = new Scene(engine);
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        // The color textures of the last target the engine was asked for, in the names of the WebGPU formats
+        const formats = () => {
+            const options = createTarget.mock.lastCall![1];
+            return options.types!.map((type, i) => {
+                const channels = options.formats![i] === R ? "r" : options.formats![i] === RG ? "rg" : "rgba";
+                return channels + (type === Float ? "32f" : type === Half ? "16f" : "8");
+            });
+        };
+        return { engine, scene, camera, createTarget, formats };
+    };
+
+    // What IblShadowsRenderPipeline asks of the geometry buffer
+    const enableForIblShadows = (scene: Scene) => {
+        const nearest = (textureType: number, textureFormat: number) => ({ textureType, textureFormat, samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE });
+        const renderer = scene.enableGeometryBufferRenderer(undefined, Constants.TEXTUREFORMAT_DEPTH32_FLOAT, {
+            [GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE]: nearest(Float, R),
+            [GeometryBufferRenderer.VELOCITY_LINEAR_TEXTURE_TYPE]: nearest(Half, RG),
+            [GeometryBufferRenderer.POSITION_TEXTURE_TYPE]: nearest(Half, RGBA),
+            [GeometryBufferRenderer.NORMAL_TEXTURE_TYPE]: nearest(Half, RGBA),
+        })!;
+        renderer.enableScreenspaceDepth = true;
+        renderer.enableVelocityLinear = true;
+        renderer.enablePosition = true;
+        renderer.enableNormal = true;
+    };
+    const enableForSsr = (scene: Scene, useScreenspaceDepth = false) => new SSRRenderingPipeline("ssr", scene, [scene.activeCamera!], true, undefined, useScreenspaceDepth);
+    const enablePositionAndVelocity = (scene: Scene) => {
+        scene.geometryBufferRenderer!.enablePosition = true;
+        scene.geometryBufferRenderer!.enableVelocity = true;
+    };
+
+    // In the order of the targets: depth, normal, position, velocity, linear velocity, reflectivity, screen space depth
+    it.each<{ name: string; limit?: number; setup: Array<(scene: Scene) => void>; expected: string }>([
+        { name: "SSR, position, velocity", setup: [enableForSsr, enablePositionAndVelocity], expected: "rgba32f rgba32f rgba32f rgba32f rgba32f" },
+        { name: "SSR, IBL shadows", limit: 128, setup: [enableForSsr, enableForIblShadows], expected: "rgba32f rgba32f rgba16f rg16f rgba32f r32f" },
+        { name: "SSR, IBL shadows", limit: 64, setup: [enableForSsr, enableForIblShadows], expected: "rgba32f rgba32f rgba16f rg16f rgba32f r32f" },
+        { name: "IBL shadows, SSR", limit: 64, setup: [enableForIblShadows, enableForSsr], expected: "rgba32f rgba16f rgba16f rg16f rgba32f" },
+        {
+            name: "SSR with screen space depth, IBL shadows",
+            limit: 64,
+            setup: [(scene) => enableForSsr(scene, true), enableForIblShadows],
+            expected: "rgba32f rgba16f rg16f rgba32f rgba32f",
+        },
+        { name: "SSR, position, velocity", limit: 64, setup: [enableForSsr, enablePositionAndVelocity], expected: "r32f rgba16f rgba32f rgba16f rgba16f" },
+        { name: "SSR", limit: 32, setup: [enableForSsr], expected: "r32f rgba16f rgba16f" },
+        { name: "IBL shadows", limit: 32, setup: [enableForIblShadows], expected: "r32f rgba16f rgba16f rg16f r32f" },
+        { name: "IBL shadows, SSR", limit: 32, setup: [enableForIblShadows, enableForSsr], expected: "r32f rgba16f rgba16f rg16f rgba16f" },
+        {
+            name: "IBL shadows, SSR with screen space depth",
+            limit: 32,
+            setup: [enableForIblShadows, (scene) => enableForSsr(scene, true)],
+            expected: "rgba16f rgba16f rg16f rgba16f r32f",
+        },
+        {
+            name: "IBL shadows, SSR, a new SSR with screen space depth",
+            limit: 32,
+            setup: [enableForIblShadows, enableForSsr, (scene) => enableForSsr(scene, true)],
+            expected: "rgba16f rgba16f rg16f rgba16f r32f",
+        },
+        {
+            name: "IBL shadows, SSR with screen space depth, a new SSR",
+            limit: 32,
+            setup: [enableForIblShadows, (scene) => enableForSsr(scene, true), enableForSsr],
+            expected: "r32f rgba16f rgba16f rg16f rgba16f",
+        },
+        {
+            name: "SSR, position",
+            limit: 32,
+            setup: [enableForSsr, (scene) => (scene.geometryBufferRenderer!.enablePosition = true)],
+            expected: "r32f rgba16f rgba16f rgba16f",
+        },
+    ])("renders $name at a limit of $limit", ({ limit, setup, expected }) => {
+        const { engine, scene, formats } = createScene(limit);
+        try {
+            setup.forEach((step) => step(scene));
+            expect(formats().join(" ")).toBe(expected);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("throws when the textures do not fit with the smallest formats", () => {
+        const { engine, scene } = createScene(32);
+        try {
+            enableForSsr(scene);
+            expect(() => enableForIblShadows(scene)).toThrow(/36 bytes per sample.*at most 32/);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it.each<{ output: "enableObjectId" | "enableMeshBlendingTag"; setup: Array<(scene: Scene) => void> }>([
+        { output: "enableObjectId", setup: [(scene) => scene.enableGeometryBufferRenderer(), enablePositionAndVelocity] },
+        { output: "enableMeshBlendingTag", setup: [enableForIblShadows, (scene) => enableForSsr(scene, true)] },
+    ])("stays unchanged when $output does not fit", ({ output, setup }) => {
+        const { engine, scene, createTarget } = createScene(32);
+        // The tags need WebGPU or WebGL2
+        vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+        try {
+            setup.forEach((step) => step(scene));
+            const renderer = scene.geometryBufferRenderer!;
+            const target = renderer.getGBuffer();
+            const requests = createTarget.mock.calls.length;
+            expect(() => (renderer[output] = true)).toThrow(/bytes per sample/);
+            expect(renderer[output]).toBe(false);
+            expect(renderer.getGBuffer()).toBe(target);
+            expect(createTarget).toHaveBeenCalledTimes(requests);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps the formats requested later for the textures it does not have, without changing the caller's object", () => {
+        const { engine, scene, formats } = createScene();
+        try {
+            const request = { textureType: Half, textureFormat: RGBA };
+            const first = { [GeometryBufferRenderer.VELOCITY_TEXTURE_TYPE]: request };
+            const renderer = scene.enableGeometryBufferRenderer(1, undefined, first)!;
+            renderer.enablePosition = true;
+            scene.enableGeometryBufferRenderer(1, undefined, {
+                // the renderer has a depth and a position texture, and was asked for the velocity one
+                [GeometryBufferRenderer.DEPTH_TEXTURE_TYPE]: request,
+                [GeometryBufferRenderer.POSITION_TEXTURE_TYPE]: request,
+                [GeometryBufferRenderer.VELOCITY_TEXTURE_TYPE]: { textureType: Byte, textureFormat: RGBA },
+                [GeometryBufferRenderer.REFLECTIVITY_TEXTURE_TYPE]: request,
+            });
+            renderer.enableVelocity = true;
+            renderer.enableReflectivity = true;
+            // depth, normal, position, velocity, reflectivity
+            expect(formats().join(" ")).toBe("rgba32f rgba32f rgba32f rgba16f rgba16f");
+            expect(Object.keys(first)).toEqual([String(GeometryBufferRenderer.VELOCITY_TEXTURE_TYPE)]);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it.each([
+        { name: "takes the depth format asked later", depthFormat: undefined, expected: Constants.TEXTUREFORMAT_DEPTH32_FLOAT, targets: 2 },
+        { name: "keeps the depth format it was created with", depthFormat: Constants.TEXTUREFORMAT_DEPTH16, expected: Constants.TEXTUREFORMAT_DEPTH16, targets: 1 },
+    ])("$name", ({ depthFormat, expected, targets }) => {
+        const { engine, scene, createTarget } = createScene();
+        try {
+            scene.enableGeometryBufferRenderer(1, depthFormat);
+            scene.enableGeometryBufferRenderer(1, Constants.TEXTUREFORMAT_DEPTH32_FLOAT);
+            scene.enableGeometryBufferRenderer();
+            expect(createTarget).toHaveBeenCalledTimes(targets);
+            expect(createTarget.mock.lastCall![1].depthTextureFormat).toBe(expected);
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps the target of the prepass when a depth format is asked later, and uses the format once unlinked", () => {
+        const { engine, scene, createTarget } = createScene();
+        try {
+            const renderer = scene.enableGeometryBufferRenderer()!;
+            renderer._linkPrePassRenderer(null!);
+            const target = renderer.getGBuffer();
+            scene.enableGeometryBufferRenderer(1, Constants.TEXTUREFORMAT_DEPTH32_FLOAT);
+            expect(renderer.getGBuffer()).toBe(target);
+            renderer._unlinkPrePassRenderer();
+            expect(createTarget.mock.lastCall![1].depthTextureFormat).toBe(Constants.TEXTUREFORMAT_DEPTH32_FLOAT);
+        } finally {
             scene.dispose();
             engine.dispose();
         }

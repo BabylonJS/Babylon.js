@@ -6,7 +6,6 @@ import { SceneComponentConstants, type ISceneComponent } from "../sceneComponent
 import { type SmartArrayNoDuplicate } from "../Misc/smartArray";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { type Nullable } from "../types";
-import { Constants } from "../Engines/constants";
 import { type GeometryBufferRenderer, type IGeometryBufferTextureTypeAndFormat } from "./geometryBufferRenderer.pure";
 
 /**
@@ -101,10 +100,11 @@ export function RegisterGeometryBufferRendererSceneComponent(geometryBufferRende
 
     Scene.prototype.enableGeometryBufferRenderer = function (
         ratio: number | { width: number; height: number } = 1,
-        depthFormat = Constants.TEXTUREFORMAT_DEPTH16,
+        depthFormat?: number,
         textureTypesAndFormats?: { [key: number]: IGeometryBufferTextureTypeAndFormat }
     ): Nullable<GeometryBufferRenderer> {
         if (this._geometryBufferRenderer) {
+            this._geometryBufferRenderer._addRequestedFormats(depthFormat, textureTypesAndFormats);
             return this._geometryBufferRenderer;
         }
 
