@@ -426,7 +426,7 @@ export class LavaMaterial extends PushMaterial {
         this._activeEffect.setColor4("vDiffuseColor", this._scaledDiffuse, this.alpha * mesh.visibility);
 
         if (scene.lightsEnabled && !this.disableLighting) {
-            BindLights(scene, mesh, this._activeEffect, defines);
+            BindLights(scene, mesh, this._activeEffect, defines, this.maxSimultaneousLights);
         }
 
         // View

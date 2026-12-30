@@ -247,7 +247,7 @@ export class GradientMaterial extends PushMaterial {
                 uniformBuffersNames: uniformBuffers,
                 samplers: samplers,
                 defines: defines,
-                maxSimultaneousLights: 4,
+                maxSimultaneousLights: this.maxSimultaneousLights,
                 shaderLanguage: this._shaderLanguage,
             });
 
@@ -264,7 +264,7 @@ export class GradientMaterial extends PushMaterial {
                         onCompiled: this.onCompiled,
                         requester: drawWrapper,
                         onError: this.onError,
-                        indexParameters: { maxSimultaneousLights: 4 },
+                        indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
                         extraInitializationsAsync: GradientMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },

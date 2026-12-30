@@ -26,10 +26,7 @@ varying vec4 vColor;
 #include<helperFunctions>
 
 // Lights
-#include<__decl__lightFragment>[0]
-#include<__decl__lightFragment>[1]
-#include<__decl__lightFragment>[2]
-#include<__decl__lightFragment>[3]
+#include<__decl__lightFragment>[0..maxSimultaneousLights]
 
 
 #include<lightsFragmentFunctions>

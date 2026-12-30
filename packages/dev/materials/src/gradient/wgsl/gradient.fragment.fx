@@ -23,10 +23,7 @@ varying vColor: vec4f;
 #include<helperFunctions>
 
 // Lights
-#include<lightUboDeclaration>[0]
-#include<lightUboDeclaration>[1]
-#include<lightUboDeclaration>[2]
-#include<lightUboDeclaration>[3]
+#include<lightUboDeclaration>[0..maxSimultaneousLights]
 
 
 #include<lightsFragmentFunctions>

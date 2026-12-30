@@ -16,10 +16,7 @@ varying vec3 vNormalW;
 #include<helperFunctions>
 
 // Lights
-#include<__decl__lightFragment>[0]
-#include<__decl__lightFragment>[1]
-#include<__decl__lightFragment>[2]
-#include<__decl__lightFragment>[3]
+#include<__decl__lightFragment>[0..maxSimultaneousLights]
 
 
 #include<lightsFragmentFunctions>
@@ -99,10 +96,7 @@ void main(void) {
     float aggShadow = 0.;
 	float numLights = 0.;
     
-#include<lightFragment>[0]
-#include<lightFragment>[1]
-#include<lightFragment>[2]
-#include<lightFragment>[3]
+#include<lightFragment>[0..maxSimultaneousLights]
 	vec3 finalDiffuse = clamp(diffuseBase * diffuseColor, 0.0, 1.0) * baseColor.rgb;
 #else
 	vec3 finalDiffuse =  baseColor.rgb;
