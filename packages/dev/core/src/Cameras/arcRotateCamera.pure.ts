@@ -1772,8 +1772,13 @@ export class ArcRotateCamera extends TargetCamera {
         // Get aspect ratio in order to calculate frustum slope
         const engine = this.getScene().getEngine();
         const aspectRatio = engine.getAspectRatio(this);
-        const frustumSlopeY = Math.tan(this.fov / 2);
-        const frustumSlopeX = frustumSlopeY * aspectRatio;
+        let frustumSlopeY = Math.tan(this.fov / 2);
+        let frustumSlopeX = frustumSlopeY * aspectRatio;
+        // An orthographic projection ignores fovMode, and stereo cameras don't pass it on to the rig cameras they render with
+        if (this.fovMode !== Camera.FOVMODE_VERTICAL_FIXED && this.mode === Camera.PERSPECTIVE_CAMERA && this._rigCameras.length === 0) {
+            frustumSlopeX = frustumSlopeY;
+            frustumSlopeY = frustumSlopeX / aspectRatio;
+        }
 
         // Formula for setting distance
         // (Good explanation: http://stackoverflow.com/questions/2866350/move-camera-to-fit-3d-scene)
