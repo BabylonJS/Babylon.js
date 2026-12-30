@@ -110,7 +110,7 @@ export class SplatReaderBlock extends NodeMaterialBlock {
             return;
         }
         const scene = mesh.getScene();
-        GaussianSplattingMaterial.BindEffect(mesh, effect, scene);
+        GaussianSplattingMaterial.BindEffect(mesh, effect, scene, nodeMaterial);
         // Node materials do not support compound parts, so the mesh-level scale is the whole story (a compound's own scale is 1).
         // The bound mesh is the per-camera render mesh; the scale lives on the source splat mesh.
         const source = (mesh.reservedDataStore?._gaussianSplattingSourceMesh ?? mesh) as { opacityScale?: number };

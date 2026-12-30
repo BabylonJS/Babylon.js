@@ -2,6 +2,7 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
+import { Effect } from "core/Materials/effect";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import "core/Materials/standardMaterial";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -118,6 +119,44 @@ describe("Gaussian splat mesh whose material is disposed after it was drawn", ()
             target.render();
             expect(draw).toHaveBeenCalled();
         });
+    });
+
+    it.each(["color pass", "shadow map"])("is drawn with the settings of the material that is set for the render pass (%s)", async (pass) => {
+        const override = new GaussianSplattingMaterial("override", scene);
+        override.setSourceMesh(mesh);
+        override.alpha = 0.25;
+        override.kernelSize = 3;
+        override.minPixelSize = 5;
+        override.compensation = true;
+        let target = new RenderTargetTexture("target", 8, scene);
+        if (pass === "shadow map") {
+            const generator = new ShadowGenerator(16, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
+            generator.transparencyShadow = true; // without it, splats cast no shadow
+            target = generator.getShadowMap()!;
+        }
+        target.renderList = [mesh];
+        await scene.whenReadyAsync();
+        scene.render();
+
+        target.setMaterialForRendering(mesh, override);
+        mesh.material!.dispose();
+        const values: Record<string, number> = {};
+        let defines = "";
+        vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name, value) {
+            values[name] = value;
+            defines = this.defines;
+            return this;
+        });
+        const draw = vi.spyOn(engine, "drawElementsType");
+        await vi.waitFor(() => {
+            scene.incrementRenderId();
+            target.render();
+            expect(draw).toHaveBeenCalled();
+        });
+        expect(values).toMatchObject({ alpha: 0.25, kernelSize: 3, minPixelSize: 5 });
+        if (pass === "color pass") {
+            expect(defines).toContain("#define COMPENSATION");
+        }
     });
 
     it("keeps a render target waiting for the material that is set for its render pass, and only for this one", async () => {

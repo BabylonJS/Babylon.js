@@ -6,6 +6,8 @@ import { Plane } from "core/Maths/math.plane";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { type Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
+import { SplatReaderBlock } from "core/Materials/Node/Blocks/GaussianSplatting/splatReaderBlock";
+import { type NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type Material } from "core/Materials/material";
 import { type ShaderMaterial } from "core/Materials/shaderMaterial";
@@ -124,6 +126,15 @@ describe("GaussianSplattingMaterial", () => {
         const expectedFocal = eyeWidth / 2 / Math.tan(rigCamera.fov / 2);
         expect(setFloat2).toHaveBeenCalledWith("invViewport", 1 / (eyeWidth / 2), 1 / engine.getRenderHeight());
         expect(setFloat2).toHaveBeenCalledWith("focal", expect.closeTo(expectedFocal, 4), expect.closeTo(expectedFocal, 4));
+    });
+
+    it("binds the alpha of the node material that draws the mesh in a render pass", () => {
+        const source = { covariancesATexture: null, opacityScale: 1 };
+        const mesh = { material, getScene: () => scene, reservedDataStore: { _gaussianSplattingSourceMesh: source } } as unknown as Mesh;
+
+        new SplatReaderBlock("reader").bind(effect, { alpha: 0.5 } as NodeMaterial, mesh);
+
+        expect(effect.setFloat).toHaveBeenCalledWith("alpha", 0.5);
     });
 });
 

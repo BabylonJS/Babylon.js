@@ -135,6 +135,9 @@ class GaussianSplattingMaterialDefines extends GaussianSplattingMaterialDefinesB
     /** Defines whether SOG v3 (exponential-map quaternions, squared opacity, 24-bit SH labels) dequantization is enabled */
     public USE_SOG_V3 = false;
 
+    /** The unique id of the source mesh these defines were prepared for */
+    public _sourceMeshId = -1;
+
     /**
      * Constructor of the defines.
      * @param externalProperties External properties (e.g. from material plugins) to add to the defines.
@@ -395,6 +398,13 @@ export class GaussianSplattingMaterial extends PushMaterial {
             defines.markAsUnprocessed();
         }
 
+        if (defines && defines._sourceMeshId !== this._sourceMesh?.uniqueId) {
+            // The effect was compiled for the format of the previous source, maybe already in this frame
+            defines.markAsUnprocessed();
+            defines._renderId = -1;
+            drawWrapper._wasPreviouslyReady = false;
+        }
+
         if (drawWrapper.effect && this.isFrozen) {
             if (drawWrapper._wasPreviouslyReady && drawWrapper._wasPreviouslyUsingInstances === useInstances) {
                 return true;
@@ -432,6 +442,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
 
         const engine = scene.getEngine();
         const gsMesh = this._sourceMesh;
+        defines._sourceMeshId = gsMesh.uniqueId;
 
         MaterialHelperGeometryRendering.PrepareDefines(engine.currentRenderPassId, gsMesh, defines);
 
@@ -483,8 +494,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         defines["USE_SOG_V3"] = gsMesh.useSog && (gsMesh.sogParams?.version ?? 1) >= 3;
 
         // Compensation
-        const splatMaterial = gsMesh.material as GaussianSplattingMaterial;
-        defines["COMPENSATION"] = splatMaterial?.compensation ?? GaussianSplattingMaterial.Compensation;
+        defines["COMPENSATION"] = this.compensation;
 
         // Get correct effect
         if (defines.isDirty) {
@@ -637,21 +647,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
         if (this._sourceMesh === mesh) {
             return;
         }
-        const hadSourceMesh = !!this._sourceMesh;
         this._sourceMesh = mesh;
         this._partMotionHistory.clear();
-        if (!hadSourceMesh) {
-            // No effect was compiled without a source
-            return;
-        }
-        // The effects were compiled for the format of the previous source. The material only finds the meshes of the scene, which
-        // can also use it in a render pass, and not the ones of a detached asset container
-        this.resetDrawCache();
-        for (const other of this._splatMeshes.keys()) {
-            if (other.material === this) {
-                other.resetDrawCache();
-            }
-        }
     }
 
     /**
@@ -659,15 +656,15 @@ export class GaussianSplattingMaterial extends PushMaterial {
      * @param mesh Gaussian splatting mesh
      * @param effect Splatting material or node material
      * @param scene scene that contains mesh and camera used for rendering
+     * @param material material that draws the mesh, which is not the one of the mesh in a render pass with a material of its own
      */
-    public static BindEffect(mesh: Mesh, effect: Effect, scene: Scene): void {
+    public static BindEffect(mesh: Mesh, effect: Effect, scene: Scene, material: Nullable<Material> = mesh.material): void {
         const engine = scene.getEngine();
         const camera = scene.activeCamera;
 
         const renderWidth = engine.getRenderWidth() * (camera?.viewport.width ?? 1);
         const renderHeight = engine.getRenderHeight() * (camera?.viewport.height ?? 1);
 
-        const material = mesh.material;
         const gsMaterial = material instanceof GaussianSplattingMaterial ? material : null;
         const gsMesh = gsMaterial?._sourceMesh ?? (mesh.reservedDataStore?._gaussianSplattingSourceMesh as GaussianSplattingMesh | undefined);
 
@@ -874,7 +871,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         if (mustRebind) {
             this.bindView(effect);
             this.bindViewProjection(effect);
-            GaussianSplattingMaterial.BindEffect(mesh, this._activeEffect, scene);
+            GaussianSplattingMaterial.BindEffect(mesh, this._activeEffect, scene, this);
             // Clip plane
             BindClipPlane(effect, this, scene);
         } else if (scene.getEngine()._features.needToAlwaysBindUniformBuffers) {
@@ -1146,7 +1143,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         });
 
         shaderMaterial.onBindObservable.add((mesh: AbstractMesh) => {
-            const gsMaterial = mesh.material as GaussianSplattingMaterial;
+            const gsMaterial = (mesh.getMaterialForRenderPass(scene.getEngine().currentRenderPassId) ?? mesh.material) as GaussianSplattingMaterial;
             // Use the source mesh from the material for GS-specific properties (textures, etc.),
             // since the bound mesh may be a camera mesh proxy without those properties.
             const gsMesh = (gsMaterial?.getSourceMesh() ?? mesh) as GaussianSplattingMesh;

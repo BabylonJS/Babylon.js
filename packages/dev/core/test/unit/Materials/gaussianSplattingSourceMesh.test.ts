@@ -100,7 +100,12 @@ describe("Gaussian splat material that draws the splats of another mesh", () => 
         expect(await colorDefinesAsync(other)).toContain(define);
     });
 
-    it.each(["disposed", "replaced"])("compiles the effect of a mesh that uses the material only in a render pass when the source is %s", async (change) => {
+    it.each([
+        ["disposed", false],
+        ["replaced", false],
+        ["disposed", true],
+        ["replaced", true],
+    ] as const)("compiles the effect of a mesh that uses the material only in a render pass when the source is %s (detached %s)", async (change, detached) => {
         const material = new GaussianSplattingMaterial("shared", scene);
         const source = createSplats("plain splats");
         const other = formats["spherical harmonics"]();
@@ -110,6 +115,9 @@ describe("Gaussian splat material that draws the splats of another mesh", () => 
         engine.currentRenderPassId = engine.createRenderPassId("render pass");
         mesh.setMaterialForRenderPass(engine.currentRenderPassId, material);
         expect(await colorDefinesAsync(mesh, material)).toContain("#define SH_DEGREE 0");
+        if (detached) {
+            scene.removeMesh(mesh);
+        }
 
         if (change === "disposed") {
             source.dispose();
