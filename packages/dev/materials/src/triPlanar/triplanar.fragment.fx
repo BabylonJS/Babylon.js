@@ -90,32 +90,34 @@ void main(void) {
 	vec3 normalW = vec3(1.0, 1.0, 1.0);
 #endif
 
-	vec4 baseNormal = vec4(0.0, 0.0, 0.0, 1.0);
+	// An axis without a normal texture is flat
+	vec4 flatNormal = vec4(0.5, 0.5, 1.0, 1.0);
+	vec4 baseNormal = flatNormal;
 	normalW *= normalW;
 
 #ifdef DIFFUSEX
 	baseColor += texture2D(diffuseSamplerX, vTextureUVX) * normalW.x;
 #ifdef BUMPX
-	baseNormal += texture2D(normalSamplerX, vTextureUVX) * normalW.x;
+	baseNormal += (texture2D(normalSamplerX, vTextureUVX) - flatNormal) * normalW.x;
 #endif
 #endif
 
 #ifdef DIFFUSEY
 	baseColor += texture2D(diffuseSamplerY, vTextureUVY) * normalW.y;
 #ifdef BUMPY
-	baseNormal += texture2D(normalSamplerY, vTextureUVY) * normalW.y;
+	baseNormal += (texture2D(normalSamplerY, vTextureUVY) - flatNormal) * normalW.y;
 #endif
 #endif
 
 #ifdef DIFFUSEZ
 	baseColor += texture2D(diffuseSamplerZ, vTextureUVZ) * normalW.z;
 #ifdef BUMPZ
-	baseNormal += texture2D(normalSamplerZ, vTextureUVZ) * normalW.z;
+	baseNormal += (texture2D(normalSamplerZ, vTextureUVZ) - flatNormal) * normalW.z;
 #endif
 #endif
 
 #ifdef NORMAL
-	normalW = normalize((2.0 * baseNormal.xyz - 1.0) * tangentSpace);
+	normalW = normalize(tangentSpace * (2.0 * baseNormal.xyz - 1.0));
 #endif
 
 #ifdef ALPHATEST

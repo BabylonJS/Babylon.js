@@ -93,33 +93,35 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 	var normalW: vec3f =  vec3f(1.0, 1.0, 1.0);
 #endif
 
-	var baseNormal: vec4f =  vec4f(0.0, 0.0, 0.0, 1.0);
+	// An axis without a normal texture is flat
+	let flatNormal: vec4f =  vec4f(0.5, 0.5, 1.0, 1.0);
+	var baseNormal: vec4f = flatNormal;
 	normalW = normalW * normalW;
 
 #ifdef DIFFUSEX
 	baseColor = baseColor + textureSample(diffuseSamplerX, diffuseSamplerXSampler, fragmentInputs.vTextureUVX) * normalW.x;
 #ifdef BUMPX
-	baseNormal = baseNormal + textureSample(normalSamplerX, normalSamplerXSampler, fragmentInputs.vTextureUVX) * normalW.x;
+	baseNormal = baseNormal + (textureSample(normalSamplerX, normalSamplerXSampler, fragmentInputs.vTextureUVX) - flatNormal) * normalW.x;
 #endif
 #endif
 
 #ifdef DIFFUSEY
 	baseColor = baseColor + textureSample(diffuseSamplerY, diffuseSamplerYSampler, fragmentInputs.vTextureUVY) * normalW.y;
 #ifdef BUMPY
-	baseNormal = baseNormal + textureSample(normalSamplerY, normalSamplerYSampler, fragmentInputs.vTextureUVY) * normalW.y;
+	baseNormal = baseNormal + (textureSample(normalSamplerY, normalSamplerYSampler, fragmentInputs.vTextureUVY) - flatNormal) * normalW.y;
 #endif
 #endif
 
 #ifdef DIFFUSEZ
 	baseColor = baseColor + textureSample(diffuseSamplerZ, diffuseSamplerZSampler, fragmentInputs.vTextureUVZ) * normalW.z;
 #ifdef BUMPZ
-	baseNormal = baseNormal + textureSample(normalSamplerZ, normalSamplerZSampler, fragmentInputs.vTextureUVZ) * normalW.z;
+	baseNormal = baseNormal + (textureSample(normalSamplerZ, normalSamplerZSampler, fragmentInputs.vTextureUVZ) - flatNormal) * normalW.z;
 #endif
 #endif
 
 #ifdef NORMAL
 	var tangentSpace: mat3x3f = mat3x3f(fragmentInputs.tangentSpace0, fragmentInputs.tangentSpace1, fragmentInputs.tangentSpace2);
-	normalW = normalize((2.0 * baseNormal.xyz - 1.0) * tangentSpace);
+	normalW = normalize(tangentSpace * (2.0 * baseNormal.xyz - 1.0));
 #endif
 
 #ifdef ALPHATEST
