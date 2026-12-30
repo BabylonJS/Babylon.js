@@ -5,6 +5,7 @@ import { BaseTexture, CubeTexture, InternalTexture } from "core/Materials";
 import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Scene } from "core/scene";
 import { _KTXTextureLoader } from "core/Materials/Textures/Loaders/ktxTextureLoader";
+import { type IWebRequest } from "core/Misc/interfaces/iWebRequest";
 
 /**
  * Helper to create a CubeTexture with a manually configured InternalTexture
@@ -77,6 +78,66 @@ describe("CubeTexture", () => {
             expect(loadCubeData).not.toHaveBeenCalled();
             expect(onLoad).not.toHaveBeenCalled();
             expect(cube.isReady()).toBe(false);
+        });
+
+        it("reports a request that throws once the loader is ready through onError, once and without an unhandled rejection", async () => {
+            const unhandledRejections: unknown[] = [];
+            const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+            process.on("unhandledRejection", onUnhandledRejection);
+            try {
+                vi.spyOn(engine, "createCubeTexture").mockImplementation((...args) => createCubeTexture.call(engine, ...args));
+                // as in Node, where there is no XMLHttpRequest
+                const failure = new ReferenceError("XMLHttpRequest is not defined");
+                const loadFile = vi.spyOn(engine, "_loadFile").mockImplementation(() => {
+                    throw failure;
+                });
+                const onLoad = vi.fn();
+                const onError = vi.fn();
+                const cube = new CubeTexture("environment.env", scene, { onLoad, onError });
+                const internalTexture = cube.getInternalTexture()!;
+
+                await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+                // Let an unhandled rejection, or a second report, surface.
+                await new Promise((resolve) => setTimeout(resolve, 10));
+
+                expect(loadFile).toHaveBeenCalledTimes(1);
+                expect(onError).toHaveBeenCalledTimes(1);
+                expect(onError).toHaveBeenCalledWith("Failed to load the cube texture", failure);
+                expect(onLoad).not.toHaveBeenCalled();
+                expect(cube.isReady()).toBe(false);
+                expect(cube.loadingError).toBe(true);
+                // disposed once, like the texture of any other failed load
+                expect(internalTexture._references).toBe(0);
+                expect(unhandledRejections).toEqual([]);
+            } finally {
+                process.off("unhandledRejection", onUnhandledRejection);
+            }
+        });
+
+        it("reports a cascade whose second request throws once, and not again when its first request fails later", async () => {
+            vi.spyOn(engine, "createCubeTexture").mockImplementation((...args) => createCubeTexture.call(engine, ...args));
+            const failure = new ReferenceError("XMLHttpRequest is not defined");
+            const requestErrors: Array<(request?: IWebRequest, exception?: any) => void> = [];
+            const loadFile = vi.spyOn(engine, "_loadFile").mockImplementation((_url, _onSuccess, _onProgress, _offlineProvider, _useArrayBuffer, onRequestError) => {
+                if (requestErrors.length > 0) {
+                    throw failure;
+                }
+                requestErrors.push(onRequestError!);
+                return {} as any;
+            });
+            const onError = vi.fn();
+            const files = ["px", "py", "pz", "nx", "ny", "nz"].map((face) => `sky_${face}.dds`);
+            const cube = new CubeTexture("sky.dds", scene, { files, onError });
+            const internalTexture = cube.getInternalTexture()!;
+
+            await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+            // the request of the first face, which started, fails after the second one threw
+            requestErrors[0]({ status: 404, statusText: "Not Found" } as IWebRequest);
+
+            expect(loadFile).toHaveBeenCalledTimes(2);
+            expect(onError).toHaveBeenCalledExactlyOnceWith("Failed to load the cube texture", failure);
+            // disposed once
+            expect(internalTexture._references).toBe(0);
         });
 
         it("forwards a public prefiltered buffer to the cube loader", () => {

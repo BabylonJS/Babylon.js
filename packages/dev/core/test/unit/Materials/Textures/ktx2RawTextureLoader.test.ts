@@ -747,6 +747,44 @@ describe("KTX2 textures uploaded as stored", () => {
         scene.dispose();
     });
 
+    it("keeps a cube texture loaded from a buffer when an observer of its load throws, and lets the error of the observer through", async () => {
+        setup({ textureLOD: true });
+        vi.spyOn(engine, "_setCubeMapTextureParams").mockImplementation(() => {});
+        // the WebGL engine binds the cube texture before the loader uploads to it
+        (engine as any)._gl = { TEXTURE_CUBE_MAP: 0x8513 };
+        const scene = new Scene(engine);
+        const onError = vi.fn();
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+        const failure = new Error("the observer failed");
+
+        // the error of the observer is an unhandled rejection: catch it here instead of in the test runner
+        const runnerListeners = process.listeners("unhandledRejection");
+        process.removeAllListeners("unhandledRejection");
+        const unhandledRejections: unknown[] = [];
+        process.on("unhandledRejection", (reason) => unhandledRejections.push(reason));
+        try {
+            const cube = new CubeTexture("environment", scene, { forcedExtension: ".ktx2", buffer: cubeFile(), onError });
+            cube.onLoadObservable.add(() => {
+                throw failure;
+            });
+
+            await vi.waitFor(() => expect(unhandledRejections).toEqual([failure]));
+
+            const texture = cube.getInternalTexture()!;
+            expect(texture.isReady).toBe(true);
+            expect(cube.isReady()).toBe(true);
+            expect(onError).not.toHaveBeenCalled();
+            expect(releaseTexture).not.toHaveBeenCalled();
+            expect(texture._references).toBe(1);
+        } finally {
+            process.removeAllListeners("unhandledRejection");
+            for (const listener of runnerListeners) {
+                process.on("unhandledRejection", listener);
+            }
+        }
+        scene.dispose();
+    });
+
     it("loads a prefiltered CubeTexture from a buffer, with its authored mipmaps and the spherical polynomial of its first level", async () => {
         // a WebGL 2 engine samples the levels of a prefiltered texture by their LOD
         const { uploads } = setup({ textureLOD: true });
