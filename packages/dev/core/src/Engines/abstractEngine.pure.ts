@@ -475,6 +475,13 @@ export abstract class AbstractEngine {
     public abstract bindSamplers(effect: Effect): void;
 
     /**
+     * Called when an effect is compiled. It can happen while the engine draws with another effect, for example when that one binds a procedural
+     * texture, which checks if its own effect is ready: the state of the engine must stay the one of the effect in use
+     * @internal
+     */
+    public _onEffectCompiled(_effect: Effect): void {}
+
+    /**
      * @internal
      */
     public abstract _bindTexture(channel: number, texture: Nullable<InternalTexture>, name: string): void;

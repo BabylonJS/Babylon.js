@@ -4117,6 +4117,17 @@ export class ThinEngine extends AbstractEngine {
         this._currentEffect = null;
     }
 
+    /**
+     * @internal
+     */
+    public override _onEffectCompiled(effect: Effect): void {
+        if (this._currentEffect === effect) {
+            // compiled again: its previous program is deleted, and its draw can already be under way (the native engine compiles an effect again
+            // when it binds non-float vertex buffers)
+            this.bindSamplers(effect);
+        }
+    }
+
     private _activateCurrentTexture() {
         if (this._currentTextureChannel !== this._activeChannel) {
             this._gl.activeTexture(this._gl.TEXTURE0 + this._activeChannel);

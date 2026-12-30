@@ -1236,7 +1236,7 @@ export class Effect implements IDisposable {
             }
         }
 
-        this._engine.bindSamplers(this);
+        this._engine._onEffectCompiled(this);
 
         // Ready while the effect reports an error it did not recover from (like once the readiness poll of this preparation timed out, or the
         // error of an earlier preparation): another result than that error

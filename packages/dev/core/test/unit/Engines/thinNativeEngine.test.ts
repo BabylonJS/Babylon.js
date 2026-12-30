@@ -3,6 +3,7 @@ import { NativeEngine, RegisterNativeEngine } from "core/Engines/nativeEngine.pu
 import { NativeRenderTargetWrapper } from "core/Engines/Native/nativeRenderTargetWrapper";
 import { DepthCullingState } from "core/States/depthCullingState";
 import { NullEngine } from "core/Engines/nullEngine";
+import { VertexBuffer } from "core/Buffers/buffer";
 import { RegisterNativeEngineCubeTexture } from "core/Engines/Native/Extensions/nativeEngine.cubeTexture.pure";
 import { CubeTexture } from "core/Materials/Textures/cubeTexture";
 import { InternalTextureSource, type InternalTexture } from "core/Materials/Textures/internalTexture";
@@ -763,6 +764,78 @@ describe("ThinNativeEngine", () => {
             engine._wrapSceneRenderWithCommandScope(scene);
 
             expect(() => scene.render()).toThrow(submitError);
+        });
+    });
+
+    describe("non-float vertex buffers", () => {
+        it("draws with the new program of an effect that is compiled again when its vertex buffers are bound", async () => {
+            RegisterNativeEngine();
+            const programs: object[] = [];
+            const deletedPrograms: object[] = [];
+            const drawnPrograms: (object | null)[] = [];
+            let currentProgram: object | null = null;
+            let command: unknown[] = [];
+            const createProgram = () => {
+                const program = {};
+                programs.push(program);
+                return program;
+            };
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
+                writeNativeData: (value: unknown) => command.push(value),
+                writeUint32: (value: number) => command.push(value),
+                writeInt32: (value: number) => command.push(value),
+                writeFloat32: (value: number) => command.push(value),
+            } as unknown as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            const nativeEngine: Record<string, unknown> = {
+                createProgram,
+                createProgramAsync: (_vertexCode: string, _fragmentCode: string, onSuccess: () => void) => {
+                    queueMicrotask(onSuccess);
+                    return createProgram();
+                },
+                getUniforms: (_program: object, names: string[]) => names.map(() => null),
+                getAttributes: (_program: object, names: string[]) => names.map((_name, index) => index),
+                createVertexArray: () => ({}),
+                createVertexBuffer: () => ({}),
+                submitCommands: () => {
+                    const [name, program] = command as [string, object];
+                    command = [];
+                    if (name === "COMMAND_SETPROGRAM") {
+                        currentProgram = program;
+                    } else if (name === "COMMAND_DELETEPROGRAM") {
+                        deletedPrograms.push(program);
+                    } else if (name === "COMMAND_DRAW") {
+                        drawnPrograms.push(currentProgram);
+                    }
+                },
+            };
+            // The constants of the native engine are their names, and what the test does not look at does nothing
+            const constants: Record<string, unknown> = { PROTOCOL_VERSION: (ThinNativeEngine as unknown as { PROTOCOL_VERSION: number }).PROTOCOL_VERSION };
+            vi.stubGlobal("_native", {
+                Engine: new Proxy(class {}, {
+                    get: (_target, name) => constants[name as string] ?? String(name),
+                    construct: () => new Proxy(nativeEngine, { get: (target, name) => target[name as string] ?? (() => {}) }),
+                }),
+            });
+            vi.stubGlobal("window", { devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} });
+            const engine = new NativeEngine();
+            onTestFinished(() => {
+                engine.dispose();
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            const source = "void main() {}";
+            const effect = engine.createEffect({ vertexSource: source, fragmentSource: source }, [VertexBuffer.PositionKind], [], []);
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+            const positions = new VertexBuffer(engine, new Int8Array(9), VertexBuffer.PositionKind, { type: VertexBuffer.BYTE, size: 3 });
+            engine.enableEffect(effect);
+            engine.bindBuffers({ [VertexBuffer.PositionKind]: positions }, null, effect);
+            engine.drawArraysType(Constants.MATERIAL_TriangleFillMode, 0, 3);
+
+            expect(programs).toHaveLength(2);
+            expect(deletedPrograms).toEqual([programs[0]]);
+            expect(drawnPrograms).toHaveLength(1);
+            expect(drawnPrograms[0]).toBe(programs[1]);
         });
     });
 
