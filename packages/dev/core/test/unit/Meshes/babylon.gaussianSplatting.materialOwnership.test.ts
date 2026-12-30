@@ -116,6 +116,45 @@ describe.each([true, false])("Material of a Gaussian splat mesh (useMaterialMesh
         expect(material.getSourceMesh()).toBe(second);
     });
 
+    it("draws a mesh that uses it, the first one that has used it first", () => {
+        const [a, b] = ["a", "b"].map(createSplats);
+        const defaultMaterial = a.material as GaussianSplattingMaterial;
+        const other = new GaussianSplattingMaterial("other", scene);
+        const shared = new GaussianSplattingMaterial("user", scene);
+
+        a.material = other;
+        b.material = defaultMaterial;
+        expect(defaultMaterial.getSourceMesh()).toBe(b);
+        a.material = defaultMaterial;
+        expect(defaultMaterial.getSourceMesh()).toBe(a);
+
+        a.material = shared;
+        b.material = shared;
+        expect(shared.getSourceMesh()).toBe(a);
+        a.material = other;
+        expect(shared.getSourceMesh()).toBe(b);
+        a.material = shared;
+        expect(shared.getSourceMesh()).toBe(a);
+    });
+
+    it("keeps the source that the application sets while the source uses it, or if it never has", () => {
+        const [a, b, c] = ["a", "b", "c"].map(createSplats);
+        const material = new GaussianSplattingMaterial("user", scene);
+        a.material = material;
+        b.material = material;
+
+        material.setSourceMesh(b);
+        c.material = material;
+        expect(material.getSourceMesh()).toBe(b);
+        b.material = null;
+        expect(material.getSourceMesh()).toBe(a);
+
+        const unused = createSplats("unused");
+        material.setSourceMesh(unused);
+        a.material = null;
+        expect(material.getSourceMesh()).toBe(unused);
+    });
+
     it("of a child of the splats is only disposed on request", () => {
         const material = new StandardMaterial("user", scene);
         for (const disposeMaterial of [false, true]) {
@@ -214,6 +253,17 @@ describe.each([true, false])("Material of a Gaussian splat mesh (useMaterialMesh
             second.dispose();
             expect(splatMaterials()).toEqual([]);
             expect(removed.filter((other) => other === material)).toHaveLength(1);
+        });
+
+        it("is taken from the mesh of a detached container when it is disposed", () => {
+            const material = source.material!;
+            let changes = 0;
+            source.onMaterialChangedObservable.add(() => changes++);
+
+            material.dispose();
+            expect(source.material).toBeNull();
+            expect(changes).toBe(1);
+            expect(removed).toEqual([material]);
         });
 
         it("is disposed on request when the materials are cloned", () => {

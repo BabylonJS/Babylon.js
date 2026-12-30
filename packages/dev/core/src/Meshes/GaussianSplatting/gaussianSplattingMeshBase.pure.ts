@@ -1292,19 +1292,23 @@ export class GaussianSplattingMeshBase extends Mesh {
      * Sets the rendering material and updates camera views. Notifies material-change observers when the material changes.
      */
     public override set material(value: Nullable<Material>) {
+        const previous = this.material;
         if (value) {
             value.backFaceCulling = false;
             value.cullBackFaces = false;
             value.resetDrawCache();
-            if (value instanceof GaussianSplattingMaterial) {
-                // Cast is safe: see constructor comment below.
-                value._addSplatMesh(this as any);
-            }
         }
         this._cameraViewInfos?.forEach((cameraViewInfo) => {
             cameraViewInfo.mesh.material = value;
         });
         this._setMaterial(value);
+        // A splat material picks the mesh that provides its data among the meshes that use it
+        for (const material of [previous, value]) {
+            if (material instanceof GaussianSplattingMaterial) {
+                // Cast is safe: see constructor comment below.
+                material._onSplatMeshMaterialChanged(this as any);
+            }
+        }
     }
 
     /**
@@ -1361,10 +1365,10 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
         const gaussianSplattingMaterial = new GaussianSplattingMaterial(this.name + "_material", this._scene);
         gaussianSplattingMaterial._disposeWithSplatMeshes = true;
-        // Cast is safe: GaussianSplattingMeshBase is @internal; all concrete instances are GaussianSplattingMesh.
-        gaussianSplattingMaterial._addSplatMesh(this as any);
         gaussianSplattingMaterial.doNotSerialize = true;
         this._setMaterial(gaussianSplattingMaterial);
+        // Cast is safe: GaussianSplattingMeshBase is @internal; all concrete instances are GaussianSplattingMesh.
+        gaussianSplattingMaterial._onSplatMeshMaterialChanged(this as any);
 
         // delete meshes created for cameras on camera removal
         this._cameraRemovedObserver = this._scene.onCameraRemovedObservable.add((camera: Camera) => {
@@ -1422,7 +1426,8 @@ export class GaussianSplattingMeshBase extends Mesh {
      */
     public override isReady(completeCheck = false): boolean {
         const sortRequired = this._isSortRequired();
-        if (!super.isReady(sortRequired && completeCheck, true)) {
+        // Without a material there is no effect to wait for, and the shadow generators never report one as ready
+        if (!super.isReady(sortRequired && completeCheck && !!this.material, true)) {
             return false;
         }
 

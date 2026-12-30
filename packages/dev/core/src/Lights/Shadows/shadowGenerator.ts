@@ -1643,10 +1643,11 @@ export class ShadowGenerator implements IShadowGenerator {
         }
     }
 
-    // a caster that is not ready because it cannot be drawn before its materials change (see ShadowDepthWrapper._isLeftOutOfShadowMap):
-    // nothing to wait for
+    // a caster that is not ready because it has no material, or cannot be drawn before its materials change (see
+    // ShadowDepthWrapper._isLeftOutOfShadowMap): nothing to wait for
     private _isLeftOutOfShadowMap(subMesh: SubMesh): boolean {
-        return this._shadersLoaded && !!subMesh.getMaterial()?.shadowDepthWrapper?._isLeftOutOfShadowMap(subMesh);
+        const material = subMesh.getMaterial();
+        return !material || (this._shadersLoaded && !!material.shadowDepthWrapper?._isLeftOutOfShadowMap(subMesh));
     }
 
     // whether the shadow map has nothing left to wait for to draw the sub mesh, checked in its own render passes rather than in the pass

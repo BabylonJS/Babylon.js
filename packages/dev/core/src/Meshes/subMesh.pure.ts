@@ -11,6 +11,7 @@ import { type DataBuffer } from "../Buffers/dataBuffer";
 import { extractMinAndMaxIndexedToRef } from "../Maths/math.functions";
 import { type Plane } from "../Maths/math.plane";
 import { DrawWrapper } from "../Materials/drawWrapper";
+import { _IsGaussianSplattingMesh } from "./GaussianSplatting/gaussianSplatting.functions";
 import { type IMaterialContext } from "../Engines/IMaterialContext";
 
 import { type Collider } from "../Collisions/collider";
@@ -413,7 +414,8 @@ export class SubMesh implements ICullable {
         const rootMaterial = this._renderingMesh.getMaterialForRenderPass(passId) ?? this._renderingMesh.material;
 
         if (!rootMaterial) {
-            return getDefaultMaterial && this._mesh.getScene()._hasDefaultMaterial ? this._mesh.getScene().defaultMaterial : null;
+            // Only a splat material can draw the quads of a Gaussian splatting mesh: it has no default material
+            return getDefaultMaterial && this._mesh.getScene()._hasDefaultMaterial && !_IsGaussianSplattingMesh(this._renderingMesh) ? this._mesh.getScene().defaultMaterial : null;
         } else if (this._isMultiMaterial(rootMaterial)) {
             const effectiveMaterial = rootMaterial.getSubMaterial(this.materialIndex);
 

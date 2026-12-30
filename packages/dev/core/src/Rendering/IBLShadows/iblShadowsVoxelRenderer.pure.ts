@@ -836,7 +836,8 @@ export class _IblShadowsVoxelRenderer {
             const renderingMesh = sm.getRenderingMesh();
             const effectiveMesh = sm.getEffectiveMesh();
             const gsVoxelMaterial = this._gsVoxelMaterialCache.get(effectiveMesh.uniqueId);
-            if (!gsVoxelMaterial || !gsVoxelMaterial.isReady()) {
+            // The splat material can be disposed after the voxelization was scheduled
+            if (!effectiveMesh.material || !gsVoxelMaterial || !gsVoxelMaterial.isReady()) {
                 return;
             }
 
