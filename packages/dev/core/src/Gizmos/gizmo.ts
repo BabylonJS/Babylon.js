@@ -397,8 +397,8 @@ export class Gizmo implements IGizmo {
                 }
                 this._rootMesh.scaling.setAll(scale);
 
-                // Account for handedness, similar to Matrix.decompose
-                if (effectiveNode._getWorldMatrixDeterminant() < 0 && !Gizmo.PreserveScaling) {
+                // Account for handedness, similar to Matrix.decompose. The axes of the world are never mirrored.
+                if (this.updateGizmoRotationToMatchAttachedMesh && effectiveNode._getWorldMatrixDeterminant() < 0 && !Gizmo.PreserveScaling) {
                     this._rootMesh.scaling.y *= -1;
                 }
             } else {
