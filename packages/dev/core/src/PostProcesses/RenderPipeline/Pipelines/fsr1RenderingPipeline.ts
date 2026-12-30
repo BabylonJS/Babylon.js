@@ -141,7 +141,8 @@ export class FSR1RenderingPipeline extends PostProcessRenderPipeline {
         this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, cameras);
         this._reset();
 
-        this._disposeUpscalePostProcess();
+        // Detaching empties _cameras, but the previous upscale pass is still registered on the engine.
+        this._upscalePostProcess?.dispose(cameras[0]);
         this._createUpscalePostProcess();
 
         this.addEffect(new PostProcessRenderEffect(this.engine, this.FSR1UpscaleEffect, () => this._upscalePostProcess));
@@ -154,10 +155,16 @@ export class FSR1RenderingPipeline extends PostProcessRenderPipeline {
      * Disposes of the pipeline
      */
     public override dispose(): void {
-        this._disposeSharpenPostProcess();
+        const camera = this._cameras[0];
+        this._detachCameras(this._cameras.slice());
+        this._sharpenPostProcess.dispose(camera);
         this._thinSharpenPostProcess.dispose();
-        this._disposeUpscalePostProcess();
+        this._upscalePostProcess?.dispose(camera);
+        this._upscalePostProcess = null;
         this._thinUpscalePostProcess.dispose();
+        if (this._scene.postProcessRenderPipelineManager.supportedPipelines.includes(this)) {
+            this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
+        }
         super.dispose();
     }
 
@@ -185,13 +192,6 @@ export class FSR1RenderingPipeline extends PostProcessRenderPipeline {
         this._upscalePostProcess = postProcess;
     }
 
-    private _disposeUpscalePostProcess(): void {
-        for (const camera of this._cameras) {
-            this._upscalePostProcess?.dispose(camera);
-        }
-        this._upscalePostProcess = null;
-    }
-
     private _createSharpenPostProcess(): void {
         this._sharpenPostProcess = new PostProcess(this._thinSharpenPostProcess.name, ThinFSR1SharpenPostProcess.FragmentUrl, {
             uniforms: ThinFSR1SharpenPostProcess.Uniforms,
@@ -201,11 +201,5 @@ export class FSR1RenderingPipeline extends PostProcessRenderPipeline {
         this._sharpenPostProcess.onApplyObservable.add((effect) => {
             this._thinSharpenPostProcess.updateConstants(effect, this._sharpnessStops);
         });
-    }
-
-    private _disposeSharpenPostProcess(): void {
-        for (const camera of this._cameras) {
-            this._sharpenPostProcess.dispose(camera);
-        }
     }
 }
