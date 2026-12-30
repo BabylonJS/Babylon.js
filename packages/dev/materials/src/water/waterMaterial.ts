@@ -386,6 +386,8 @@ export class WaterMaterial extends PushMaterial {
         // Textures
         if (defines._areTexturesDirty) {
             defines._needUVs = false;
+            defines.BUMP = false;
+            defines.REFLECTION = false;
             if (scene.texturesEnabled) {
                 if (this.bumpTexture && MaterialFlags.BumpTextureEnabled) {
                     if (!this.bumpTexture.isReady()) {

@@ -148,6 +148,7 @@ export class CellMaterial extends PushMaterial {
         // Textures
         if (defines._areTexturesDirty) {
             defines._needUVs = false;
+            defines.DIFFUSE = false;
             if (scene.texturesEnabled) {
                 if (this._diffuseTexture && MaterialFlags.DiffuseTextureEnabled) {
                     if (!this._diffuseTexture.isReady()) {

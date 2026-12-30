@@ -184,6 +184,8 @@ export class TriPlanarMaterial extends PushMaterial {
 
         // Textures
         if (defines._areTexturesDirty) {
+            defines.DIFFUSEX = defines.DIFFUSEY = defines.DIFFUSEZ = false;
+            defines.BUMPX = defines.BUMPY = defines.BUMPZ = false;
             if (scene.texturesEnabled) {
                 if (MaterialFlags.DiffuseTextureEnabled) {
                     const textures = [this.diffuseTextureX, this.diffuseTextureY, this.diffuseTextureZ];
