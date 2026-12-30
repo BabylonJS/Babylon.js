@@ -77,7 +77,7 @@ export class _BasisTextureLoader implements IInternalTextureLoader {
     public loadData(
         data: ArrayBufferView,
         texture: InternalTexture,
-        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, failedLoading?: boolean) => void
+        callback: (width: number, height: number, loadMipmap: boolean, isCompressed: boolean, done: () => void, failedLoading?: boolean, loadError?: any) => void
     ): void {
         const caps = texture.getEngine().getCaps();
         const transcodeConfig = {
@@ -103,7 +103,7 @@ export class _BasisTextureLoader implements IInternalTextureLoader {
             .catch((err) => {
                 Tools.Warn("Failed to transcode Basis file, transcoding may not be supported on this device");
                 Tools.Warn(`Failed to transcode Basis file: ${err}`);
-                callback(0, 0, false, false, () => {}, true);
+                callback(0, 0, false, false, () => {}, true, err);
             });
     }
 }
