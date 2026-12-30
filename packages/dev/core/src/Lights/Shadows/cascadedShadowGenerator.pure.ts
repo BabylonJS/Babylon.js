@@ -817,6 +817,19 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             }
         }
 
+        // A slice that holds no part of the eyes' frustums is their far faces when it is beyond them (projections that end before the
+        // breaks), or their near faces when it is before them (a slice with no depth), as for a single view
+        if (count === 0) {
+            for (let eyeIndex = 0; eyeIndex < eyes.length; ++eyeIndex) {
+                const frustum = ViewFrustumsCorners[eyeIndex];
+                const view = (multiview ? eyes[0] : eyes[eyeIndex]).getViewMatrix().m;
+                const face = ViewDepth(frustum[0], view, depthSign) > far ? 0 : 4;
+                for (let cornerIndex = face; cornerIndex < face + 4; ++cornerIndex) {
+                    count = AddPoint(corners, count, frustum[cornerIndex]);
+                }
+            }
+        }
+
         this._frustumCornerCounts[cascadeIndex] = count;
     }
 

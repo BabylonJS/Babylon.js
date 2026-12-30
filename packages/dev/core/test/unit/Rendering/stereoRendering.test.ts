@@ -492,6 +492,58 @@ describe("Stereo rendering", () => {
             expect(CheckReceivers(rig, true, shadows, cascades, 1)).toBeGreaterThan(1000);
         });
 
+        function ExpectFinite(cascades: Matrix[]): void {
+            cascades.forEach((cascade, index) =>
+                expect(
+                    cascade.m.every((value) => Number.isFinite(value)),
+                    `cascade ${index}`
+                ).toBe(true)
+            );
+        }
+
+        // The breaks come from a clip range of 100, but the eyes render with projections that end at 5: the last cascade holds no part
+        // of either eye's view
+        it.each([
+            ["multiview", true],
+            ["per eye", false],
+        ])("keeps the cascades finite beyond the far planes of the eyes (%s)", (_name, multiview) => {
+            const rig = CreateRig(scene, multiview, [
+                { near: 0.1, far: 5, yaw: -0.15 },
+                { near: 0.1, far: 5, yaw: 0.2 },
+            ]);
+            for (const camera of [rig.parent, rig.left, rig.right]) {
+                camera.maxZ = 100;
+            }
+            const shadows = CreateShadows();
+            const cascades = ComputeCascades(shadows, multiview ? rig.parent : rig.left);
+
+            ExpectFinite(cascades);
+            expect(CheckReceivers(rig, multiview, shadows, cascades, 1)).toBeGreaterThan(1000);
+        });
+
+        // The cascades have no depth: they all end at the near plane of each eye, which is what the receivers there select. Each eye's
+        // near plane can round to just beyond that depth, and then holds no part of the slices.
+        it("keeps the cascades finite when they have no depth (per eye)", () => {
+            const rig = CreateRig(scene, false, [
+                { near: 0.1, far: 5, yaw: -0.15 },
+                { near: 0.1, far: 5, yaw: 0.2 },
+            ]);
+            const shadows = CreateShadows();
+            shadows.setMinMaxDistance(0, 0);
+            const cascades = ComputeCascades(shadows, rig.left);
+
+            ExpectFinite(cascades);
+            for (const eye of [rig.left, rig.right]) {
+                for (const corner of FrustumCorners(eye, eye.minZ)) {
+                    for (const cascade of cascades) {
+                        const position = Vector3.TransformCoordinates(corner, cascade);
+                        expect(Math.abs(position.x)).toBeLessThanOrEqual(1 + Texel);
+                        expect(Math.abs(position.y)).toBeLessThanOrEqual(1 + Texel);
+                    }
+                }
+            }
+        });
+
         it("gives both eyes the same cascades, whichever camera of the rig renders", () => {
             const rig = CreateRig(scene, false);
             const shadows = CreateShadows();
