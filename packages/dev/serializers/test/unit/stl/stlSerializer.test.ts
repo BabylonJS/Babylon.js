@@ -411,6 +411,8 @@ describe("STLExport", () => {
             return mesh;
         }
 
+        const exportToBytes = (mesh: Mesh) => new Uint8Array((STLExport.CreateSTL([mesh], false, "out", true) as DataView).buffer as ArrayBuffer);
+
         it("writes their facets", () => {
             const stl = STLExport.CreateSTL([createBox(false)], false) as string;
 
@@ -444,6 +446,72 @@ describe("STLExport", () => {
 
             expect(stl.match(/endfacet/g)).toHaveLength(12);
             expect(stl).toBe(expected);
+        });
+
+        it("keeps the facets of a mirrored mesh facing outwards, in the file and in the scene", () => {
+            const [mesh, expected] = [createBox(false), createBox(true)];
+            for (const box of [mesh, expected]) {
+                box.position.x = 5;
+                box.scaling.x = -2;
+            }
+
+            const stl = STLExport.CreateSTL([mesh], false) as string;
+
+            expect(GetSignedVolume(stl)).toBeCloseTo(2);
+            expect(mesh.scaling.x).toBe(-2);
+            expect(STLExport.CreateSTL([mesh], false)).toBe(stl);
+            expect(exportToBytes(mesh)).toEqual(exportToBytes(expected));
+            expect(stl).toBe(STLExport.CreateSTL([expected], false));
+        });
+
+        it("writes nothing if they have no geometry", () => {
+            const mesh = new Mesh("mesh", scene);
+            mesh.isUnIndexed = true;
+
+            expect(STLExport.CreateSTL([mesh], false)).not.toContain("facet");
+        });
+
+        it("writes only the vertices that its submeshes draw", () => {
+            const [mesh, expected] = [createBox(false), createBox(true)];
+            expected.setIndices([12, 13, 14, 15, 16, 17, 3, 4, 5]);
+            mesh.subMeshes = [];
+            new SubMesh(0, 12, 6, 0, 0, mesh);
+            new SubMesh(0, 3, 4, 0, 0, mesh);
+
+            expect(exportToBytes(mesh)).toEqual(exportToBytes(expected));
+            expect(STLExport.CreateSTL([mesh], false)).toBe(STLExport.CreateSTL([expected], false));
+        });
+
+        it.each([
+            ["wireframe", Material.WireFrameFillMode, [1, 2, 3]],
+            ["point cloud", Material.PointFillMode, [1, 2, 3]],
+            ["triangle strip", Material.TriangleStripDrawMode, [1, 2, 3, 3, 2, 4, 3, 4, 5]],
+            ["triangle fan", Material.TriangleFanDrawMode, [1, 2, 3, 1, 3, 4, 1, 4, 5]],
+            ["line strip", Material.LineStripDrawMode, []],
+            ["point list", Material.PointListDrawMode, []],
+        ])("writes the facets of a %s", (_, fillMode, indices) => {
+            const createMesh = (withIndices: boolean) => {
+                const mesh = new Mesh("mesh", scene);
+                mesh.isUnIndexed = !withIndices;
+                mesh.setVerticesData(VertexBuffer.PositionKind, [9, 9, 9, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 2, 0, 2]);
+                if (withIndices) {
+                    mesh.setIndices(indices);
+                } else {
+                    mesh.material = new StandardMaterial("material", scene);
+                    mesh.material.fillMode = fillMode;
+                    mesh.subMeshes = [];
+                    new SubMesh(0, 1, 5, 0, 0, mesh);
+                }
+                return mesh;
+            };
+
+            expect(exportToBytes(createMesh(false))).toEqual(exportToBytes(createMesh(true)));
+            expect(STLExport.CreateSTL([createMesh(false)], false)).toBe(STLExport.CreateSTL([createMesh(true)], false));
+
+            const mesh = createMesh(false);
+            mesh.material = null;
+            mesh.overrideRenderingFillMode = fillMode;
+            expect(STLExport.CreateSTL([mesh], false)).toBe(STLExport.CreateSTL([createMesh(true)], false));
         });
     });
 });

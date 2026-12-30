@@ -2,7 +2,8 @@ import { Mesh } from "core/Meshes/mesh";
 import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Vector3 } from "core/Maths/math.vector";
-import { type Material } from "core/Materials/material";
+import { Material } from "core/Materials/material";
+import { type SubMesh } from "core/Meshes/subMesh";
 import { type IndicesArray, type Nullable } from "core/types";
 
 const FacetNormalPattern =
@@ -55,7 +56,7 @@ export class STLExport {
      * @param fileName changes the downloads fileName.
      * @param binary changes the STL to a binary type.
      * @param isLittleEndian toggle for binary type exporter.
-     * @param doNotBakeTransform toggle if meshes transforms should be baked or not. The transforms of meshes that have a parent, children or instances, or that share their geometry, are only applied to the exported vertices.
+     * @param doNotBakeTransform toggle if meshes transforms should be baked or not. The transforms of meshes that have a parent, children or instances, that share their geometry, or that are mirrored and have no index buffer are only applied to the exported vertices.
      * @param supportInstancedMeshes toggle to export instanced Meshes. Enabling support for instanced meshes will override doNoBakeTransform as true
      * @param exportIndividualMeshes toggle to export each mesh as an independent mesh. By default, all the meshes are combined into one mesh. This property has no effect when exporting in binary format
      * @returns the STL as UTF8 string
@@ -108,7 +109,9 @@ export class STLExport {
                 !mesh.hasInstances &&
                 !mesh.hasThinInstances &&
                 !mesh.parent &&
-                mesh.getChildren().length === 0
+                mesh.getChildren().length === 0 &&
+                // The baking of a mirrored transform reverses the facets in the index buffer
+                !(mesh.isUnIndexed && mesh.computeWorldMatrix(true).determinant() < 0)
             );
         };
 
@@ -134,10 +137,38 @@ export class STLExport {
             }
         };
 
+        // The indices of the triangles that a sub mesh draws without an index buffer
+        const getUnIndexedTriangles = function (subMesh: SubMesh): number[] {
+            const start = subMesh.verticesStart;
+            const end = start + subMesh.verticesCount - 2;
+            const triangles: number[] = [];
+            switch (subMesh.getRenderingMesh().overrideRenderingFillMode ?? subMesh.getMaterial()?.fillMode ?? Material.TriangleFillMode) {
+                case Material.TriangleFillMode:
+                case Material.WireFrameFillMode:
+                case Material.PointFillMode:
+                    for (let i = start; i < end; i += 3) {
+                        triangles.push(i, i + 1, i + 2);
+                    }
+                    break;
+                case Material.TriangleStripDrawMode:
+                    for (let i = start; i < end; i++) {
+                        // Every other triangle of a strip has the opposite winding
+                        const isOdd = (i - start) % 2;
+                        triangles.push(i + isOdd, i + 1 - isOdd, i + 2);
+                    }
+                    break;
+                case Material.TriangleFanDrawMode:
+                    for (let i = start; i < end; i++) {
+                        triangles.push(start, i + 1, i + 2);
+                    }
+                    break;
+            }
+            return triangles;
+        };
+
         const getIndices = function (mesh: InstancedMesh | Mesh): IndicesArray {
             const sourceMesh = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh;
-            // Without an index buffer each three vertices are a facet
-            return sourceMesh.isUnIndexed ? Array.from({ length: mesh.getTotalVertices() }, (_, i) => i) : mesh.getIndices() || [];
+            return sourceMesh.isUnIndexed ? (sourceMesh.subMeshes ?? []).flatMap(getUnIndexedTriangles) : mesh.getIndices() || [];
         };
 
         const isWindingReversed = function (sourceMesh: Mesh, material: Nullable<Material>) {
@@ -153,10 +184,13 @@ export class STLExport {
             // getVerticesData applies the world matrix without flipping the faces, unlike the baking
             const isMirrored = useWorldMatrix && mesh.getWorldMatrix().determinant() < 0;
             const reversedFacets: boolean[] = new Array(Math.ceil(facetCount)).fill(isWindingReversed(sourceMesh, null) !== isMirrored);
+            let unIndexedStart = 0;
             for (const subMesh of sourceMesh.subMeshes ?? []) {
                 const isReversed = isWindingReversed(sourceMesh, subMesh.getMaterial()) !== isMirrored;
-                const [start, count] = sourceMesh.isUnIndexed ? [subMesh.verticesStart, subMesh.verticesCount] : [subMesh.indexStart, subMesh.indexCount];
-                reversedFacets.fill(isReversed, start / 3, (start + count) / 3);
+                const start = sourceMesh.isUnIndexed ? unIndexedStart : subMesh.indexStart;
+                const end = start + (sourceMesh.isUnIndexed ? getUnIndexedTriangles(subMesh).length : subMesh.indexCount);
+                reversedFacets.fill(isReversed, start / 3, end / 3);
+                unIndexedStart = end;
             }
             return reversedFacets;
         };
