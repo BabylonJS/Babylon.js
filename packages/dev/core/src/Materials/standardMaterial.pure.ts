@@ -63,6 +63,8 @@ import {
     PrepareUniformLayoutForIBL,
     AreLightsTexturesReady,
     AreLightsReady,
+    IsTwoChannelTexture,
+    _EffectDecodesNormalTextures,
 } from "./materialHelper.functions";
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { _ShaderImportLoader } from "../Misc/shaderImportLoader";
@@ -93,6 +95,7 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
     public SPECULARDIRECTUV = 0;
     public BUMP = false;
     public BUMPDIRECTUV = 0;
+    public BUMP_TWOCHANNEL = false;
     public PARALLAX = false;
     public PARALLAX_RHS = false;
     public PARALLAXOCCLUSION = false;
@@ -941,6 +944,8 @@ export class StandardMaterial extends StandardMaterialBase {
                         return false;
                     } else {
                         PrepareDefinesForMergedUV(this._bumpTexture, defines, "BUMP");
+                        // A two-channel normal map stores X and Y: the shader rebuilds Z. An object space normal has no sign to rebuild Z from.
+                        defines.BUMP_TWOCHANNEL = !this._useObjectSpaceNormalMap && IsTwoChannelTexture(this._bumpTexture);
 
                         defines.PARALLAX = this._useParallax;
                         defines.PARALLAX_RHS = scene.useRightHandedSystem;
@@ -950,6 +955,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     defines.OBJECTSPACE_NORMALMAP = this._useObjectSpaceNormalMap;
                 } else {
                     defines.BUMP = false;
+                    defines.BUMP_TWOCHANNEL = false;
                     defines.PARALLAX = false;
                     defines.PARALLAX_RHS = false;
                     defines.PARALLAXOCCLUSION = false;
@@ -979,6 +985,7 @@ export class StandardMaterial extends StandardMaterialBase {
                 defines.EMISSIVE = false;
                 defines.LIGHTMAP = false;
                 defines.BUMP = false;
+                defines.BUMP_TWOCHANNEL = false;
                 defines.REFRACTION = false;
             }
 
@@ -1367,8 +1374,13 @@ export class StandardMaterial extends StandardMaterialBase {
             if (effect) {
                 this._notifyEffectCreated(effect, subMesh);
 
-                // Use previous effect while new one is compiling
-                if (this.allowShaderHotSwapping && previousEffect && !effect.isReady()) {
+                // Use previous effect while new one is compiling, unless it would decode the normal texture bound the wrong way
+                if (
+                    this.allowShaderHotSwapping &&
+                    previousEffect &&
+                    !effect.isReady() &&
+                    _EffectDecodesNormalTextures(previousEffect, [["BUMP", "BUMP_TWOCHANNEL", this._bumpTexture]])
+                ) {
                     // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
                     drawWrapper._holdEffect(effect);
                     defines.markAsUnprocessed();

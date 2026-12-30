@@ -32,6 +32,7 @@ import {
     PushAttributesForInstances,
     PrepareDefinesForIBL,
     PrepareUniformsAndSamplersForIBL,
+    IsTwoChannelTexture,
 } from "../Materials/materialHelper.functions";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type OpenPBRMaterial } from "../Materials/PBR/openpbrMaterial.pure";
@@ -948,6 +949,11 @@ export class GeometryBufferRenderer {
                 const texture = material.bumpTexture || material.normalTexture || material.geometryNormalTexture;
                 defines.push("#define BUMP");
                 defines.push(`#define BUMP_UV${texture.coordinatesIndex + 1}`);
+                // A two-channel normal map stores X and Y: the shader rebuilds Z, as the material does. An object space normal has no
+                // sign to rebuild Z from.
+                if (IsTwoChannelTexture(texture) && !material.useObjectSpaceNormalMap) {
+                    defines.push("#define BUMP_TWOCHANNEL");
+                }
                 needUv = true;
             }
 

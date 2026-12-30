@@ -47,6 +47,8 @@ import {
     GetMultiviewEyeLayers,
     EffectHasDefine,
     EyeLayersNeedHighPrecision,
+    IsTwoChannelTexture,
+    _EffectDecodesNormalTextures,
     PrepareDefinesForOIT,
     PrepareDefinesForPrePass,
     PrepareUniformsAndSamplersList,
@@ -437,6 +439,8 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public NORMAL = false;
     public TANGENT = false;
     public OBJECTSPACE_NORMALMAP = false;
+    public GEOMETRY_NORMAL_TWOCHANNEL = false;
+    public GEOMETRY_COAT_NORMAL_TWOCHANNEL = false;
     public PARALLAX = false;
     public PARALLAX_RHS = false;
     public PARALLAXOCCLUSION = false;
@@ -3241,6 +3245,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         }
                     }
                 }
+                // The normal textures are blocking, as PBRMaterial's bump texture: the defines read their format, known once loaded.
+                for (const normalTexture of [this._geometryNormalTexture.value, this._geometryCoatNormalTexture.value]) {
+                    if (normalTexture && !normalTexture.isReady() && !normalTexture.loadingError) {
+                        return false;
+                    }
+                }
 
                 const radianceTexture = this._getRadianceTexture();
                 if (radianceTexture && MaterialFlags.ReflectionTextureEnabled) {
@@ -3324,14 +3334,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             this._notifyEffectCreated(effect, subMesh);
 
             // Use previous effect while new one is compiling, unless its light slots, its BRDF lookup table or its emission coat
-            // textures would no longer all be bound
+            // textures would no longer all be bound, or it would decode a normal texture bound the wrong way
             if (
                 this.allowShaderHotSwapping &&
                 previousEffect &&
                 !effect.isReady() &&
                 this._bindsLightSlotsOf(scene, mesh, previousEffect) &&
                 this._bindsLookupTableOf(previousEffect) &&
-                this._bindsEmissionCoatTexturesOf(scene, previousEffect)
+                this._bindsEmissionCoatTexturesOf(scene, previousEffect) &&
+                _EffectDecodesNormalTextures(previousEffect, [
+                    ["GEOMETRY_NORMAL", "GEOMETRY_NORMAL_TWOCHANNEL", this._geometryNormalTexture.value],
+                    ["GEOMETRY_COAT_NORMAL", "GEOMETRY_COAT_NORMAL_TWOCHANNEL", this._geometryCoatNormalTexture.value],
+                ])
             ) {
                 // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
                 drawWrapper._holdEffect(effect);
@@ -4267,12 +4281,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         defines.PARALLAX = false;
                     }
                     defines.OBJECTSPACE_NORMALMAP = this._useObjectSpaceNormalMap;
+                    // A two-channel normal map stores X and Y: the shader rebuilds Z. An object space normal has no sign to rebuild Z from.
+                    defines.GEOMETRY_NORMAL_TWOCHANNEL = !this._useObjectSpaceNormalMap && IsTwoChannelTexture(this.geometryNormalTexture);
                 } else {
                     defines.PARALLAX = false;
                     defines.PARALLAX_RHS = false;
                     defines.PARALLAXOCCLUSION = false;
                     defines.OBJECTSPACE_NORMALMAP = false;
+                    defines.GEOMETRY_NORMAL_TWOCHANNEL = false;
                 }
+                // The coat normal is in tangent space whatever the geometry normal's space.
+                defines.GEOMETRY_COAT_NORMAL_TWOCHANNEL = IsTwoChannelTexture(this.geometryCoatNormalTexture);
 
                 if (this.hasTransparency) {
                     defines.REFRACTED_BACKGROUND = this._refractsBackground();

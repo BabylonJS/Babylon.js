@@ -71,6 +71,8 @@ import {
     AreLightsTexturesReady,
     AreLightsReady,
     EffectHasDefine,
+    IsTwoChannelTexture,
+    _EffectDecodesNormalTextures,
     _GetEffectLightSlots,
     _AreLightsReadyForEffect,
 } from "../materialHelper.functions";
@@ -163,6 +165,7 @@ export class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialD
     public TANGENT = false;
     public BUMP = false;
     public BUMPDIRECTUV = 0;
+    public BUMP_TWOCHANNEL = false;
     public OBJECTSPACE_NORMALMAP = false;
     public PARALLAX = false;
     public PARALLAX_RHS = false;
@@ -1359,8 +1362,18 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         if (effect) {
             this._notifyEffectCreated(effect, subMesh);
 
-            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound
-            if (this.allowShaderHotSwapping && previousEffect && !effect.isReady() && this._bindsLightSlotsOf(scene, mesh, previousEffect)) {
+            // Use previous effect while new one is compiling, unless its light slots would no longer all be bound, or it would
+            // decode a normal texture bound the wrong way
+            if (
+                this.allowShaderHotSwapping &&
+                previousEffect &&
+                !effect.isReady() &&
+                this._bindsLightSlotsOf(scene, mesh, previousEffect) &&
+                _EffectDecodesNormalTextures(previousEffect, [
+                    ["BUMP", "BUMP_TWOCHANNEL", this._bumpTexture],
+                    ["CLEARCOAT_BUMP", "CLEARCOAT_BUMP_TWOCHANNEL", this.clearCoat.bumpTexture],
+                ])
+            ) {
                 // the draw wrapper holds the variant compiling, requested again from the engine cache until it is ready
                 drawWrapper._holdEffect(effect);
                 defines.markAsUnprocessed();
@@ -1884,8 +1897,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                     }
 
                     defines.OBJECTSPACE_NORMALMAP = this._useObjectSpaceNormalMap;
+                    // A two-channel normal map stores X and Y: the shader rebuilds Z. An object space normal has no sign to rebuild Z from.
+                    defines.BUMP_TWOCHANNEL = !this._useObjectSpaceNormalMap && IsTwoChannelTexture(this._bumpTexture);
                 } else {
                     defines.BUMP = false;
+                    defines.BUMP_TWOCHANNEL = false;
                     defines.PARALLAX = false;
                     defines.PARALLAX_RHS = false;
                     defines.PARALLAXOCCLUSION = false;

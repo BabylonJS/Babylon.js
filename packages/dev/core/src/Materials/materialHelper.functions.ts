@@ -417,6 +417,30 @@ export function BindIBLSamplers(
 }
 
 /**
+ * Tells whether a texture stores only red and green channels in [0, 1]: a normal map in it holds the X and Y of its normals,
+ * and the shader rebuilds Z, which would read 0. These are RG (8 bit, half and full float, 16 bit normalized) and BC5 (RGTC2).
+ * The signed formats are left out: they store [-1, 1], which normal maps are not decoded from. So are the integer formats,
+ * which materials can't sample as floats.
+ * @param texture the texture to check
+ * @returns true if the texture has the red and green channels only, unsigned and normalized or float
+ */
+export function IsTwoChannelTexture(texture: Nullable<BaseTexture>): boolean {
+    const internalTexture = texture?.getInternalTexture();
+    if (!internalTexture) {
+        return false;
+    }
+    switch (internalTexture.format) {
+        case Constants.TEXTUREFORMAT_RG:
+            // with bytes, it is RG8_SNORM
+            return internalTexture.type !== Constants.TEXTURETYPE_BYTE;
+        case Constants.TEXTUREFORMAT_RG16_UNORM:
+        case Constants.TEXTUREFORMAT_COMPRESSED_RED_GREEN_RGTC2:
+            return true;
+    }
+    return false;
+}
+
+/**
  * Helps preparing the defines values about the UVs in used in the effect.
  * UVs are shared as much as we can across channels in the shaders.
  * @param texture The texture we are preparing the UVs for
@@ -1753,6 +1777,25 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
         cache.set(effect, hasDefine);
     }
     return hasDefine;
+}
+
+/**
+ * @internal
+ * Tells whether an effect decodes the normal textures a material binds as their formats need: an effect that samples a normal
+ * texture must rebuild its Z if, and only if, the texture is two-channel. While shader hot swapping keeps the previous effect of a
+ * material drawing, the material binds its new textures to it, so it keeps that effect only if this holds.
+ * @param effect the effect
+ * @param normalTextures for each normal texture, the define under which the effect samples it, the define under which it rebuilds
+ * its Z, and the texture the material binds
+ * @returns whether the effect decodes each normal texture it samples as its format needs
+ */
+export function _EffectDecodesNormalTextures(effect: Effect, normalTextures: [string, string, Nullable<BaseTexture>][]): boolean {
+    for (const [sampleDefine, twoChannelDefine, texture] of normalTextures) {
+        if (EffectHasDefine(effect, sampleDefine) && EffectHasDefine(effect, twoChannelDefine) !== IsTwoChannelTexture(texture)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // For each effect, its light slots and the defines they were read from: a shader fallback changes the defines of an effect

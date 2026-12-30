@@ -55,7 +55,11 @@ var uvOffset: vec2f =  vec2f(0.0, 0.0);
 #endif
 
 #ifdef GEOMETRY_COAT_NORMAL
-	coatNormalW = perturbNormal(TBN, TEXRD(geometryCoatNormalSampler, geometryCoatNormalSamplerSampler, fragmentInputs.vGeometryCoatNormalUV + uvOffset).xyz, uniforms.vGeometryCoatNormalInfos.y);
+	#ifdef GEOMETRY_COAT_NORMAL_TWOCHANNEL
+		coatNormalW = perturbNormalBase(TBN, decodeTwoChannelNormal(TEXRD(geometryCoatNormalSampler, geometryCoatNormalSamplerSampler, fragmentInputs.vGeometryCoatNormalUV + uvOffset).xy), uniforms.vGeometryCoatNormalInfos.y);
+	#else
+		coatNormalW = perturbNormal(TBN, TEXRD(geometryCoatNormalSampler, geometryCoatNormalSamplerSampler, fragmentInputs.vGeometryCoatNormalUV + uvOffset).xyz, uniforms.vGeometryCoatNormalInfos.y);
+	#endif
 #endif
 
 #ifdef EMISSION_COAT_NORMAL
@@ -79,9 +83,17 @@ var uvOffset: vec2f =  vec2f(0.0, 0.0);
 		normalW = normalize(TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV).xyz  * 2.0 - 1.0);
 		normalW = normalize(mat3x3f(uniforms.normalMatrix[0].xyz, uniforms.normalMatrix[1].xyz, uniforms.normalMatrix[2].xyz) * normalW);
 	#elif !defined(DETAIL)
-		normalW = perturbNormal(TBN, TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV + uvOffset).xyz, uniforms.vGeometryNormalInfos.y);
+		#ifdef GEOMETRY_NORMAL_TWOCHANNEL
+			normalW = perturbNormalBase(TBN, decodeTwoChannelNormal(TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV + uvOffset).xy), uniforms.vGeometryNormalInfos.y);
+		#else
+			normalW = perturbNormal(TBN, TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV + uvOffset).xyz, uniforms.vGeometryNormalInfos.y);
+		#endif
     #else
-        var sampledNormal: vec3f = TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV + uvOffset).xyz * 2.0 - 1.0;
+        #ifdef GEOMETRY_NORMAL_TWOCHANNEL
+            var sampledNormal: vec3f = decodeTwoChannelNormal(TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV + uvOffset).xy);
+        #else
+            var sampledNormal: vec3f = TEXRD(geometryNormalSampler, geometryNormalSamplerSampler, fragmentInputs.vGeometryNormalUV + uvOffset).xyz * 2.0 - 1.0;
+        #endif
         // Reference for normal blending: https://blog.selfshadow.com/publications/blending-in-detail/
         #if DETAIL_NORMALBLENDMETHOD == 0 // whiteout
             detailNormal = vec3f(detailNormal.xy * uniforms.vDetailInfos.z, detailNormal.z);
