@@ -375,6 +375,18 @@ export class IblCdfGenerator {
         this._dominantDirectionPT.refreshRate = 0;
         this._dominantDirectionPT.defines = "#define NUM_SAMPLES 32u\n";
 
+        // These textures are drawn only once and read from each other, but their shaders can get ready in any order: draw each one only
+        // after the one before it
+        const textures = [this._cdfyPT, this._cdfxPT, this._scaledLuminancePT, this._icdfPT, this._dominantDirectionPT];
+        for (let i = 1; i < textures.length; i++) {
+            const texture = textures[i];
+            texture.isReady(); // compile all the shaders at the same time, a disabled texture does not do that
+            texture.isEnabled = false;
+            textures[i - 1].onGeneratedObservable.addOnce(() => {
+                texture.isEnabled = true;
+            });
+        }
+
         this.onTextureChangedObservable.notifyObservers();
     }
 
