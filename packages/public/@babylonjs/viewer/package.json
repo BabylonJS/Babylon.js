@@ -78,7 +78,7 @@
         "@webgpu/types": "^0.1.74",
         "rollup": "^4.70.0",
         "rollup-plugin-dts": "^6.5.1",
-        "rollup-plugin-minify-template-literals": "^1.1.7",
+        "rollup-plugin-minify-template-literals": "^2.2.0",
         "sonda": "^0.14.0",
         "vite": "8.4.1"
     },
