@@ -1,6 +1,7 @@
 import { NullEngine } from "core/Engines";
-import { Mesh, MeshBuilder, SubMesh } from "core/Meshes";
+import { Mesh, MeshBuilder, SubMesh, VertexData } from "core/Meshes";
 import { MultiMaterial, StandardMaterial } from "core/Materials";
+import { Vector3 } from "core/Maths";
 import { Scene } from "core/scene";
 
 describe("Mesh.MergeMeshes", () => {
@@ -129,5 +130,70 @@ describe("Mesh.MergeMeshes", () => {
         expect(merged!.subMeshes.length).toBe(3);
         const multiMat = merged!.material as MultiMaterial;
         expect(multiMat.subMaterials.length).toBe(3);
+    });
+
+    it("should not change the indices of the clones of the first mesh", () => {
+        const trunk = MeshBuilder.CreateCylinder("trunk", {}, scene);
+        const leaves = MeshBuilder.CreateSphere("leaves", { segments: 4 }, scene);
+        const trunkIndices = Array.from(trunk.getIndices()!);
+        const treeIndicesCount = trunk.getTotalIndices() + leaves.getTotalIndices();
+
+        for (let i = 0; i < 3; i++) {
+            const tree = Mesh.MergeMeshes([trunk.clone("trunkOfTree"), leaves.clone("leavesOfTree")], true)!;
+            expect(tree.getTotalIndices()).toBe(treeIndicesCount);
+        }
+
+        expect(trunk.getIndices()).toEqual(trunkIndices);
+    });
+
+    it("should not change the indices of the other meshes made from the same vertex data", () => {
+        const vertexData = VertexData.CreateBox({ size: 1 });
+        const indices = Array.from(vertexData.indices!);
+        const boxes = [new Mesh("box0", scene), new Mesh("box1", scene)];
+        for (const box of boxes) {
+            vertexData.applyToMesh(box);
+        }
+
+        Mesh.MergeMeshes([boxes[0], MeshBuilder.CreateSphere("sphere", {}, scene)], true);
+
+        expect(boxes[1].getIndices()).toEqual(indices);
+        expect(vertexData.indices).toEqual(indices);
+    });
+
+    it.each([
+        { indicesType: "an array", count: 1 },
+        { indicesType: "a typed array", count: 1 },
+        { indicesType: "an array", count: 2 },
+        { indicesType: "a typed array", count: 2 },
+    ])("should keep $count mirrored mesh(es) with $indicesType of indices facing outwards", ({ indicesType, count }) => {
+        const getVolume = (mesh: Mesh) => {
+            const positions = mesh.getVerticesData("position")!;
+            const indices = mesh.getIndices()!;
+            let volume = 0;
+            for (let i = 0; i < indices.length; i += 3) {
+                const [a, b, c] = [0, 1, 2].map((corner) => Vector3.FromArray(positions, indices[i + corner] * 3));
+                volume += Vector3.Dot(a, Vector3.Cross(b, c)) / 6;
+            }
+            return volume;
+        };
+
+        const box = MeshBuilder.CreateBox("box", { size: 1 }, scene);
+        if (indicesType === "a typed array") {
+            box.setIndices(new Uint16Array(box.getIndices()!));
+        }
+        const boxIndices = Array.from(box.getIndices()!);
+        const boxVolume = getVolume(box);
+
+        const mirroredBoxes: Mesh[] = [];
+        for (let i = 0; i < count; i++) {
+            const mirroredBox = box.clone(`mirroredBox${i}`);
+            mirroredBox.scaling.x = -1;
+            mirroredBox.position.x = i * 2;
+            mirroredBoxes.push(mirroredBox);
+        }
+        const merged = Mesh.MergeMeshes(mirroredBoxes, true)!;
+
+        expect(getVolume(merged)).toBeCloseTo(boxVolume * count);
+        expect(Array.from(box.getIndices()!)).toEqual(boxIndices);
     });
 });

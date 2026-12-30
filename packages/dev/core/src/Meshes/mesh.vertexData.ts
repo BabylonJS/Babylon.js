@@ -1010,7 +1010,10 @@ export class VertexData implements IVertexDataLike {
 
         // Merge geometries
         const totalIndices = others.reduce((indexSum, vertexData) => indexSum + (vertexData.indices?.length ?? 0), root.indices?.length ?? 0);
-        const sliceIndices = forceCloneIndices || others.some((vertexData) => vertexData.indices === root.indices);
+        const flipRootFaces = !!transform && transform.determinant() < 0;
+        // The indices of the root must not be modified: other meshes can use the same array, like the clones of the first mesh of MergeMeshes.
+        // The code below makes a copy of a typed array to append indices to it, but not of an array.
+        const sliceIndices = forceCloneIndices || flipRootFaces || Array.isArray(root.indices);
         let indices = sliceIndices ? root.indices?.slice() : root.indices;
         if (totalIndices > 0) {
             let indicesOffset = indices?.length ?? 0;
@@ -1027,10 +1030,10 @@ export class VertexData implements IVertexDataLike {
                     temp.set(indices);
                     indices = temp;
                 }
+            }
 
-                if (transform && transform.determinant() < 0) {
-                    VertexData._FlipFaces(indices, 0, indicesOffset);
-                }
+            if (flipRootFaces) {
+                VertexData._FlipFaces(indices, 0, indicesOffset);
             }
 
             let positionsOffset = root.positions ? root.positions.length / 3 : 0;
