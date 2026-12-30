@@ -347,11 +347,11 @@ export function IsChildCollapsible(babylonNode: ShadowLight | TargetCamera | Are
 /**
  * Converts an IndicesArray into either a Uint32Array or Uint16Array.
  * If the `start` and `count` parameters specify a subset of the array, a new view is created.
- * If the input is a number[], the data is copied into a new buffer.
+ * If the input is a number[] or another type of typed array, such as the Uint8Array of a loaded glTF with 8-bit indices, the data is copied into a new buffer.
  * @param indices input array to be converted
  * @param start starting index
  * @param count number of indices
- * @param is32Bits whether the output should be Uint32Array (true) or Uint16Array (false) when indices is an `Array`
+ * @param is32Bits whether the output should be Uint32Array (true) or Uint16Array (false) when the data is copied
  * @returns a Uint32Array or Uint16Array
  * @internal
  */
@@ -366,11 +366,11 @@ export function IndicesArrayToTypedSubarray(indices: IndicesArray, start: number
         return new Uint32Array(processedIndices.buffer, processedIndices.byteOffset, processedIndices.length);
     }
 
-    if (Array.isArray(processedIndices)) {
-        return is32Bits ? new Uint32Array(processedIndices) : new Uint16Array(processedIndices);
+    if (processedIndices instanceof Uint16Array || processedIndices instanceof Uint32Array) {
+        return processedIndices;
     }
 
-    return processedIndices;
+    return is32Bits ? new Uint32Array(processedIndices) : new Uint16Array(processedIndices);
 }
 
 export function DataArrayToUint8Array(data: DataArray): Uint8Array {
