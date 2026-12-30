@@ -164,8 +164,8 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 material._useAlphaFromBaseColorTexture = true;
                 return texture;
             };
-            // OpenPBR reads geometry opacity from the red channel. The alpha channel holds the opposite cutout, so a pass
-            // that read the alpha channel instead would keep the other half.
+            // OpenPBR reads geometry opacity from the red channel, or the alpha channel with useGeometryOpacityFromTextureAlpha.
+            // The two channels hold opposite cutouts, so a pass that read the other channel would keep the other half.
             const fromGeometryOpacity = (material: OpenPBRMaterial, scene: Scene): RawTexture => {
                 const texture = rawTexture(scene, [255, 0, 0, 0, 0, 0, 0, 255]);
                 material.baseColor = new B.Color3(1, 0, 0);
@@ -350,6 +350,44 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                     opaqueSide: -1,
                     configure: (material, scene) => {
                         fromGeometryOpacity(material, scene);
+                        alphaTested(material);
+                    },
+                    configureShadows: (generator) => {
+                        generator.useOpacityTextureForTransparentShadow = true;
+                    },
+                },
+                {
+                    name: "geometry opacity texture, read from its alpha channel",
+                    alphaTested: true,
+                    // The alpha channel keeps the right half.
+                    opaqueSide: 1,
+                    configure: (material, scene) => {
+                        fromGeometryOpacity(material, scene);
+                        material.useGeometryOpacityFromTextureAlpha = true;
+                        alphaTested(material);
+                    },
+                },
+                {
+                    name: "geometry opacity texture, read from its alpha channel at a level of 0.5",
+                    alphaTested: true,
+                    opaqueSide: 1,
+                    configure: (material, scene) => {
+                        // The red channel holds the opposite halves, so a pass that read it would keep the left half.
+                        const texture = rawTexture(scene, [halfTexels[0], 0, 0, halfTexels[1], halfTexels[1], 0, 0, halfTexels[0]]);
+                        texture.level = 0.5;
+                        material.baseColor = new B.Color3(1, 0, 0);
+                        material.geometryOpacityTexture = texture;
+                        material.useGeometryOpacityFromTextureAlpha = true;
+                        alphaTested(material, halfCutOff);
+                    },
+                },
+                {
+                    name: "geometry opacity texture, read from its alpha channel, with the shadow generator using opacity textures",
+                    alphaTested: true,
+                    opaqueSide: 1,
+                    configure: (material, scene) => {
+                        fromGeometryOpacity(material, scene);
+                        material.useGeometryOpacityFromTextureAlpha = true;
                         alphaTested(material);
                     },
                     configureShadows: (generator) => {

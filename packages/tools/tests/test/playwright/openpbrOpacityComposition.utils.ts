@@ -152,4 +152,86 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
             await page.evaluate(evaluateDisposeEngine);
         }
     });
+
+    test(`OpenPBR reads the geometry opacity from the channel it is told to (${engineName})`, async ({ page }) => {
+        await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+        await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
+        await page.waitForSelector("#babylon-canvas");
+        await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        await page.evaluate(evaluateInitEngine, { engineName });
+
+        try {
+            const alphas = await page.evaluate(async () => {
+                const BABYLON = window.BABYLON;
+                const scene = new BABYLON.Scene(window.engine!);
+                scene.clearColor = new BABYLON.Color4(0, 0, 0, 0);
+                const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
+                camera.setTarget(BABYLON.Vector3.Zero());
+                const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+
+                const size = 16;
+                const target = new BABYLON.RenderTargetTexture("target", size, scene);
+                target.activeCamera = camera;
+                target.renderList = [plane];
+
+                // Textures whose red and alpha channels differ: one half in red, one half in alpha.
+                const texture = (texel: number[]) => {
+                    const result = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array(texel), 1, 1, scene);
+                    result.hasAlpha = true;
+                    return result;
+                };
+                const halfRed = texture([128, 255, 255, 255]);
+                const halfAlpha = texture([255, 255, 255, 128]);
+
+                const material = new BABYLON.OpenPBRMaterial("material", scene);
+                // Render with the shader the current inputs require, not the previous one while it compiles.
+                material.allowShaderHotSwapping = false;
+                material.transparencyMode = BABYLON.Material.MATERIAL_ALPHABLEND;
+                plane.material = material;
+
+                // Each render is a new frame, so the material checks its defines again: the same material is rendered
+                // again after each change, so a change that did not mark it dirty would keep the previous result.
+                const renderAlpha = async (options: { opacityTexture: InstanceType<typeof BABYLON.RawTexture>; fromAlpha: boolean; baseColorAlpha?: boolean }) => {
+                    material.geometryOpacityTexture = options.opacityTexture;
+                    material.useGeometryOpacityFromTextureAlpha = options.fromAlpha;
+                    material.baseColorTexture = options.baseColorAlpha ? halfAlpha : null;
+                    material.useAlphaFromBaseColorTexture = !!options.baseColorAlpha;
+                    scene.incrementRenderId();
+                    const deadline = performance.now() + 10000;
+                    while (!target.isReadyForRendering()) {
+                        if (performance.now() > deadline) {
+                            throw new Error(`Not ready after 10 s: ${JSON.stringify(options)}`);
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 16));
+                    }
+                    target.render();
+                    const pixel = new Uint8Array(4);
+                    await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
+                    return pixel[3];
+                };
+
+                return {
+                    halfRedFromRed: await renderAlpha({ opacityTexture: halfRed, fromAlpha: false }),
+                    halfRedFromAlpha: await renderAlpha({ opacityTexture: halfRed, fromAlpha: true }),
+                    halfAlphaFromAlpha: await renderAlpha({ opacityTexture: halfAlpha, fromAlpha: true }),
+                    halfAlphaFromRed: await renderAlpha({ opacityTexture: halfAlpha, fromAlpha: false }),
+                    halfRedFromRedAgain: await renderAlpha({ opacityTexture: halfRed, fromAlpha: false }),
+                    halfAlphaFromAlphaWithBaseColorAlpha: await renderAlpha({ opacityTexture: halfAlpha, fromAlpha: true, baseColorAlpha: true }),
+                };
+            });
+
+            const message = JSON.stringify(alphas);
+            const expectAlpha = (actual: number, expected: number) => expect(Math.abs(actual - expected), message).toBeLessThanOrEqual(2);
+            expectAlpha(alphas.halfRedFromRed, 128);
+            expectAlpha(alphas.halfRedFromAlpha, 255);
+            expectAlpha(alphas.halfAlphaFromAlpha, 128);
+            expectAlpha(alphas.halfAlphaFromRed, 255);
+            expectAlpha(alphas.halfRedFromRedAgain, 128);
+            // The base color alpha multiplies the geometry opacity read from the alpha channel.
+            expectAlpha(alphas.halfAlphaFromAlphaWithBaseColorAlpha, 64);
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
 }

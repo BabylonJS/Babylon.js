@@ -1,5 +1,6 @@
 import { test, expect, type ConsoleMessage, Page } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateCreateScene, evaluateInitEngine, getGlobalConfig, logPageErrors } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "../../../../tools/tests/test/playwright/publishedBuild.utils";
 
 // The page (empty.html) exposes the full Babylon bundle, including the glTF serializer (GLTF2Export).
 declare const BABYLON: typeof import("core/index") & typeof import("serializers/index") & typeof import("loaders/index");
@@ -452,6 +453,89 @@ test.describe("Merged texture sampling", () => {
     // Two materials share base color, opacity, metalness and roughness images, but the second scales its base color
     // and metalness. Each merge then has inputs with different transforms, so it bakes them, and the second material
     // must not reuse the first material's merged (untransformed) textures.
+    test("the merged base color alpha holds the channel of the opacity texture that each material reads, times the base color alpha it blends with", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const uniform = (texel: number[]) => {
+                const texture = new BABYLON.RawTexture(
+                    new Uint8Array(4 * 4 * 4).map((_, i) => texel[i % 4]),
+                    4,
+                    4,
+                    BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                    scene,
+                    false,
+                    false,
+                    BABYLON.Texture.NEAREST_SAMPLINGMODE
+                );
+                texture.hasAlpha = true;
+                return texture;
+            };
+            // One opacity texture, whose red and alpha channels differ, and one base color texture with an alpha of one
+            // half, shared by every material. Materials that merge the same textures differ only in the channel, or in
+            // whether the base color alpha multiplies the opacity.
+            const opacity = uniform([64, 255, 255, 192]);
+            const baseColor = uniform([255, 255, 255, 128]);
+            const configurations = {
+                red: { fromAlpha: false },
+                alpha: { fromAlpha: true },
+                alphaBaseColorAlphaUnused: { fromAlpha: true, baseColor: true },
+                alphaTimesBaseColorAlpha: { fromAlpha: true, baseColor: true, baseColorAlpha: true },
+                redTimesBaseColorAlpha: { fromAlpha: false, baseColor: true, baseColorAlpha: true },
+                // An alpha test reads the opacity alone, so the base color alpha stays out of a masked export.
+                alphaMaskedWithBaseColorAlpha: { fromAlpha: true, baseColor: true, baseColorAlpha: true, masked: true },
+            };
+            for (const [name, options] of Object.entries(configurations) as [string, { fromAlpha: boolean; baseColor?: boolean; baseColorAlpha?: boolean; masked?: boolean }][]) {
+                const mat = new BABYLON.OpenPBRMaterial(name, scene);
+                mat.geometryOpacityTexture = opacity;
+                mat.useGeometryOpacityFromTextureAlpha = options.fromAlpha;
+                mat.baseColorTexture = options.baseColor ? baseColor : null;
+                mat.useAlphaFromBaseColorTexture = !!options.baseColorAlpha;
+                if (options.masked) {
+                    mat.transparencyMode = BABYLON.Material.MATERIAL_ALPHATEST;
+                }
+                const box = BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene);
+                box.material = mat;
+            }
+
+            const gltf = await BABYLON.GLTF2Export.GLTFAsync(scene, "channels");
+            const json = JSON.parse(gltf.files["channels.gltf"] as string);
+            const readAsync = async (name: string) => {
+                const material = json.materials.find((m: { name: string }) => m.name === name);
+                const info = material.pbrMetallicRoughness.baseColorTexture;
+                const uri = json.images[json.textures[info.index].source].uri as string;
+                const bitmap = await createImageBitmap(gltf.files[uri] as Blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+                const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+                const context = canvas.getContext("2d")!;
+                context.drawImage(bitmap, 0, 0);
+                return { index: info.index as number, alphaMode: material.alphaMode as string, alpha: context.getImageData(0, 0, 1, 1).data[3] };
+            };
+            const results: Record<string, { index: number; alphaMode: string; alpha: number }> = {};
+            for (const name of Object.keys(configurations)) {
+                results[name] = await readAsync(name);
+            }
+            return results;
+        });
+
+        const message = JSON.stringify(result);
+        const expected = {
+            red: ["BLEND", 64],
+            alpha: ["BLEND", 192],
+            alphaBaseColorAlphaUnused: ["BLEND", 192],
+            alphaTimesBaseColorAlpha: ["BLEND", 96],
+            redTimesBaseColorAlpha: ["BLEND", 32],
+            alphaMaskedWithBaseColorAlpha: ["MASK", 192],
+        } as const;
+        for (const [name, [alphaMode, alpha]] of Object.entries(expected)) {
+            const actual = result[name];
+            expect(actual.alphaMode, `${name}: ${message}`).toBe(alphaMode);
+            expect(Math.abs(actual.alpha - alpha), `${name}: ${message}`).toBeLessThanOrEqual(2);
+        }
+        // Not one merge reused for materials that differ only in the channel or the base color alpha.
+        expect(result.alpha.index, message).not.toBe(result.red.index);
+        expect(result.alphaTimesBaseColorAlpha.index, message).not.toBe(result.alphaBaseColorAlphaUnused.index);
+    });
+
     test("base color/opacity and metallic/roughness merges of shared images bake each material's transforms", async () => {
         const result = await page.evaluate(async () => {
             const scene = window.scene!;

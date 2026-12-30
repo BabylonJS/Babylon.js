@@ -428,6 +428,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public FUZZ_ROUGHNESS_FROM_TEXTURE_ALPHA = false;
     public SUBSURFACE_WEIGHT_FROM_TEXTURE_ALPHA = false;
     public GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL = false;
+    public GEOMETRY_OPACITY_FROM_TEXTURE_ALPHA = false;
     public EMISSION_COAT = false;
 
     public ENVIRONMENTBRDF = false;
@@ -1632,11 +1633,38 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public accessor environmentIntensity: number = 1.0;
 
     /**
-     * Specifies that the specular weight is stored in the alpha channel of the specular weight texture.
+     * Specifies that the specular weight is read from the alpha channel of the specular weight texture, as glTF's
+     * KHR_materials_specular stores it, rather than from its red channel. It applies to whichever texture is assigned.
      */
     @serialize()
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
     public accessor useSpecularWeightFromTextureAlpha = false;
+
+    /**
+     * Specifies that the coat roughness is read from the green channel of the coat roughness texture, as glTF's
+     * KHR_materials_clearcoat stores it, rather than from its red channel.
+     */
+    @serialize()
+    @expandToProperty("_markAllSubMeshesAsTexturesDirty")
+    public accessor useCoatRoughnessFromGreenChannel = false;
+
+    /**
+     * Specifies that the alpha channel of the base color texture multiplies the geometry opacity, as glTF's base color
+     * alpha does. It applies when the texture has alpha (see BaseTexture.hasAlpha) and the transparency mode isn't opaque.
+     * Next to a geometry opacity texture, the alpha test reads that texture, and the base color alpha only blends.
+     */
+    @serialize()
+    @expandToProperty("_markAllSubMeshesAsTexturesAndMiscDirty")
+    public accessor useAlphaFromBaseColorTexture = false;
+
+    /**
+     * Specifies that the geometry opacity is read from the alpha channel of the geometry opacity texture rather than from
+     * its red channel. The color pass, and the depth, shadow and geometry buffer passes that alpha test the material, all
+     * read that channel. The texture's getAlphaFromRGB is not used.
+     */
+    @serialize()
+    @expandToProperty("_markAllSubMeshesAsTexturesDirty")
+    public accessor useGeometryOpacityFromTextureAlpha = false;
 
     /**
      * Enforces alpha test in opaque or blend mode in order to improve the performances of some situations.
@@ -2040,6 +2068,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specifies whether the coat roughness is taken from the green channel of the coat texture.
      * This is for compatibility with glTF's KHR_materials_clearcoat and KHR_materials_coat extensions.
+     * It backs useCoatRoughnessFromGreenChannel. Setting it does not mark the material dirty.
      * @internal
      */
     public _useCoatRoughnessFromGreenChannel = false;
@@ -2082,6 +2111,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specifies that the alpha is coming from the base color texture's alpha channel.
      * This is for compatibility with glTF.
+     * It backs useAlphaFromBaseColorTexture. Setting it does not mark the material dirty.
      * @internal
      */
     public _useAlphaFromBaseColorTexture = false;
@@ -2124,23 +2154,26 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * The flags above that select which channels of their textures the inputs read, as the glTF loader sets them.
      * They are not serializable properties, so clone, serialize and Parse carry them over themselves. Flags that back
-     * a serializable property, such as _useAmbientOcclusionFromMetallicTextureRed, are left to it.
+     * a serializable property, such as _useCoatRoughnessFromGreenChannel, are left to it.
      */
     private static readonly _TextureChannelFlags = [
         "_useSpecularWeightFromAlpha",
         "_useSpecularWeightFromSpecularColorTexture",
         "_useSpecularRoughnessAnisotropyFromTangentTexture",
         "_useCoatRoughnessAnisotropyFromTangentTexture",
-        "_useCoatRoughnessFromGreenChannel",
         "_useGltfStyleAnisotropy",
         "_useFuzzRoughnessFromTextureAlpha",
         "_useSubsurfaceWeightFromTextureAlpha",
-        "_useAlphaFromBaseColorTexture",
         "_useRoughnessFromMetallicTextureGreen",
         "_useMetallicFromMetallicTextureBlue",
         "_useThinFilmThicknessFromTextureGreen",
         "_useGeometryThicknessFromGreenChannel",
     ] as const;
+
+    /**
+     * The flags that _TextureChannelFlags carried before they backed serializable properties, which Parse still reads.
+     */
+    private static readonly _FormerTextureChannelFlags = ["_useCoatRoughnessFromGreenChannel", "_useAlphaFromBaseColorTexture"] as const;
 
     /**
      * The rendering quality settings of the material, which clone, serialize and Parse copy through their fields rather
@@ -2691,26 +2724,48 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * Gets the texture whose alpha channel the color pass alpha tests: the base color texture when its alpha is used
-     * and there is no geometry opacity texture. With a geometry opacity texture, the color pass alpha tests the red
-     * channel of that texture instead, so this returns null.
+     * Gets the texture whose alpha channel the color pass alpha tests: the geometry opacity texture when
+     * useGeometryOpacityFromTextureAlpha is set, or else the base color texture when its alpha is used and there is no
+     * geometry opacity texture. When the color pass alpha tests the red channel of the geometry opacity texture instead,
+     * this returns null.
      * @returns the texture used for the alpha test, or null if the alpha test does not read the alpha channel of a texture
      */
     public override getAlphaTestTexture(): Nullable<BaseTexture> {
-        if (!this.getScene().texturesEnabled || this.geometryOpacityTexture) {
-            return null;
+        const opacityTexture = this._getOpacityTexture();
+        if (opacityTexture) {
+            return this.useGeometryOpacityFromTextureAlpha ? opacityTexture : null;
         }
 
-        return this._shouldUseAlphaFromBaseColorTexture() ? this.baseColorTexture : null;
+        return this.getScene().texturesEnabled && this._shouldUseAlphaFromBaseColorTexture() ? this.baseColorTexture : null;
     }
 
     /**
-     * Gets the geometry opacity texture: the color pass alpha tests its red channel.
-     * @returns the geometry opacity texture, or null if there is none or scene textures are disabled
+     * Gets the geometry opacity texture when the color pass alpha tests its red channel, as it does unless
+     * useGeometryOpacityFromTextureAlpha is set.
+     * @returns the geometry opacity texture, or null if there is none, its alpha channel is read, or scene textures are disabled
      * @internal
      */
     public override _getRedChannelAlphaTestTexture(): Nullable<BaseTexture> {
+        return this.useGeometryOpacityFromTextureAlpha ? null : this._getOpacityTexture();
+    }
+
+    /**
+     * Gets the geometry opacity texture, in whichever channel the material reads it.
+     * @returns the geometry opacity texture, or null if there is none or scene textures are disabled
+     * @internal
+     */
+    public override _getOpacityTexture(): Nullable<BaseTexture> {
         return this.getScene().texturesEnabled ? this.geometryOpacityTexture : null;
+    }
+
+    /**
+     * Gets the geometry opacity texture when useGeometryOpacityFromTextureAlpha is set, as the material then reads its
+     * alpha channel whatever its getAlphaFromRGB.
+     * @returns the geometry opacity texture, or null if there is none, its red channel is read, or scene textures are disabled
+     * @internal
+     */
+    public override _getAlphaChannelOpacityTexture(): Nullable<BaseTexture> {
+        return this.useGeometryOpacityFromTextureAlpha ? this._getOpacityTexture() : null;
     }
 
     /**
@@ -2740,8 +2795,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @internal
      */
     public override _getAlphaTestFactor(): number {
-        // The color pass alpha tests the geometry opacity times the red channel of the geometry opacity texture and that
-        // texture's level, or else times the base color alpha. Report the constants that a pass sampling the texture
+        // The color pass alpha tests the geometry opacity times the geometry opacity texture (in its red or alpha channel)
+        // and that texture's level, or else times the base color alpha. Report the constants that a pass sampling the texture
         // alone cannot read. Keep 1, the texture alone as before, when the alpha test debug view (88) skips the alpha
         // test, with a custom shader, or when texture repetition moves the color pass's sample away from the plain UV
         // that the depth passes sample, following the define preparation's check. Parallax does not move it: OpenPBR
@@ -2754,8 +2809,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             return 1;
         }
 
-        const redChannelTexture = this._getRedChannelAlphaTestTexture();
-        return redChannelTexture ? this.geometryOpacity * redChannelTexture.level : this.geometryOpacity;
+        const opacityTexture = this._getOpacityTexture();
+        return opacityTexture ? this.geometryOpacity * opacityTexture.level : this.geometryOpacity;
     }
 
     /**
@@ -2976,6 +3031,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
         for (const flag of OpenPBRMaterial._TextureChannelFlags) {
             if (typeof source[flag] === "boolean") {
+                material[flag] = source[flag];
+            }
+        }
+        // Files written by development builds before these flags became serializable properties hold them under the
+        // names of their fields.
+        for (const flag of OpenPBRMaterial._FormerTextureChannelFlags) {
+            if (typeof source[flag.substring(1)] !== "boolean" && typeof source[flag] === "boolean") {
                 material[flag] = source[flag];
             }
         }
@@ -4246,7 +4308,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     defines.AOSTOREINMETALMAPRED = this._useAmbientOcclusionFromMetallicTextureRed;
                 }
 
-                defines.SPECULAR_WEIGHT_IN_ALPHA = this._useSpecularWeightFromAlpha;
+                defines.SPECULAR_WEIGHT_IN_ALPHA = this._useSpecularWeightFromAlpha || this.useSpecularWeightFromTextureAlpha;
                 defines.SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE = this._useSpecularWeightFromSpecularColorTexture;
                 defines.SPECULAR_ROUGHNESS_ANISOTROPY_FROM_TANGENT_TEXTURE = this._useSpecularRoughnessAnisotropyFromTangentTexture;
                 defines.COAT_ROUGHNESS_ANISOTROPY_FROM_TANGENT_TEXTURE = this._useCoatRoughnessAnisotropyFromTangentTexture;
@@ -4257,6 +4319,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 defines.BASE_METALNESS_FROM_METALNESS_TEXTURE_BLUE = this._useMetallicFromMetallicTextureBlue;
                 defines.THIN_FILM_THICKNESS_FROM_THIN_FILM_TEXTURE = this._useThinFilmThicknessFromTextureGreen;
                 defines.GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL = this._useGeometryThicknessFromGreenChannel;
+                defines.GEOMETRY_OPACITY_FROM_TEXTURE_ALPHA = this.useGeometryOpacityFromTextureAlpha;
 
                 if (this.geometryNormalTexture) {
                     if (this._useParallax && this.baseColorTexture && MaterialFlags.DiffuseTextureEnabled) {

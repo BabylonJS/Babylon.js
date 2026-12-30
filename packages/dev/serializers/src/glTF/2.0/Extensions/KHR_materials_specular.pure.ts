@@ -45,7 +45,7 @@ function GetOpenPBRSpecularWeightSource(material: OpenPBRMaterial): Nullable<{ t
         return { texture: material.specularColorTexture, inAlpha: true };
     }
     if (material.specularWeightTexture) {
-        return { texture: material.specularWeightTexture, inAlpha: material._useSpecularWeightFromAlpha };
+        return { texture: material.specularWeightTexture, inAlpha: material._useSpecularWeightFromAlpha || material.useSpecularWeightFromTextureAlpha };
     }
     return null;
 }
