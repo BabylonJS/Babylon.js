@@ -29,6 +29,7 @@ import {
     GetPlannedPostProcesses,
     HasCameraListedEntry,
     IsListedBy,
+    IsListedByCameras,
     IsPlannedWith,
     KeepsSizedState,
     PlannedCamerasKeepSizedState,
@@ -1483,8 +1484,20 @@ export class PrePassRenderer {
     public _beforeDraw(camera?: Camera, faceIndex?: number, layer?: number) {
         // const previousEnabled = this._enabled && this._currentTarget.enabled;
 
+        // A render target texture whose prepass was selected off for this draw before it cleared (see _selectTargetForDraw) was prepared and
+        // cleared as without a prepass: it draws without it, even if an update since then enables its target again
+        const target = this._currentTarget;
+        const disabledForDraw = !!target.renderTargetTexture && !target.enabled && target._enabledForUpdate;
         if (this._isDirty) {
             this._update();
+        }
+        if (disabledForDraw) {
+            if (!target.renderTargetTexture!.disableImageProcessing) {
+                // its materials apply image processing unless the camera's post-processes do, as a draw with the prepass sets it (a texture
+                // disabling image processing keeps the setting of its object renderer); an observer of the setting can update the prepass
+                this._setApplyByPostProcess(this._hasImageProcessing(this._getPostProcessesSource(target)), false);
+            }
+            target.enabled = false;
         }
 
         if (!this.enabled || !this._currentTarget.enabled) {
@@ -1684,6 +1697,7 @@ export class PrePassRenderer {
         if (this._isDirty) {
             this._update();
         }
+        this._selectTargetForDraw();
 
         // the prepass of the eyes of a camera rendering both eyes at once is cleared when it renders (see MultiviewPostProcessing)
         const camera = this.currentRTisSceneRT ? this._scene.activeCamera : null;
@@ -1731,9 +1745,63 @@ export class PrePassRenderer {
 
     private _setRenderTargetEnabled(prePassRenderTarget: PrePassRenderTarget, enabled: boolean) {
         prePassRenderTarget.enabled = enabled;
+        prePassRenderTarget._enabledForUpdate = enabled;
         if (!enabled) {
             this._unlinkInternalTexture(prePassRenderTarget);
         }
+    }
+
+    /**
+     * Selects the state of the prepass of the render target texture about to clear, once the prepass is up to date; it holds until the texture
+     * has drawn (see _beforeDraw). A texture rendering the post-processes of the camera drawing it, without a camera or post-processes of its
+     * own, that the render targets of several cameras list is drawn by each of them, with its own post-processes, and its layout is that of all
+     * of them (see CollectPlannedPostProcesses). Its prepass is enabled only for the draws of the cameras whose post-processes use it, unless
+     * its target composes every draw (the subsurface scattering of its materials): another camera draws it as without a prepass (see
+     * RenderTargetTexture), into the texture or the input of its first post-process, not into a prepass target that nothing reads. The
+     * attachments and the material state do not change from draw to draw. Other textures keep the state of the last update.
+     */
+    private _selectTargetForDraw(): void {
+        const target = this._currentTarget;
+        const texture = target.renderTargetTexture;
+        if (!texture) {
+            return;
+        }
+
+        let enabled = target._enabledForUpdate;
+        // (a texture that was given post-processes of its own, even if it has none left, prepares its frame with them before it clears: see
+        // RenderTargetTexture._renderToTarget)
+        if (
+            enabled &&
+            this._plan &&
+            !target._beforeCompositionPostProcesses.length &&
+            FollowsPlannedCameras(target) &&
+            !texture.postProcesses &&
+            IsListedByCameras(this._plan, target, this._sceneRenderId)
+        ) {
+            enabled = this._usesPrePass(this._scene.activeCamera);
+        }
+        target.enabled = enabled;
+    }
+
+    /**
+     * @param camera the camera drawing a render target texture that renders its post-processes
+     * @returns true if a post-process of the camera uses the prepass: it has a prepass effect, or registers through a custom hook (what it needs is
+     * then unknown), or keeps state sized from its input, which the prepass of the texture gives one size in every draw (see _keepsCanvasSizeFor),
+     * or if there is no camera
+     */
+    private _usesPrePass(camera: Nullable<Camera>): boolean {
+        if (!camera) {
+            return true;
+        }
+
+        const postProcesses = camera._postProcesses;
+        for (let i = 0; i < postProcesses.length; i++) {
+            const postProcess = postProcesses[i];
+            if (postProcess && (postProcess._prePassEffectConfiguration || postProcess._prePassSizedState || this._hasCustomRegistration(postProcess))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
