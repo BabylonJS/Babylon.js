@@ -243,22 +243,29 @@ export class Buffer {
                 return;
             }
             if (this._buffer.capacity > 0) {
-                // We can at least recreate the buffer with the right size, even if we don't have the data
+                // We can at least recreate the buffer with the right size, even if we don't have the data. It keeps its owners
+                const { references } = this._buffer;
                 if (this._updatable) {
                     this._buffer = this._engine.createDynamicVertexBuffer(this._buffer.capacity, this._label);
                 } else {
                     this._buffer = this._engine.createVertexBuffer(this._buffer.capacity, undefined, this._label);
                 }
                 this._stateVersion++;
+                this._buffer.references = references;
                 return;
             }
             Logger.Warn(`Missing data for buffer "${this._label}" ${this._buffer ? "(uniqueId: " + this._buffer.uniqueId + ")" : ""}. Buffer reconstruction failed.`);
             this._buffer = null;
             this._stateVersion++;
         } else {
+            const references = this._buffer?.references;
             this._buffer = null;
             this._stateVersion++;
             this.create(this._data);
+            const buffer = this.getBuffer();
+            if (buffer && references !== undefined) {
+                buffer.references = references;
+            }
         }
     }
 
