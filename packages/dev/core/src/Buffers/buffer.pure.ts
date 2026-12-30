@@ -65,6 +65,8 @@ export class Buffer {
     private _instanced: boolean;
     private _divisor: number;
     private _isAlreadyOwned = false;
+    // The references taken before the GPU buffer exists (postponed creation), added to it when it is created
+    private _pendingReferences = 0;
     private _isDisposed = false;
     private _label?: string;
 
@@ -228,6 +230,8 @@ export class Buffer {
                 this._buffer = this._engine.createVertexBuffer(data, undefined, this._label);
             }
             this._stateVersion++;
+            this._buffer.references += this._pendingReferences;
+            this._pendingReferences = 0;
         } else if (this._updatable) {
             // update buffer
             this._engine.updateDynamicVertexBuffer(this._buffer, data);
@@ -306,12 +310,14 @@ export class Buffer {
 
     /** @internal */
     public _increaseReferences() {
-        if (!this._buffer) {
+        if (!this._isAlreadyOwned) {
+            // The first owner has the reference the GPU buffer is created with
+            this._isAlreadyOwned = true;
             return;
         }
 
-        if (!this._isAlreadyOwned) {
-            this._isAlreadyOwned = true;
+        if (!this._buffer) {
+            this._pendingReferences++;
             return;
         }
 
@@ -323,6 +329,12 @@ export class Buffer {
      */
     public dispose(): void {
         if (!this._buffer) {
+            // The GPU buffer was not created yet: an owner leaves without the reference it would have had
+            if (this._pendingReferences > 0) {
+                this._pendingReferences--;
+            } else {
+                this._isAlreadyOwned = false;
+            }
             return;
         }
 
@@ -330,6 +342,7 @@ export class Buffer {
         // This means that we only flag it as disposed when all references are released (when _releaseBuffer will return true)
         if (this._engine._releaseBuffer(this._buffer)) {
             this._isDisposed = true;
+            this._isAlreadyOwned = false;
             this._data = null;
             this._buffer = null;
             this._stateVersion++;
@@ -409,6 +422,8 @@ export class VertexBuffer {
     private _instanceDivisor: number;
     /** @internal */
     public _isDisposed = false;
+    /** @internal How many times it was disposed: a geometry can use it again after that */
+    public _disposeCount = 0;
     /** @internal */
     public _label?: string;
 
@@ -840,6 +855,7 @@ export class VertexBuffer {
         }
 
         this._isDisposed = true;
+        this._disposeCount++;
     }
 
     /**
