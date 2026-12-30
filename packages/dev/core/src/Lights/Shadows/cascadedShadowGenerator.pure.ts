@@ -1,6 +1,7 @@
 import { type Nullable } from "../../types";
 import { type Scene } from "../../scene";
 import { Matrix, Vector3 } from "../../Maths/math.vector.pure";
+import { Clamp } from "../../Maths/math.scalar.functions";
 import { type SubMesh } from "../../Meshes/subMesh";
 
 import { type IShadowLight } from "../../Lights/shadowLight";
@@ -762,7 +763,9 @@ export class CascadedShadowGenerator extends ShadowGenerator {
         this._frustumCornerCounts[cascadeIndex] = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
 
         // Get the corners of the current cascade slice of the view frustum: where the edges from the near plane to the far plane
-        // cross the depths of the breaks, whichever far plane the frustum was computed with
+        // cross the depths of the breaks, whichever far plane the frustum was computed with. The slice stays within the frustum: the
+        // projection the camera renders with can end before the breaks (a frozen projection, or one set directly), and a slice wholly
+        // beyond its far plane is the far plane.
         for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
             const nearCorner = frustum[cornerIndex],
                 farCorner = frustum[cornerIndex + 4];
@@ -770,8 +773,8 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 range = ViewDepth(farCorner, view, depthSign) - nearDepth;
 
             // the cascades have no depth when the last one ends at the near plane (setMinMaxDistance(0, 0), shadowMaxZ = minZ)
-            Vector3.LerpToRef(nearCorner, farCorner, range > 0 ? (near - nearDepth) / range : 0, corners[cornerIndex]);
-            Vector3.LerpToRef(nearCorner, farCorner, range > 0 ? (far - nearDepth) / range : 0, corners[cornerIndex + 4]);
+            Vector3.LerpToRef(nearCorner, farCorner, range > 0 ? Clamp((near - nearDepth) / range) : 0, corners[cornerIndex]);
+            Vector3.LerpToRef(nearCorner, farCorner, range > 0 ? Clamp((far - nearDepth) / range) : 0, corners[cornerIndex + 4]);
         }
     }
 
@@ -834,6 +837,11 @@ export class CascadedShadowGenerator extends ShadowGenerator {
     // The frustum ends where its edges reach the far end of the last cascade, at the view depth of the view its receivers select their
     // cascade with, unless the camera's far plane is nearer. The far corners are found along the edges from the near corners: when the
     // far plane is far beyond the cascades, or infinite, unprojecting it loses their precision. The camera is left untouched.
+    // All the edges end at the same depth of the projection, the farthest of the points where they would end, so that the far face is
+    // a plane. When an eye's far plane crosses the end of the last cascade in the selecting view (an eye canted from the left eye, with
+    // multiview), some edges reach that depth before the far plane and the others end at it: joining those points would leave out the
+    // part of the view along the far plane between them. The frustum then ends at the far plane, and the slices are bounded by the
+    // selecting depths of their breaks.
     private _computeViewFrustumInWorldSpace(camera: Camera, corners: Vector3[], selectingView: Matrix): void {
         const engine = this._scene.getEngine();
         const depthSign = this._scene.useRightHandedSystem ? -1 : 1;
@@ -851,6 +859,10 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             EdgeOrigin[i] = inverseProjection[8 + i]; // the direction (0, 0, 1, 0) of clip space
         }
 
+        // the parameter of an edge is the offset of its depth in clip space from the near plane, the same on all the edges at a depth
+        // of the projection: it grows from the near plane to the far plane, or decreases with a reverse depth buffer
+        const direction = Math.sign(farNdcZ - nearNdcZ);
+        let end = 0;
         for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
             const ndc = CascadedShadowGenerator._FrustumCornersNdcSpace[cornerIndex];
             Unproject(ndc.x, ndc.y, nearNdcZ, inverseProjection, EdgeNear);
@@ -866,9 +878,14 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 // the edge doesn't reach the end of the last cascade before the far plane, or ever
                 t = EdgeParameterAtDepth(Matrix.IdentityReadOnly.m, depthSign, farDepth < Infinity ? farDepth : cascadesMaxZ);
             }
+            end = t * direction > end * direction ? t : end;
+        }
 
+        for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
+            const ndc = CascadedShadowGenerator._FrustumCornersNdcSpace[cornerIndex];
+            Unproject(ndc.x, ndc.y, nearNdcZ, inverseProjection, EdgeNear);
             EdgePointToRef(0, InverseView, corners[cornerIndex]);
-            EdgePointToRef(t, InverseView, corners[cornerIndex + 4]);
+            EdgePointToRef(end, InverseView, corners[cornerIndex + 4]);
         }
     }
 

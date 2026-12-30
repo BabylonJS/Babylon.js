@@ -471,6 +471,27 @@ describe("Stereo rendering", () => {
             expect(CheckReceivers(rig, multiview, shadows, cascades, 1)).toBeGreaterThan(1000);
         });
 
+        // The right eye's far plane crosses the end of the last cascade as the left eye's view depth selects it: some of its edges reach
+        // that depth before the far plane, the others end at the far plane. Its part of the slice is bounded by both, and reaches the
+        // points where they cross on its far plane.
+        it("holds what each receiver selects when an eye's far plane crosses the end of the last cascade (multiview)", () => {
+            const rig = CreateRig(scene, true, [
+                { near: 0.1, far: 100, yaw: -0.15 },
+                { near: 0.3, far: 25, yaw: 0.35 },
+            ]);
+            const shadows = CreateShadows();
+            const cascades = ComputeCascades(shadows, rig.parent);
+
+            // the left eye's view depths of the right eye's far corners are on both sides of the end of the last cascade
+            const lastBreak: number = (shadows as any)._viewSpaceFrustumsZ[3];
+            const inverse = Matrix.Invert(rig.right.getTransformationMatrix());
+            const farDepths = [-1, 1].map((x) => Vector3.TransformCoordinates(Vector3.TransformCoordinates(new Vector3(x, 0, 1), inverse), rig.left.getViewMatrix()).z);
+            expect(Math.min(...farDepths)).toBeLessThan(lastBreak);
+            expect(Math.max(...farDepths)).toBeGreaterThan(lastBreak);
+
+            expect(CheckReceivers(rig, true, shadows, cascades, 1)).toBeGreaterThan(1000);
+        });
+
         it("gives both eyes the same cascades, whichever camera of the rig renders", () => {
             const rig = CreateRig(scene, false);
             const shadows = CreateShadows();

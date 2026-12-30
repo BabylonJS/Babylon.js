@@ -87,12 +87,13 @@ describe("CascadedShadowGenerator and the far plane of the camera", () => {
         return corners;
     }
 
-    // Each cascade holds its slice of the view, and is fitted to it: the slice reaches the bounds of the cascade
-    function ExpectCascadesFitTheirSlices(shadows: CascadedShadowGenerator, cascades: Matrix[]): void {
+    // Each cascade holds its slice of the view, and is fitted to it: the slice reaches the bounds of the cascade. The slices end at the
+    // far plane the camera renders with, when it is nearer than the breaks.
+    function ExpectCascadesFitTheirSlices(shadows: CascadedShadowGenerator, cascades: Matrix[], farPlane = Infinity): void {
         Breaks(shadows).forEach(([near, far], cascade) => {
             let extentX = 0,
                 extentY = 0;
-            for (const corner of SliceCorners(near, far)) {
+            for (const corner of SliceCorners(Math.min(near, farPlane), Math.min(far, farPlane))) {
                 const position = Vector3.TransformCoordinates(corner, cascades[cascade]);
                 extentX = Math.max(extentX, Math.abs(position.x));
                 extentY = Math.max(extentY, Math.abs(position.y));
@@ -157,6 +158,23 @@ describe("CascadedShadowGenerator and the far plane of the camera", () => {
             shadows,
             [0, 1, 2, 3].map((cascade) => shadows.getCascadeTransformMatrix(cascade)!)
         );
+    });
+
+    // The breaks come from the camera's clip range, but the camera renders with a projection of its own that ends at 1: the first
+    // cascade ends there, and the others, wholly beyond it, are fitted to the far plane
+    it("does not extend the cascades beyond the far plane of a frozen projection nearer than the breaks", () => {
+        camera.maxZ = 100;
+        camera.freezeProjectionMatrix(Matrix.PerspectiveFovLH(camera.fov, engine.getAspectRatio(camera), camera.minZ, 1));
+        const shadows = CreateShadows();
+
+        const cascades = ComputeCascades(shadows);
+
+        expect(Breaks(shadows)[0][1]).toBeGreaterThan(1);
+        expect(Breaks(shadows)[3][1]).toBeCloseTo(ShadowMaxZ, 4);
+        for (const cascade of cascades) {
+            expect(cascade.m.every((value) => Number.isFinite(value))).toBe(true);
+        }
+        ExpectCascadesFitTheirSlices(shadows, cascades, 1);
     });
 
     it.each([
