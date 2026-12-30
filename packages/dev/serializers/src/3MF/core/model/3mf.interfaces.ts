@@ -34,10 +34,10 @@ export enum ST_Unit {
 export type ST_Matrix3D = [number, number, number, number, number, number, number, number, number, number, number, number];
 
 /**
- *
+ * Transform of a component or a build item.
  */
 export interface IMatrix3d {
-    /** */
+    /** The 12 numbers of the matrix, in the order they are written to the file. */
     values: ST_Matrix3D;
 }
 
@@ -62,7 +62,7 @@ export type ST_Number = number;
 
 /**
  * Resource identifiers used by <object id="...">, property groups, etc.
- * This is usually a positive integer unique within the model.
+ * This is a positive integer unique within the model, 0 is not allowed.
  */
 export type ST_ResourceID = number;
 
@@ -150,9 +150,9 @@ export interface I3mfTriangle {
      * These are indices into the property group's entry list (the group referenced by pid).
      */
     p1?: ST_ResourceIndex;
-    /** */
+    /** Property index of the second vertex, see p1. */
     p2?: ST_ResourceIndex;
-    /** */
+    /** Property index of the third vertex, see p1. */
     p3?: ST_ResourceIndex;
 
     /**

@@ -26,6 +26,7 @@
 var<uniform> light{X} : Light{X};
 
 #ifdef IESLIGHTTEXTURE{X}
+	uniform iesLightMatrix{X}: mat4x4f;
 	var iesLightTexture{X}Sampler: sampler;
 	var iesLightTexture{X}: texture_2d<f32>;
 #endif

@@ -9,12 +9,14 @@ import { Vector3LineComponent } from "shared-ui-components/lines/vector3LineComp
 import { CommonShadowLightPropertyGridComponent } from "./commonShadowLightPropertyGridComponent";
 import { type LockObject } from "shared-ui-components/tabs/propertyGrids/lockObject";
 import { type GlobalState } from "../../../../globalState";
+import { TextureLinkLineComponent } from "../../../../../components/actionTabs/lines/textureLinkLineComponent";
 
 interface IPointLightPropertyGridComponentProps {
     globalState: GlobalState;
     light: PointLight;
     lockObject: LockObject;
     onPropertyChangedObservable?: Observable<PropertyChangedEvent>;
+    onSelectionChangedObservable?: Observable<any>;
 }
 
 export class PointLightPropertyGridComponent extends React.Component<IPointLightPropertyGridComponentProps> {
@@ -55,6 +57,9 @@ export class PointLightPropertyGridComponent extends React.Component<IPointLight
                         propertyName="position"
                         onPropertyChangedObservable={this.props.onPropertyChangedObservable}
                     />
+                    {light.iesProfileTexture && (
+                        <TextureLinkLineComponent label="IES Profile" texture={light.iesProfileTexture} onSelectionChangedObservable={this.props.onSelectionChangedObservable} />
+                    )}
                 </LineContainerComponent>
                 <CommonShadowLightPropertyGridComponent
                     globalState={this.props.globalState}

@@ -22,7 +22,7 @@ import { ImageProcessingConfiguration } from "../../Materials/imageProcessingCon
 import { type Effect, type IEffectCreationOptions } from "../../Materials/effect.pure";
 import { type IMaterialCompilationOptions, type ICustomShaderNameResolveOptions, Material } from "../../Materials/material.pure";
 import { MaterialPluginEvent } from "../materialPluginEvent";
-import { MaterialDefines } from "../../Materials/materialDefines";
+import { MaterialDefines, MaterialDrawBindFlags } from "../../Materials/materialDefines";
 import { PushMaterial } from "../../Materials/pushMaterial";
 
 import { type BaseTexture } from "../../Materials/Textures/baseTexture.pure";
@@ -139,6 +139,7 @@ export class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialD
     public MICROSURFACEFROMREFLECTIVITYMAP = false;
     public MICROSURFACEAUTOMATIC = false;
     public LODBASEDMICROSFURACE = false;
+    public IESLIGHTTEXTURELOD = false;
     public MICROSURFACEMAP = false;
     public MICROSURFACEMAPDIRECTUV = 0;
 
@@ -913,6 +914,9 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     public readonly detailMap: DetailMapConfiguration;
 
     protected _cacheHasRenderTargetTextures = false;
+    private _lastCameraInfoUboBuffer: unknown = null;
+    private _lastBoundCameraMinZ = NaN;
+    private _lastBoundCameraMaxZ = NaN;
 
     protected override get _useMaterialUniformBufferInWGSL(): boolean {
         return !this.customShaderNameResolve;
@@ -2141,21 +2145,29 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         MaterialHelperGeometryRendering.Bind(engine.currentRenderPassId, this._activeEffect, mesh, world, this);
 
+        const bindFlags = defines._getDrawBindFlags();
+        const ubo = this._uniformBuffer;
+        const forceMaterialUboSync = !ubo.useUbo || !this.isFrozen || !ubo.isSync || subMesh._drawWrapper._forceRebindOnNextCall;
+
         const camera = scene.activeCamera;
-        if (camera) {
-            this._uniformBuffer.updateFloat4("cameraInfo", camera.minZ, camera.maxZ, 0, 0);
-        } else {
-            this._uniformBuffer.updateFloat4("cameraInfo", 0, 0, 0, 0);
+        const cameraMinZ = camera ? camera.minZ : 0;
+        const cameraMaxZ = camera ? camera.maxZ : 0;
+        const cameraInfoDirty =
+            forceMaterialUboSync || ubo.getBuffer() !== this._lastCameraInfoUboBuffer || cameraMinZ !== this._lastBoundCameraMinZ || cameraMaxZ !== this._lastBoundCameraMaxZ;
+        if (cameraInfoDirty) {
+            ubo.updateFloat4("cameraInfo", cameraMinZ, cameraMaxZ, 0, 0);
         }
 
-        const hexParams = this.textureRepetitionHexTilingParams;
-        this._uniformBuffer.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
+        if (forceMaterialUboSync) {
+            const hexParams = this.textureRepetitionHexTilingParams;
+            ubo.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
+        }
 
         this._eventInfo.subMesh = subMesh;
         this._callbackPluginEventHardBindForSubMesh(this._eventInfo);
 
         // Normal Matrix
-        if (defines.OBJECTSPACE_NORMALMAP) {
+        if ((bindFlags & MaterialDrawBindFlags.ObjectSpaceNormalMap) !== 0) {
             world.toNormalMatrix(this._normalMatrix);
             this.bindOnlyNormalMatrix(this._normalMatrix);
         }
@@ -2172,12 +2184,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         let reflectionTexture: Nullable<BaseTexture> = null;
-        const ubo = this._uniformBuffer;
         if (mustRebind) {
             this.bindViewProjection(effect);
             reflectionTexture = this._getReflectionTexture();
 
-            if (!ubo.useUbo || !this.isFrozen || !ubo.isSync || subMesh._drawWrapper._forceRebindOnNextCall) {
+            if (forceMaterialUboSync) {
                 // Texture uniforms
                 if (scene.texturesEnabled) {
                     if (this._albedoTexture && MaterialFlags.DiffuseTextureEnabled) {
@@ -2335,7 +2346,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                     ubo.setTexture("ambientSampler", this._ambientTexture);
                 }
 
-                if (defines.BENTNORMAL && this._bentNormalTexture) {
+                if ((bindFlags & MaterialDrawBindFlags.BentNormal) !== 0 && this._bentNormalTexture) {
                     ubo.setTexture("bentNormalSampler", this._bentNormalTexture);
                 }
 
@@ -2345,7 +2356,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
                 BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering, effect);
 
-                if (defines.ENVIRONMENTBRDF) {
+                if ((bindFlags & MaterialDrawBindFlags.EnvironmentBrdf) !== 0) {
                     ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
                 }
 
@@ -2368,7 +2379,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                         ubo.setTexture("metallicReflectanceSampler", this._metallicReflectanceTexture);
                     }
 
-                    if (this._reflectanceTexture && defines.REFLECTANCE) {
+                    if (this._reflectanceTexture && (bindFlags & MaterialDrawBindFlags.Reflectance) !== 0) {
                         ubo.setTexture("reflectanceSampler", this._reflectanceTexture);
                     }
 
@@ -2400,7 +2411,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
         // Lights
         if ((mustRebind || !this.isFrozen || needToAlwaysBindUniformBuffers) && scene.lightsEnabled && !this._disableLighting) {
-            BindLights(scene, mesh, this._activeEffect, defines, this._maxSimultaneousLights);
+            BindLights(scene, mesh, this._activeEffect, (bindFlags & MaterialDrawBindFlags.SpecularTerm) !== 0, this._maxSimultaneousLights);
         }
 
         if (mustRebind || !this.isFrozen) {
@@ -2410,8 +2421,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                 reflectionTexture ||
                 this.subSurface.refractionTexture ||
                 mesh.receiveShadows ||
-                defines.PREPASS ||
-                defines["CLUSTLIGHT_BATCH"]
+                (bindFlags & (MaterialDrawBindFlags.PrePass | MaterialDrawBindFlags.ClustLightBatch)) !== 0
             ) {
                 this.bindView(effect);
             }
@@ -2420,24 +2430,31 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             BindFogParameters(scene, mesh, this._activeEffect, true);
 
             // Morph targets
-            if (defines.NUM_MORPH_INFLUENCERS) {
+            if ((bindFlags & MaterialDrawBindFlags.HasMorphInfluencers) !== 0) {
                 BindMorphTargetParameters(mesh, this._activeEffect);
             }
 
-            if (defines.BAKED_VERTEX_ANIMATION_TEXTURE) {
-                mesh.bakedVertexAnimationManager?.bind(effect, defines.INSTANCES);
+            if ((bindFlags & MaterialDrawBindFlags.BakedVertexAnimationTexture) !== 0) {
+                mesh.bakedVertexAnimationManager?.bind(effect, (bindFlags & MaterialDrawBindFlags.Instances) !== 0);
             }
 
             // image processing
             this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
 
             // Log. depth
-            BindLogDepth(defines, this._activeEffect, scene);
+            if ((bindFlags & MaterialDrawBindFlags.LogarithmicDepth) !== 0) {
+                BindLogDepth(defines, this._activeEffect, scene);
+            }
         }
 
         this._afterBind(mesh, this._activeEffect, subMesh);
 
         ubo.update();
+        if (cameraInfoDirty && ubo.useUbo) {
+            this._lastCameraInfoUboBuffer = ubo.getBuffer();
+            this._lastBoundCameraMinZ = cameraMinZ;
+            this._lastBoundCameraMaxZ = cameraMaxZ;
+        }
     }
 
     /**
@@ -2737,6 +2754,10 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         if (this._imageProcessingConfiguration && this._imageProcessingObserver) {
             this._imageProcessingConfiguration.onUpdateParameters.remove(this._imageProcessingObserver);
         }
+
+        this._lastCameraInfoUboBuffer = null;
+        this._lastBoundCameraMinZ = NaN;
+        this._lastBoundCameraMaxZ = NaN;
 
         super.dispose(forceDisposeEffect, forceDisposeTextures);
     }

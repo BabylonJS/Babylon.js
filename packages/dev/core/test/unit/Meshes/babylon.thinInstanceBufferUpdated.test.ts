@@ -22,6 +22,21 @@ describe("thinInstanceBufferUpdated", () => {
         engine.dispose();
     });
 
+    it("mirrors only the submitted bytes of direct uploads for automatic velocity", () => {
+        scene.needsPreviousWorldMatrices = true;
+        const matrices = new Float32Array(16);
+        Matrix.Translation(1, 2, 3).copyToArray(matrices);
+        box.thinInstanceSetBuffer("matrix", matrices, 16, false);
+        const buffer = box.getVertexBuffer("world0")!.getBuffer()!;
+        const source = new Float32Array([0, 7, 8, 9]);
+        const bytes = new Uint8Array(source.buffer, 4, 12);
+        scene.getEngine().updateDynamicVertexBuffer(buffer, bytes, 48, 4);
+        scene.getEngine().updateDynamicVertexBuffer(buffer, [6], 56);
+        source.fill(0);
+        expect(Array.from(buffer._dynamicUploadMirror!.data.subarray(12))).toEqual([7, 2, 6, 1]);
+        expect(Array.from(matrices.subarray(12))).toEqual([1, 2, 3, 1]);
+    });
+
     it("should keep the matrix buffer in sync when synchronized while the count is 0", () => {
         const matrices = new Float32Array(16);
         Matrix.Translation(1, 2, 3).copyToArray(matrices);

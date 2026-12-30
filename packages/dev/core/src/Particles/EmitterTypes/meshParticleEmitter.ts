@@ -147,7 +147,8 @@ export class MeshParticleEmitter implements IParticleEmitterType {
     public clone(): MeshParticleEmitter {
         const newOne = new MeshParticleEmitter(this.mesh);
 
-        DeepCopier.DeepCopy(this, newOne);
+        // The constructor already set the mesh. Copying it would clear or clone it.
+        DeepCopier.DeepCopy(this, newOne, ["mesh"]);
 
         return newOne;
     }

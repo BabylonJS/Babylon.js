@@ -663,6 +663,121 @@ describe("WebXRLayers lifecycle", () => {
         }
     );
 
+    it("lets a native provider supply its own eye targets without a WebGL drawing buffer", async () => {
+        const harness = createHarness("native", "void");
+        const getRenderTargetForEye = vi.fn(() => null);
+        vi.stubGlobal("navigator", { xr: { getNativeRenderTargetProvider: () => ({ getRenderTargetForEye }) } });
+        try {
+            await sessionManager.initializeSessionAsync("immersive-vr");
+            sessionManager.updateRenderState({ baseLayer: { framebufferWidth: 0, framebufferHeight: 0 } as XRWebGLLayer });
+            sessionManager.onXRFrameObservable.add(() => sessionManager.getRenderTargetTextureForEye("left"));
+            sessionManager.runXRRenderLoop();
+            harness.frame(true);
+            expect(getRenderTargetForEye).toHaveBeenCalledWith("left");
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("keeps requesting XR frames without rendering through an unavailable WebGL drawing buffer", async () => {
+        const harness = createHarness("WebGL", "void");
+        await sessionManager.initializeSessionAsync("immersive-vr");
+        const layer = { framebufferWidth: 512, framebufferHeight: 512 };
+        sessionManager.updateRenderState({ baseLayer: layer as XRWebGLLayer });
+        const onFrame = vi.fn();
+        sessionManager.onXRFrameObservable.add(onFrame);
+        sessionManager.runXRRenderLoop();
+        const render = vi.fn();
+        const request = vi.fn(() => 42);
+        engine.customAnimationFrameRequester!.requestAnimationFrame = request;
+        engine.runRenderLoop(render);
+        harness.frame(true);
+        expect(render).toHaveBeenCalledTimes(1);
+
+        // A frame can run before the browser delivers webglcontextlost.
+        layer.framebufferWidth = 0;
+        request.mockClear();
+        harness.frame(true);
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(render).toHaveBeenCalledTimes(1);
+        expect(onFrame).toHaveBeenCalledTimes(1);
+        expect(sessionManager.inXRFrameLoop).toBe(false);
+
+        layer.framebufferWidth = 512;
+        harness.frame(true);
+        expect(render).toHaveBeenCalledTimes(2);
+        expect(onFrame).toHaveBeenCalledTimes(2);
+        engine.stopRenderLoop(render);
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+    });
+
+    it("does not suppress a frame when the session replaces an unavailable WebGL layer", async () => {
+        const harness = createHarness("WebGL", "void");
+        await sessionManager.initializeSessionAsync("immersive-vr");
+        const layer = { framebufferWidth: 0, framebufferHeight: 512 } as XRWebGLLayer;
+        sessionManager.updateRenderState({ baseLayer: layer });
+        const onFrame = vi.fn();
+        sessionManager.onXRFrameObservable.add(onFrame);
+        sessionManager.runXRRenderLoop();
+        const render = vi.fn();
+        engine.customAnimationFrameRequester!.requestAnimationFrame = () => 42;
+        engine.runRenderLoop(render);
+        harness.frame(true);
+        expect(onFrame).not.toHaveBeenCalled();
+        expect(render).not.toHaveBeenCalled();
+
+        sessionManager.session.updateRenderState({ baseLayer: { framebufferWidth: 512, framebufferHeight: 512 } as XRWebGLLayer });
+        harness.frame(true);
+        expect(onFrame).toHaveBeenCalledTimes(1);
+        expect(render).toHaveBeenCalledTimes(1);
+
+        sessionManager.session.updateRenderState({ baseLayer: layer });
+        harness.frame(true);
+        expect(onFrame).toHaveBeenCalledTimes(1);
+        expect(render).toHaveBeenCalledTimes(1);
+        engine.stopRenderLoop(render);
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+    });
+
+    it("preserves observer changes to skipFrameRender without drawing through a missing buffer", async () => {
+        const harness = createHarness("WebGL", "void");
+        await sessionManager.initializeSessionAsync("immersive-vr");
+        const layer = { framebufferWidth: 512, framebufferHeight: 0 };
+        sessionManager.updateRenderState({ baseLayer: layer as XRWebGLLayer });
+        sessionManager.runXRRenderLoop();
+        const render = vi.fn();
+        engine.customAnimationFrameRequester!.requestAnimationFrame = () => 42;
+        engine.runRenderLoop(render);
+
+        engine.skipFrameRender = true;
+        engine.onBeginFrameObservable.addOnce(() => {
+            engine.skipFrameRender = false;
+        });
+        harness.frame(true);
+        expect(render).not.toHaveBeenCalled();
+        expect(engine.skipFrameRender).toBe(false);
+
+        engine.onEndFrameObservable.addOnce(() => {
+            engine.skipFrameRender = true;
+        });
+        harness.frame(true);
+        expect(engine.skipFrameRender).toBe(true);
+        layer.framebufferHeight = 512;
+        harness.frame(true);
+        expect(render).not.toHaveBeenCalled();
+
+        engine.skipFrameRender = false;
+        harness.frame(true);
+        expect(render).toHaveBeenCalledTimes(1);
+        engine.stopRenderLoop(render);
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+    });
+
     const baseLayerApiCases = rejectingHosts.flatMap((host) =>
         (["updateRenderState", "updateRenderStateAsync"] as const).flatMap((api) =>
             [false, true].flatMap((throughRenderLoop) => [true, false].map((accepted) => ({ host, api, throughRenderLoop, accepted })))

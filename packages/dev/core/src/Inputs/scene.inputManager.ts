@@ -295,8 +295,8 @@ export class InputManager {
         if (canvas) {
             canvas.tabIndex = engine.canvasTabIndex;
 
-            // Restore pointer
-            if (!scene.doNotHandleCursors) {
+            // Restore pointer (an OffscreenCanvas has no style)
+            if (!scene.doNotHandleCursors && canvas.style) {
                 canvas.style.cursor = scene.defaultCursor;
             }
         }
@@ -324,7 +324,8 @@ export class InputManager {
             return;
         }
 
-        for (const step of scene._pointerMoveStage) {
+        for (let stepIndex = 0; stepIndex < scene._pointerMoveStage.length; stepIndex++) {
+            const step = scene._pointerMoveStage[stepIndex];
             // If _pointerMoveState is defined, we have an active spriteManager and can't use Lazy Picking
             // Therefore, we need to force a pick to update the pickResult
             pickResult = pickResult || this._pickMove(evt);
@@ -485,7 +486,7 @@ export class InputManager {
         if (pickResult?.pickedMesh) {
             this.setPointerOverMesh(pickResult.pickedMesh, evt.pointerId, pickResult, evt);
 
-            if (!scene.doNotHandleCursors && canvas && this._pointerOverMesh) {
+            if (!scene.doNotHandleCursors && canvas?.style && this._pointerOverMesh) {
                 const actionManager = this._pointerOverMesh._getActionManagerForTrigger();
                 if (actionManager && actionManager.hasPointerTriggers) {
                     canvas.style.cursor = actionManager.hoverCursor || scene.hoverCursor;
@@ -1006,7 +1007,8 @@ export class InputManager {
                 }
             }
         } else {
-            for (const step of scene._pointerDownStage) {
+            for (let stepIndex = 0; stepIndex < scene._pointerDownStage.length; stepIndex++) {
+                const step = scene._pointerDownStage[stepIndex];
                 pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, evt, false);
             }
             if (simulated && pickResult?.pickedSprite) {
@@ -1123,7 +1125,8 @@ export class InputManager {
                 actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNew(pressedMesh, evt));
             }
         } else if (pressedSpritePick) {
-            for (const step of scene._pointerUpStage) {
+            for (let stepIndex = 0; stepIndex < scene._pointerUpStage.length; stepIndex++) {
+                const step = scene._pointerUpStage[stepIndex];
                 step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pressedSpritePick, evt, false, true);
             }
         }
@@ -1397,7 +1400,8 @@ export class InputManager {
             }
         } else {
             if (!clickInfo.ignore) {
-                for (const step of scene._pointerUpStage) {
+                for (let stepIndex = 0; stepIndex < scene._pointerUpStage.length; stepIndex++) {
+                    const step = scene._pointerUpStage[stepIndex];
                     pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, evt, clickInfo.doubleClick);
                 }
             }
@@ -2038,8 +2042,8 @@ export class InputManager {
             this._deviceSourceManager!.dispose();
             this._deviceSourceManager = null;
 
-            // Cursor
-            if (this._alreadyAttachedTo && !this._scene.doNotHandleCursors) {
+            // Cursor (an OffscreenCanvas has no style)
+            if (this._alreadyAttachedTo?.style && !this._scene.doNotHandleCursors) {
                 this._alreadyAttachedTo.style.cursor = this._scene.defaultCursor;
             }
 

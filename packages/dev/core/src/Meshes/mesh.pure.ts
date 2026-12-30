@@ -250,8 +250,8 @@ class _ThinInstanceDataStorage {
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
     public masterMeshPreviousWorldMatrix: Nullable<Matrix> = null;
-    /** @internal the version of the matrices, increased each time they are given to the matrix buffer */
-    public matrixDataVersion = 0;
+    /** @internal CPU mutation version for picking, including staged edits that have not been uploaded */
+    public pickingMutationVersion = 0;
     /** @internal the automatic previous matrices: the matrices drawn in the last frame, and their version */
     public previousMatrixSnapshot: Nullable<Float32Array> = null;
     /** @internal */
@@ -266,6 +266,72 @@ class _ThinInstanceDataStorage {
     public previousMatrixHistoryBuffer: Nullable<Buffer> = null;
     /** @internal */
     public userBuffersStorage: any = undefined;
+    /** @internal */
+    private static _NextPickingOwnerId = 1;
+    /** @internal */
+    public readonly pickingOwnerId = _ThinInstanceDataStorage._NextPickingOwnerId++;
+    /** @internal compact 16-byte/instance (cx, cy, cz, radiusSq) picking spheres; radiusSq < 0 marks non-affine fallback */
+    public pickingSphereData: Nullable<Float32Array> = null;
+    /** @internal compact 16-byte/16-instance-block (bcx, bcy, bcz, blockRadiusSq) picking spheres; blockRadiusSq < 0 marks non-affine fallback */
+    public pickingBlockData: Nullable<Float32Array> = null;
+    /** @internal */
+    public pickingMatrixRef: Nullable<Float32Array> = null;
+    /** @internal */
+    public pickingDataBufferRef: Nullable<DataBuffer> = null;
+    /** @internal */
+    public pickingMatrixVersion = -1;
+    /** @internal */
+    public pickingBufferVersion = -1;
+    /** @internal */
+    public pickingCacheCount = 0;
+    /** @internal */
+    public pickingDirtyStart = 0;
+    /** @internal */
+    public pickingDirtyEnd = 0x7fffffff;
+    /** @internal */
+    public pickingRawCx = Number.NaN;
+    /** @internal */
+    public pickingRawCy = Number.NaN;
+    /** @internal */
+    public pickingRawCz = Number.NaN;
+    /** @internal */
+    public pickingRawRadiusSq = -1;
+    /** @internal */
+    public pickingLastFullDirtyFrameId = -1;
+    /** @internal */
+    public pickingBypassMatrixVersion = -1;
+    /** @internal */
+    public pickingBypassBufferVersion = -1;
+
+    /** @internal marks an instance range dirty for the picking sphere index */
+    public markPickingMatrixRangeDirty(startSlot: number, endSlotExclusive: number): void {
+        if (startSlot < this.pickingDirtyStart) {
+            this.pickingDirtyStart = startSlot;
+        }
+        if (endSlotExclusive > this.pickingDirtyEnd) {
+            this.pickingDirtyEnd = endSlotExclusive;
+        }
+    }
+
+    /** @internal clears cached thin-instance picking spheres */
+    public resetPickingCache(): void {
+        this.pickingSphereData = null;
+        this.pickingBlockData = null;
+        this.pickingMatrixRef = null;
+        this.pickingDataBufferRef = null;
+        this.pickingMatrixVersion = -1;
+        this.pickingBufferVersion = -1;
+        this.pickingCacheCount = 0;
+        this.pickingDirtyStart = 0;
+        this.pickingDirtyEnd = 0x7fffffff;
+        this.pickingRawCx = Number.NaN;
+        this.pickingRawCy = Number.NaN;
+        this.pickingRawCz = Number.NaN;
+        this.pickingRawRadiusSq = -1;
+        this.pickingLastFullDirtyFrameId = -1;
+        this.pickingBypassMatrixVersion = -1;
+        this.pickingBypassBufferVersion = -1;
+    }
 
     /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
     public resetPreviousMatrixHistory(): void {
@@ -275,6 +341,7 @@ class _ThinInstanceDataStorage {
         this.previousMatrixBufferUploadedCount = 0;
         this.previousMatrixFrameId = -1;
         this.previousMatrixHistoryBuffer = null;
+        this.resetPickingCache();
     }
 }
 
@@ -284,7 +351,10 @@ class _ThinInstanceDataStorage {
 // when they changed, and uploaded only when the buffer does not hold them: a steady frame copies and uploads nothing, and allocates nothing
 function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, frameId: number): void {
     const buffer = storage.previousMatrixBuffer!;
-    const matrixData = storage.matrixData!;
+    // Velocity may have been enabled after the matrix buffer was created. From now on, only uploads change this copy.
+    const current = storage.matrixBuffer!.getBuffer()!;
+    const mirror = (current._dynamicUploadMirror ??= { data: new Float32Array(storage.matrixData!), dirty: true });
+    const matrixData = mirror.data;
     const instancesCount = Math.min(storage.instancesCount, Math.floor(matrixData.length / 16));
     let snapshot = storage.previousMatrixSnapshot;
     if (storage.previousMatrixHistoryBuffer !== buffer) {
@@ -306,7 +376,8 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
             if (instancesCount > 0) {
                 buffer.updateDirectly(matrixData, 0, instancesCount);
             }
-            storage.previousMatrixBufferVersion = storage.matrixDataVersion;
+            // The first draw seeds both buffers with the same matrices.
+            storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion + 1;
             storage.previousMatrixBufferUploadedCount = instancesCount;
         }
     } else if (storage.previousMatrixFrameId !== frameId) {
@@ -329,12 +400,13 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
             }
         }
     }
-    if (storage.previousMatrixSnapshotVersion !== storage.matrixDataVersion) {
+    if (mirror.dirty || !snapshot) {
         if (!snapshot || snapshot.length !== matrixData.length) {
             snapshot = storage.previousMatrixSnapshot = new Float32Array(matrixData.length);
         }
         snapshot.set(matrixData);
-        storage.previousMatrixSnapshotVersion = storage.matrixDataVersion;
+        storage.previousMatrixSnapshotVersion++;
+        mirror.dirty = false;
     }
 }
 
@@ -1727,15 +1799,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             return false;
         }
 
-        if (!super.isReady(completeCheck)) {
+        if (!completeCheck) {
+            return this._nodeDataStorage._isReady;
+        }
+
+        if (!super.isReady(true)) {
             return false;
         }
 
         if (!this.subMeshes || this.subMeshes.length === 0) {
-            return true;
-        }
-
-        if (!completeCheck) {
             return true;
         }
 
@@ -2027,7 +2099,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         const totalIndices = this.getTotalIndices();
-        let subdivisionSize = (totalIndices / count) | 0;
+        let subdivisionSize = Math.max((totalIndices / count) | 0, 3); // At least one triangle
         let offset = 0;
 
         // Ensure that subdivisionSize is a multiple of 3
@@ -2041,7 +2113,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 break;
             }
 
-            SubMesh.CreateFromIndices(0, offset, offset + subdivisionSize >= totalIndices ? totalIndices - offset : subdivisionSize, this, undefined, false);
+            // The last submesh takes all the remaining indices
+            const isLast = index + 1 >= count || offset + subdivisionSize >= totalIndices;
+            SubMesh.CreateFromIndices(0, offset, isLast ? totalIndices - offset : subdivisionSize, this, undefined, false);
 
             offset += subdivisionSize;
         }
@@ -2521,6 +2595,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Fast path for unchanged frozen draws: once this batch revision and array have been validated against the GPU
         // buffer, avoid scanning instances on every submesh draw unless sort state or floating origin changed.
         if (
+            this._instanceDataStorage.isFrozen &&
             instanceStorage._packedValidatedRevision === instanceStorage._batchRevision &&
             instanceStorage._packedValidatedArray === visibleInstances &&
             instanceStorage._packedRenderSelf === renderSelf &&
@@ -2603,11 +2678,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     }
                 }
             }
-            instanceStorage._packedInFrozenMode = true;
+            if (this._instanceDataStorage.isFrozen) {
+                instanceStorage._packedInFrozenMode = true;
+            }
         }
 
-        instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
-        instanceStorage._packedValidatedArray = visibleInstances;
+        if (this._instanceDataStorage.isFrozen) {
+            instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
+            instanceStorage._packedValidatedArray = visibleInstances;
+        }
         return false;
     }
 
@@ -2653,13 +2732,28 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const needsTransparentSort = Boolean(
             visibleInstances && Mesh.INSTANCEDMESH_SORT_TRANSPARENT && this._scene.activeCamera && subMesh.getMaterial()?.needAlphaBlendingForMesh(subMesh.getRenderingMesh())
         );
-        const packedInputsChanged =
-            !this._instanceDataStorage.manualUpdate &&
-            instanceDataStorage.isFrozen &&
-            !needUpdateBuffer &&
-            this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
+        const canReusePackedInstances =
+            !this._instanceDataStorage.manualUpdate && !this._instanceDataStorage.forceMatrixUpdates && (instanceDataStorage.isFrozen || !trackPreviousMatrices);
+        let packedInputsChanged = false;
+        if (canReusePackedInstances && !needUpdateBuffer) {
+            try {
+                packedInputsChanged = this._havePackedInstanceInputsChanged(
+                    instanceStorage,
+                    renderSelf,
+                    visibleInstances,
+                    visibleInstanceCount,
+                    needsTransparentSort,
+                    floatingOriginOffset
+                );
+            } catch (error) {
+                // Checking for reuse can invoke the same user-defined matrix getters as packing.
+                this._clearPackedInstancesState(instanceStorage);
+                throw error;
+            }
+        }
 
-        const shouldPack = !this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer || packedInputsChanged);
+        const shouldPack = !instanceDataStorage.manualUpdate && (!canReusePackedInstances || needUpdateBuffer || packedInputsChanged);
+        const shouldUpload = instanceDataStorage.manualUpdate ? !instanceDataStorage.isFrozen || instanceDataStorage.forceMatrixUpdates : shouldPack;
         // the eye of a rig being rendered: the eyes after the first keep the previous world matrices of their own (see GetEyeIndex)
         const previousWorldEye = trackPreviousMatrices ? GetEyeIndex(this._scene.activeCamera) : 0;
         let submittedInstances = visibleInstances;
@@ -3034,7 +3128,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._invalidateInstanceVertexArrayObject();
                 this._invalidateVertexBufferBindings();
             } else {
-                if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) {
+                if (shouldUpload) {
                     instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                     if (trackPreviousMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
@@ -3043,6 +3137,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                         instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
                     }
                 }
+            }
+
+            if (instanceDataStorage.manualUpdate) {
+                // Automatic packing cannot reuse matrices supplied by the application.
+                instanceStorage._packedCommitted = false;
             }
 
             let hasCustomInstancedBuffers = false;
@@ -3158,7 +3257,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (
                 trackPreviousMatrices &&
                 this._instanceDataStorage.manualUpdate &&
-                (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || packedInputsChanged) &&
+                shouldUpload &&
                 !this._instanceDataStorage.previousManualUpdate &&
                 instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()
             ) {
@@ -4082,7 +4181,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     this._setAlphaModes(engine, subMesh.getMaterial()!);
                 }
                 const recordedEffect = recordedDrawWrapper.effect;
-                for (const step of scene._beforeRenderingMeshStage) {
+                for (let stepIndex = 0; stepIndex < scene._beforeRenderingMeshStage.length; stepIndex++) {
+                    const step = scene._beforeRenderingMeshStage[stepIndex];
                     step.action(this, subMesh, batch, recordedEffect);
                 }
                 // the states its material sets before it binds, as in its full draw: the stencil an earlier draw set would stay in the
@@ -4091,7 +4191,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 engine._replayRecordedDraw(recordedDrawWrapper, pipelineWaitOwner);
                 this._uniformBuffer._markBufferUsed();
                 subMesh.getMaterial()!._uniformBuffer._markBufferUsed();
-                for (const step of scene._afterRenderingMeshStage) {
+                for (let stepIndex = 0; stepIndex < scene._afterRenderingMeshStage.length; stepIndex++) {
+                    const step = scene._afterRenderingMeshStage[stepIndex];
                     step.action(this, subMesh, batch, recordedEffect);
                 }
                 return this;
@@ -4172,7 +4273,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const effect = drawWrapper?.effect ?? null;
 
-        for (const step of scene._beforeRenderingMeshStage) {
+        for (let stepIndex = 0; stepIndex < scene._beforeRenderingMeshStage.length; stepIndex++) {
+            const step = scene._beforeRenderingMeshStage[stepIndex];
             step.action(this, subMesh, batch, effect);
         }
 
@@ -4243,7 +4345,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._keepRecordedDraw(drawWrapper, subMesh, effectiveMaterial, effectiveMesh, true);
         }
 
-        for (const step of scene._afterRenderingMeshStage) {
+        for (let stepIndex = 0; stepIndex < scene._afterRenderingMeshStage.length; stepIndex++) {
+            const step = scene._afterRenderingMeshStage[stepIndex];
             step.action(this, subMesh, batch, effect);
         }
 
@@ -4938,9 +5041,25 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return normals;
     }
 
+    private _getDrawnIndices(forceCopy = false): IndicesArray {
+        const indices = this.getIndices(false, forceCopy) ?? [];
+        if (indices.length === 0 && this.isUnIndexed) {
+            // The mesh has no index buffer (a glTF primitive without indices, for example): its vertices are drawn in the order of the buffers
+            return Array.from({ length: this.getTotalVertices() }, (_, index) => index);
+        }
+        return indices;
+    }
+
+    // The range of a sub mesh in the drawn indices
+    private _getDrawnRange(subMesh: SubMesh): { start: number; count: number } {
+        return this.isUnIndexed && !this.getTotalIndices()
+            ? { start: subMesh.verticesStart, count: subMesh.verticesCount }
+            : { start: subMesh.indexStart, count: subMesh.indexCount };
+    }
+
     private _convertToUnIndexedMesh(flattenNormals: boolean = false): Mesh {
         const kinds = this.getVerticesDataKinds().filter((kind) => !this.getVertexBuffer(kind)?.getIsInstanced());
-        const indices = this.getIndices(false, true)!;
+        const indices = this._getDrawnIndices(true);
         const data: { [kind: string]: FloatArray } = {};
 
         const separateVertices = (data: FloatArray, size: number): Float32Array => {
@@ -4959,7 +5078,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const hadCustomBoundingInfo = this._hasCustomBoundingInfo;
 
         // Save previous submeshes
-        const previousSubmeshes = this.geometry ? this.subMeshes.slice(0) : [];
+        const previousSubmeshes = this.geometry ? this.subMeshes.map((subMesh) => ({ subMesh, range: this._getDrawnRange(subMesh) })) : [];
 
         // Cache vertex data
         for (const kind of kinds) {
@@ -5020,9 +5139,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         // Update submeshes
         this.releaseSubMeshes();
-        for (const previousOne of previousSubmeshes) {
+        for (const { subMesh: previousOne, range } of previousSubmeshes) {
             const boundingInfo = previousOne.getBoundingInfo();
-            const subMesh = SubMesh.AddToMesh(previousOne.materialIndex, previousOne.indexStart, previousOne.indexCount, previousOne.indexStart, previousOne.indexCount, this);
+            const subMesh = SubMesh.AddToMesh(previousOne.materialIndex, range.start, range.count, range.start, range.count, this);
             subMesh.setBoundingInfo(boundingInfo);
             subMesh._hasCustomBoundingInfo = previousOne._hasCustomBoundingInfo;
         }
@@ -5579,7 +5698,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (impostor) {
                 serializationObject.physicsMass = impostor.getParam("mass");
                 serializationObject.physicsFriction = impostor.getParam("friction");
-                serializationObject.physicsRestitution = impostor.getParam("mass");
+                serializationObject.physicsRestitution = impostor.getParam("restitution");
                 serializationObject.physicsImpostor = impostor.type;
             }
         }
@@ -5628,7 +5747,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (impostor) {
                     serializationInstance.physicsMass = impostor.getParam("mass");
                     serializationInstance.physicsFriction = impostor.getParam("friction");
-                    serializationInstance.physicsRestitution = impostor.getParam("mass");
+                    serializationInstance.physicsRestitution = impostor.getParam("restitution");
                     serializationInstance.physicsImpostor = impostor.type;
                 }
             }
@@ -6582,6 +6701,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Merge
         const indiceArray: Array<{ start: number; count: number }> = new Array<{ start: number; count: number }>();
         const currentsideOrientation = meshes[0].sideOrientation;
+        let indexOffset = 0;
 
         for (index = 0; index < meshes.length; index++) {
             const mesh = meshes[index];
@@ -6596,9 +6716,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             }
 
             if (subdivideWithSubMeshes || multiMultiMaterials) {
-                const indexOffset = indiceArray.reduce((accumulator, currentValue) => {
-                    return Math.max(accumulator, currentValue.start + currentValue.count);
-                }, 0);
+                const totalIndices = mesh.getTotalIndices() || (mesh.isUnIndexed ? mesh.getTotalVertices() : 0);
 
                 if (multiMultiMaterials) {
                     if (mesh.material) {
@@ -6611,7 +6729,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                             }
                             for (let subIndex = 0; subIndex < mesh.subMeshes.length; subIndex++) {
                                 materialIndexArray.push(materialArray.indexOf(<Material>material.subMaterials[mesh.subMeshes[subIndex].materialIndex]));
-                                indiceArray.push({ start: indexOffset + mesh.subMeshes[subIndex].indexStart, count: mesh.subMeshes[subIndex].indexCount });
+                                const { start, count } = mesh._getDrawnRange(mesh.subMeshes[subIndex]);
+                                indiceArray.push({ start: indexOffset + start, count });
                             }
                         } else {
                             if (materialArray.indexOf(material) < 0) {
@@ -6619,18 +6738,21 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                             }
                             for (let subIndex = 0; subIndex < mesh.subMeshes.length; subIndex++) {
                                 materialIndexArray.push(materialArray.indexOf(material));
-                                indiceArray.push({ start: indexOffset + mesh.subMeshes[subIndex].indexStart, count: mesh.subMeshes[subIndex].indexCount });
+                                const { start, count } = mesh._getDrawnRange(mesh.subMeshes[subIndex]);
+                                indiceArray.push({ start: indexOffset + start, count });
                             }
                         }
                     } else {
                         for (let subIndex = 0; subIndex < mesh.subMeshes.length; subIndex++) {
                             materialIndexArray.push(0);
-                            indiceArray.push({ start: indexOffset + mesh.subMeshes[subIndex].indexStart, count: mesh.subMeshes[subIndex].indexCount });
+                            const { start, count } = mesh._getDrawnRange(mesh.subMeshes[subIndex]);
+                            indiceArray.push({ start: indexOffset + start, count });
                         }
                     }
                 } else {
-                    indiceArray.push({ start: indexOffset, count: mesh.getTotalIndices() });
+                    indiceArray.push({ start: indexOffset, count: totalIndices });
                 }
+                indexOffset += totalIndices;
             }
         }
 
@@ -6659,6 +6781,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const getVertexDataFromMesh = (mesh: Mesh) => {
             const wm = mesh.computeWorldMatrix(true);
             const vertexData = VertexData.ExtractFromMesh(mesh, false, false);
+            vertexData.indices = mesh._getDrawnIndices();
             return { vertexData, transform: wm };
         };
 

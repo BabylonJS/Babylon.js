@@ -1,8 +1,18 @@
+import { NullEngine } from "core/Engines/nullEngine";
 import { Vector3 } from "core/Maths/math.vector";
+import { CreateGround } from "core/Meshes/Builders/groundBuilder";
 import { Mesh } from "core/Meshes/mesh";
 import { Observable } from "core/Misc/observable";
 import { type TransformNode } from "core/Meshes/transformNode";
-import { type IBasePhysicsCollisionEvent, type IPhysicsCollisionEvent, PhysicsEventType, PhysicsMotionType, PhysicsPrestepType } from "core/Physics/v2/IPhysicsEnginePlugin";
+import {
+    type IBasePhysicsCollisionEvent,
+    type IPhysicsCollisionEvent,
+    PhysicsEventType,
+    PhysicsMotionType,
+    PhysicsPrestepType,
+    type PhysicsShapeParameters,
+    PhysicsShapeType,
+} from "core/Physics/v2/IPhysicsEnginePlugin";
 import { HavokPlugin } from "core/Physics/v2/Plugins/havokPlugin";
 import { PhysicsBody } from "core/Physics/v2/physicsBody";
 import { PhysicsRaycastResult } from "core/Physics/physicsRaycastResult";
@@ -12,8 +22,8 @@ import { type IPhysicsPointProximityQuery } from "core/Physics/physicsPointProxi
 import { type IPhysicsShapeProximityCastQuery } from "core/Physics/physicsShapeProximityCastQuery";
 import { type IPhysicsShapeCastQuery } from "core/Physics/physicsShapeCastQuery";
 import { FloatingOriginCurrentScene } from "core/Materials/floatingOriginMatrixOverrides";
-import { type Scene } from "core/scene";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { Scene } from "core/scene";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface TestWorldRegion {
     world: bigint;
@@ -477,5 +487,101 @@ describe("HavokPlugin setShape", () => {
     it("does nothing for a body that holds no Havok body", () => {
         expect(setShape(createBody(0, undefined, []))).toEqual([]);
         expect(setShape(createBody(2, null, []))).toEqual([]);
+    });
+});
+
+describe("HavokPlugin height fields", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    // Creates the shape and returns its samples, where Havok places them for a square grid
+    function createHeightField(parameters: PhysicsShapeParameters): Vector3[] {
+        const samples: Vector3[] = [];
+        const hknp = {
+            HEAPU8: new Uint8Array(1024),
+            _malloc: vi.fn(() => 0),
+            _free: vi.fn(),
+            HP_Shape_CreateHeightField: vi.fn((numX: number, numZ: number, scale: number[], offset: number) => {
+                expect(numX).toBe(numZ);
+                const heights = new Float32Array(hknp.HEAPU8.buffer, offset, numX * numZ);
+                heights.forEach((height, index) => {
+                    const x = (Math.floor(index / numX) - (numX - 1) / 2) * scale[0];
+                    const z = ((index % numX) - (numZ - 1) / 2) * scale[2];
+                    samples.push(new Vector3(x, height * scale[1], z));
+                });
+                return [0, [1n]];
+            }),
+        };
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), { _hknp: hknp, _shapes: new Map() }) as HavokPlugin;
+        plugin.initShape({} as any, PhysicsShapeType.HEIGHTFIELD, parameters);
+        return samples;
+    }
+
+    it.each([
+        { name: "whose lowest point is above its origin", width: 4, height: 4, subdivisionsX: 4, subdivisionsY: 4, lowest: 5 },
+        { name: "whose lowest point is below its origin", width: 4, height: 4, subdivisionsX: 4, subdivisionsY: 4, lowest: -5 },
+        { name: "that is wider than deep", width: 8, height: 4, subdivisionsX: 4, subdivisionsY: 4, lowest: 0 },
+        { name: "that is deeper than wide", width: 4, height: 8, subdivisionsX: 4, subdivisionsY: 4, lowest: 0 },
+        { name: "with more subdivisions along X", width: 4, height: 4, subdivisionsX: 4, subdivisionsY: 2, lowest: 0 },
+        { name: "with more subdivisions along Z", width: 4, height: 4, subdivisionsX: 2, subdivisionsY: 4, lowest: 0 },
+        {
+            name: "that is moved, rotated and scaled",
+            width: 4,
+            height: 4,
+            subdivisionsX: 4,
+            subdivisionsY: 4,
+            lowest: 1,
+            position: [3, 4, 5],
+            angle: Math.PI / 6,
+            scaling: [2, 3, 0.5],
+        },
+    ])("follows the surface of a ground $name", ({ width, height, subdivisionsX, subdivisionsY, lowest, position = [0, 0, 0], angle = 0, scaling = [1, 1, 1] }) => {
+        // Only bends where there are vertices for every subdivision used here
+        const heightAt = (x: number, z: number) => lowest + 3 * Math.abs(x) + 2 * x + 5 * Math.abs(z) - z;
+        const ground = CreateGround("ground", { width, height, subdivisionsX, subdivisionsY, updatable: true }, scene);
+        ground.updateMeshPositions((positions) => {
+            for (let i = 0; i < positions.length; i += 3) {
+                positions[i + 1] = heightAt(positions[i], positions[i + 2]);
+            }
+        });
+        ground.refreshBoundingInfo();
+        ground.position.fromArray(position);
+        ground.rotation.y = angle;
+        ground.scaling.fromArray(scaling);
+
+        const samples = createHeightField({ groundMesh: ground });
+
+        const numSamples = Math.max(subdivisionsX, subdivisionsY) + 1;
+        expect(samples).toHaveLength(numSamples * numSamples);
+        expect(Math.max(...samples.map((sample) => sample.x))).toBeCloseTo((width / 2) * scaling[0], 4);
+        expect(Math.max(...samples.map((sample) => sample.z))).toBeCloseTo((height / 2) * scaling[2], 4);
+        for (const sample of samples) {
+            expect(sample.y).toBeCloseTo(heightAt(sample.x / scaling[0], sample.z / scaling[2]) * scaling[1], 4);
+        }
+    });
+
+    it("reads the given heights in rows along X, from the largest Z to the smallest", () => {
+        const samples = createHeightField({
+            heightFieldSizeX: 2,
+            heightFieldSizeZ: 2,
+            numHeightFieldSamplesX: 3,
+            numHeightFieldSamplesZ: 2,
+            heightFieldData: new Float32Array([1, 2, 3, 5, 6, 7]),
+        });
+
+        const heightsAt = (z: number) => samples.filter((sample) => sample.z === z).map((sample) => sample.y);
+        expect(heightsAt(1)).toEqual([1, 2, 3]);
+        expect(heightsAt(0)).toEqual([3, 4, 5]);
+        expect(heightsAt(-1)).toEqual([5, 6, 7]);
     });
 });

@@ -14,7 +14,7 @@ import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type VideoTexture } from "../Materials/Textures/videoTexture.pure";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { type Effect } from "../Materials/effect.pure";
-import { DataBuffer } from "../Buffers/dataBuffer";
+import { DataBuffer, RecordDataBufferDynamicUpdate } from "../Buffers/dataBuffer";
 import { type Observer, Observable } from "../Misc/observable.pure";
 import {
     type RenderTargetCreationOptions,
@@ -210,6 +210,13 @@ class CommandBufferEncoder {
 
     public finishEncodingCommand() {
         if (!this._commandScopeOwner) {
+            this._submit();
+        }
+    }
+
+    public flushForReadback() {
+        // Outside a scope each command is submitted as soon as it is encoded.
+        if (this._commandScopeOwner) {
             this._submit();
         }
     }
@@ -726,11 +733,9 @@ export class ThinNativeEngine extends ThinEngine {
      * and rethrow the rendering error, as the example shows; ending the scope in a `finally` block would
      * replace the rendering error.
      *
-     * Ordering applies only to encoded commands. Texture readbacks such as `readPixels()`, texture data
-     * uploads and dynamic buffer updates reach native immediately, ahead of commands still queued in the
-     * scope. End the scope before initiating a readback that depends on those commands, or an update whose
-     * order relative to them matters; a readback initiated inside the scope can return stale output even
-     * if it is awaited after the scope ends.
+     * Texture readbacks with `flushRenderer` enabled (the default) submit queued commands without ending
+     * the scope. With flushing disabled a readback can return stale output, even if awaited after the scope
+     * ends. End the scope before texture uploads or dynamic buffer updates whose order matters.
      * @example
      * ```ts
      * engine.beginCommandScope();
@@ -1981,6 +1986,15 @@ export class ThinNativeEngine extends ThinEngine {
      * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/advanced/transparent_rendering
      */
     public override setAlphaMode(mode: number, noDepthWriteChange: boolean = false, targetIndex = 0): void {
+        if (mode === -1) {
+            // No mode was set when it was saved (see AbstractEngine._resetAlphaMode): blending was off
+            mode = Constants.ALPHA_DISABLE;
+            if (this._alphaMode[targetIndex] === mode && !noDepthWriteChange) {
+                // Not for every unchanged mode: a full-screen pass turns the depth write off before it sets its mode
+                this.setDepthWrite(true);
+            }
+        }
+
         if (this._alphaMode[targetIndex] === mode) {
             return;
         }
@@ -5428,6 +5442,7 @@ export class ThinNativeEngine extends ThinEngine {
     }
 
     public override updateDynamicVertexBuffer(vertexBuffer: DataBuffer, data: DataArray, byteOffset = 0, byteLength?: number): void {
+        RecordDataBufferDynamicUpdate(vertexBuffer, data, byteOffset, byteLength);
         const buffer = vertexBuffer as NativeDataBuffer;
         const dataView = data instanceof Array ? new Float32Array(data) : ArrayBuffer.isView(data) ? data : new Uint8Array(data);
         const byteView = new Uint8Array(dataView.buffer, dataView.byteOffset, byteLength ?? dataView.byteLength);
@@ -5830,13 +5845,18 @@ export class ThinNativeEngine extends ThinEngine {
         faceIndex?: number,
         level?: number,
         buffer?: Nullable<ArrayBufferView<ArrayBuffer>>,
-        _flushRenderer?: boolean,
+        flushRenderer = true,
         _noDataConversion?: boolean,
         x?: number,
         y?: number
     ): Promise<ArrayBufferView> {
         if (faceIndex !== undefined && faceIndex !== -1 && (faceIndex < 0 || faceIndex > 5)) {
             throw new Error(`Invalid cubemap face index ${faceIndex}; expected 0-5 or -1.`);
+        }
+
+        // A render target can be read from its onAfterRender callback, before the scene's scope ends.
+        if (flushRenderer) {
+            this._commandBufferEncoder.flushForReadback();
         }
 
         return (

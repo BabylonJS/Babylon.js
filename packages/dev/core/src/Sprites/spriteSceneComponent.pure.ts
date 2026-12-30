@@ -115,7 +115,8 @@ export class SpriteSceneComponent implements ISceneComponent {
 
             if (pickResult && pickResult.hit && pickResult.pickedSprite) {
                 scene.setPointerOverSprite(pickResult.pickedSprite);
-                if (!scene.doNotHandleCursors && element) {
+                // An OffscreenCanvas has no style
+                if (!scene.doNotHandleCursors && element?.style) {
                     if (scene._pointerOverSprite && scene._pointerOverSprite.actionManager && scene._pointerOverSprite.actionManager.hoverCursor) {
                         element.style.cursor = scene._pointerOverSprite.actionManager.hoverCursor;
                     } else {

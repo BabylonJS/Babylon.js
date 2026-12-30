@@ -84,7 +84,8 @@ export class ClusteredLightContainer extends Light {
         }
 
         if (light.getTypeID() === LightConstants.LIGHTTYPEID_POINTLIGHT) {
-            return true;
+            // Extra texture bindings per light are not supported
+            return !(<PointLight>light).iesProfileTexture;
         }
 
         if (light.getTypeID() === LightConstants.LIGHTTYPEID_SPOTLIGHT) {

@@ -1,5 +1,6 @@
 #include<sceneUboDeclaration>
 #include<meshUboDeclaration>
+#include<clipPlaneVertexDeclaration>
 attribute splatIndex0: vec4f;
 attribute splatIndex1: vec4f;
 attribute splatIndex2: vec4f;
@@ -70,4 +71,6 @@ fn main(input : VertexInputs) -> FragmentInputs {
         vertexOutputs.vDepthMetric = ((vertexOutputs.position.z + uniforms.depthValues.x) / (uniforms.depthValues.y));
     #endif
 #endif
+
+#include<clipPlaneVertex>
 }

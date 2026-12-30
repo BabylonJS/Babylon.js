@@ -1,4 +1,5 @@
 #include<__decl__gaussianSplattingVertex>
+#include<clipPlaneVertexDeclaration>
 
 uniform vec2 invViewport;
 uniform vec2 dataTextureSize;
@@ -40,7 +41,7 @@ void main(void) {
     mat4 splatWorld = world;
 #endif
 
-    vec4 worldPosGS = splatWorld * vec4(splat.center.xyz, 1.0);
+    vec4 worldPos = splatWorld * vec4(splat.center.xyz, 1.0);
 
     vPosition = position.xy;
     vColor = splat.color;
@@ -51,7 +52,7 @@ void main(void) {
     vColor.w *= partVisibility[splat.partIndex];
 #endif
 
-    gl_Position = gaussianSplatting(position.xy, worldPosGS.xyz, vec2(1.,1.), covA, covB, splatWorld, view, projection);
+    gl_Position = gaussianSplatting(position.xy, worldPos.xyz, vec2(1.,1.), covA, covB, splatWorld, view, projection);
 #ifdef DEPTH_RENDER
     #ifdef USE_REVERSE_DEPTHBUFFER
         vDepthMetric = ((-gl_Position.z + depthValues.x) / (depthValues.y));
@@ -60,4 +61,6 @@ void main(void) {
         vDepthMetric = ((gl_Position.z + depthValues.x) / (depthValues.y));
     #endif
 #endif
+
+#include<clipPlaneVertex>
 }

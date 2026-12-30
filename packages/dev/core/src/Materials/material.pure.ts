@@ -246,10 +246,25 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         options?: ICustomShaderNameResolveOptions
     ) => string;
 
+    private _shadowDepthWrapper: Nullable<ShadowDepthWrapper> = null;
+
     /**
      * Custom shadow depth material to use for shadow rendering instead of the in-built one
      */
-    public shadowDepthWrapper: Nullable<ShadowDepthWrapper> = null;
+    public get shadowDepthWrapper(): Nullable<ShadowDepthWrapper> {
+        return this._shadowDepthWrapper;
+    }
+
+    public set shadowDepthWrapper(value: Nullable<ShadowDepthWrapper>) {
+        if (this._shadowDepthWrapper === value) {
+            return;
+        }
+        const previous = this._shadowDepthWrapper;
+        this._shadowDepthWrapper = value;
+        value?._addUser(this);
+        // Last: it can dispose the base material of the previous wrapper, and an observer can then dispose this material
+        previous?._removeUser(this);
+    }
 
     /**
      * Gets or sets a boolean indicating that the material is allowed (if supported) to do shader hot swapping.
@@ -1193,6 +1208,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public _indexInSceneMaterialArray = -1;
 
     /** @internal */
+    public _isMaterialDisposed = false;
+
+    /** @internal */
     public meshMap: Nullable<{ [id: string]: AbstractMesh | undefined }> = null;
 
     /** @internal */
@@ -1482,6 +1500,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         return this._transparencyMode != null;
     }
 
+    /**
+     * Gets the transparency mode as it was set, or null if none is. Unlike the transparencyMode getter, which a subclass can
+     * make report a default mode, it tells an unset mode from an explicit one.
+     * @returns the transparency mode that was set, or null
+     * @internal
+     */
+    public _getExplicitTransparencyMode(): Nullable<number> {
+        return this._transparencyMode;
+    }
+
     protected get _transparencyModeIsBlend(): boolean {
         return this._transparencyMode === Material.MATERIAL_ALPHABLEND || this._transparencyMode === Material.MATERIAL_ALPHATESTANDBLEND;
     }
@@ -1605,6 +1633,19 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @internal
      */
     public _alphaTestsAllPassesAlike(): boolean {
+        return false;
+    }
+
+    /**
+     * Gets whether the material's alpha test discards every fragment of the mesh because it compares constants alone,
+     * without a texture, and they fall below the cutoff. The shadow generator, the depth renderer and the geometry buffer
+     * renderer only alpha test with a texture, so they leave such a mesh out rather than draw it whole.
+     * @param mesh defines the mesh to check
+     * @returns true if the alpha test discards the whole mesh
+     * @internal
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _alphaTestDiscardsMesh(mesh: AbstractMesh): boolean {
         return false;
     }
 
@@ -2477,6 +2518,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * @param notBoundToMesh specifies if the material that is being disposed is known to be not bound to any mesh
      */
     public dispose(_forceDisposeEffect?: boolean, forceDisposeTextures?: boolean, notBoundToMesh?: boolean): void {
+        this._isMaterialDisposed = true;
         const scene = this.getScene();
         // Animations
         scene.stopAnimation(this);
@@ -2542,6 +2584,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         if (this._eventInfo) {
             this._eventInfo = {} as any;
         }
+
+        this._shadowDepthWrapper?._removeUser(this);
     }
 
     private _disposeMeshResources(mesh: AbstractMesh | undefined) {

@@ -1,11 +1,15 @@
+import { AssetContainer } from "core/assetContainer";
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
-import { Vector3 } from "core/Maths/math.vector";
+import { Plane } from "core/Maths/math.plane";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { type Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { type Material } from "core/Materials/material";
 import { type ShaderMaterial } from "core/Materials/shaderMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
@@ -313,8 +317,286 @@ describe("GaussianSplattingMaterial shared attributes", () => {
         }
 
         expect(sharedUniforms).toEqual(sharedUniformsSnapshot);
-        expect(depthMaterial.options.uniforms).toBe(sharedUniforms);
+        expect(depthMaterial.options.uniforms).not.toContain("vp_position_info");
         const options = createEffect.mock.calls[0][1] as IEffectCreationOptions;
         expect(options.uniformsNames).toContain("vp_position_info");
+    });
+});
+
+describe("GaussianSplattingMaterial depth clip planes", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let mesh: GaussianSplattingMesh;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+        mesh = new GaussianSplattingMesh("gs", null, scene);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const makeDepthMaterial = (shaderLanguage: ShaderLanguage) => (mesh.material as GaussianSplattingMaterial).makeDepthRenderingMaterial(scene, shaderLanguage);
+    const makeShadowDepthMaterial = (shaderLanguage: ShaderLanguage) =>
+        GaussianSplattingMaterial["_MakeGaussianSplattingShadowDepthWrapper"](scene, shaderLanguage).baseMaterial as ShaderMaterial;
+
+    it.each([
+        ["depth material in GLSL", makeDepthMaterial, ShaderLanguage.GLSL],
+        ["depth material in WGSL", makeDepthMaterial, ShaderLanguage.WGSL],
+        ["shadow depth material in GLSL", makeShadowDepthMaterial, ShaderLanguage.GLSL],
+        ["shadow depth material in WGSL", makeShadowDepthMaterial, ShaderLanguage.WGSL],
+    ])("clips the %s with the planes of the scene", async (_name, makeMaterial, shaderLanguage) => {
+        const material = makeMaterial(shaderLanguage);
+        material.isReady(mesh);
+        expect(material._getDrawWrapper().effect!.defines).not.toContain("CLIPPLANE");
+
+        scene.clipPlane = new Plane(1, 0, 0, 0);
+        scene.clipPlane3 = new Plane(0, 1, 0, 0);
+        material.isReady(mesh);
+        const effect = material._getDrawWrapper().effect!;
+        await effect.whenCompiledAsync();
+
+        const defines = effect.defines.split("\n");
+        expect(defines).toContain("#define CLIPPLANE");
+        expect(defines).not.toContain("#define CLIPPLANE2");
+        expect(defines).toContain("#define CLIPPLANE3");
+        expect(effect.getUniformNames()).toEqual(expect.arrayContaining(["vClipPlane", "vClipPlane3"]));
+        // The null engine resolves the includes of the shaders, not their conditions
+        expect(effect.vertexSourceCode).toMatch(/fClipDistance3\s*=\s*dot\(worldPos,\s*(uniforms\.)?vClipPlane3\)/);
+        expect(effect.fragmentSourceCode).toMatch(/fClipDistance3\s*>\s*0\.0\)\s*{\s*discard;/);
+    });
+
+    it.each([
+        ["depth material", makeDepthMaterial],
+        ["shadow depth material", makeShadowDepthMaterial],
+    ])("clips the %s with the planes of the splat material before those of the scene", (_name, makeMaterial) => {
+        const material = makeMaterial(ShaderLanguage.GLSL);
+        scene.clipPlane = new Plane(1, 0, 0, 1);
+        scene.clipPlane2 = new Plane(1, 0, 0, 2);
+        mesh.material!.clipPlane = new Plane(0, 1, 0, 3);
+        mesh.material!.clipPlane3 = new Plane(0, 1, 0, 4);
+        material.isReady(mesh);
+        const effect = material._getDrawWrapper().effect!;
+        const setFloat4 = vi.spyOn(effect, "setFloat4");
+        scene.setTransformMatrix(Matrix.Identity(), Matrix.Identity());
+        material.bind(Matrix.Identity(), mesh, effect);
+
+        expect(setFloat4.mock.calls.filter(([name]) => name.startsWith("vClipPlane"))).toEqual([
+            ["vClipPlane", 0, 1, 0, 3],
+            ["vClipPlane2", 1, 0, 0, 2],
+            ["vClipPlane3", 0, 1, 0, 4],
+        ]);
+
+        mesh.material!.clipPlane = null;
+        mesh.material!.clipPlane3 = null;
+        material.isReady(mesh);
+        expect(material._getDrawWrapper().effect!.defines).not.toContain("CLIPPLANE3");
+    });
+});
+
+describe("GaussianSplattingMaterial shadow depth material", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const materialNames = () => scene.materials.map((material) => material.name).sort();
+
+    it("leaves the scene when the material is disposed, also with its mesh", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const clone = material.clone("clone");
+        const mesh = new GaussianSplattingMesh("splats", null, scene);
+
+        material.dispose();
+        expect(materialNames()).toEqual(["clone", "gaussianSplattingDepth", "gaussianSplattingDepth", "splats_material"]);
+
+        clone.dispose();
+        mesh.dispose();
+        expect(materialNames()).toEqual([]);
+    });
+
+    it("is disposed once, when the material is disposed twice", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const wrapper = material.shadowDepthWrapper!;
+        const disposeWrapper = vi.spyOn(wrapper, "dispose");
+        const disposeBaseMaterial = vi.spyOn(wrapper.baseMaterial, "dispose");
+
+        material.dispose();
+        material.dispose();
+
+        expect(disposeWrapper).toHaveBeenCalledTimes(1);
+        expect(disposeBaseMaterial).toHaveBeenCalledTimes(1);
+    });
+
+    it("is disposed without a wrapper that replaced it", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const other = new GaussianSplattingMaterial("other", scene);
+        const wrapper = other.shadowDepthWrapper!;
+        const disposeWrapper = vi.spyOn(wrapper, "dispose");
+        material.shadowDepthWrapper = wrapper;
+
+        material.dispose();
+
+        expect(disposeWrapper).not.toHaveBeenCalled();
+        expect(materialNames()).toEqual(["gaussianSplattingDepth", "other"]);
+        expect(scene.materials).toContain(wrapper.baseMaterial);
+    });
+
+    it("is kept until the last material that uses its wrapper is disposed", () => {
+        // Like the materials of a loaded asset container, these are not in the materials of the scene
+        scene._executeWithBlockedEntityCollection(true, () => {
+            const material = new GaussianSplattingMaterial("material", scene);
+            const wrapper = material.shadowDepthWrapper!;
+            const depthMaterial = wrapper.baseMaterial;
+            const disposeBaseMaterial = vi.spyOn(depthMaterial, "dispose");
+            const first = new GaussianSplattingMaterial("first", scene);
+            const second = new GaussianSplattingMaterial("second", scene);
+            first.shadowDepthWrapper = wrapper;
+            second.shadowDepthWrapper = wrapper;
+            // Changes nothing
+            second.shadowDepthWrapper = wrapper;
+
+            material.dispose();
+            first.dispose();
+
+            expect(disposeBaseMaterial).not.toHaveBeenCalled();
+            // What the wrapper needs to build the depth effect, and its base material to bind the splats
+            expect(depthMaterial.onEffectCreatedObservable.hasObservers()).toBe(true);
+            expect(depthMaterial.onBindObservable.hasObservers()).toBe(true);
+
+            second.dispose();
+            expect(disposeBaseMaterial).toHaveBeenCalledTimes(1);
+        });
+    });
+
+    it("is disposed when the last material that uses its wrapper takes another one", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        const borrower = new GaussianSplattingMaterial("borrower", scene);
+        const ownWrapper = borrower.shadowDepthWrapper;
+        borrower.shadowDepthWrapper = material.shadowDepthWrapper;
+        material.dispose();
+        expect(scene.materials).toContain(depthMaterial);
+
+        borrower.shadowDepthWrapper = ownWrapper;
+
+        expect(scene.materials).not.toContain(depthMaterial);
+        expect(materialNames()).toEqual(["borrower", "gaussianSplattingDepth"]);
+    });
+
+    it("is released by a material that is disposed while it takes its wrapper", () => {
+        const previous = new GaussianSplattingMaterial("previous", scene);
+        const material = new GaussianSplattingMaterial("material", scene);
+        const borrower = new GaussianSplattingMaterial("borrower", scene);
+        borrower.shadowDepthWrapper = previous.shadowDepthWrapper;
+        previous.shadowDepthWrapper!.baseMaterial.onDisposeObservable.add(() => borrower.dispose());
+        previous.dispose();
+
+        borrower.shadowDepthWrapper = material.shadowDepthWrapper;
+        material.dispose();
+
+        expect(materialNames()).toEqual([]);
+    });
+
+    it("is kept while the material that created it does not use its wrapper", () => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const wrapper = material.shadowDepthWrapper;
+
+        material.shadowDepthWrapper = null;
+        expect(materialNames()).toEqual(["gaussianSplattingDepth", "material"]);
+
+        material.shadowDepthWrapper = wrapper;
+        material.dispose();
+        expect(materialNames()).toEqual([]);
+    });
+
+    const starts: [string, (material: Material, depthMaterial: Material) => void][] = [
+        ["the material", (material) => material.dispose()],
+        ["the depth material", (_, depthMaterial) => depthMaterial.dispose()],
+    ];
+
+    it.each(starts)("is removed once, like the material, when its disposal disposes the material, starting with %s", (_, dispose) => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        depthMaterial.onDisposeObservable.add(() => material.dispose());
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((removedMaterial) => removed.push(removedMaterial));
+
+        dispose(material, depthMaterial);
+
+        expect(removed).toHaveLength(2);
+        expect(new Set(removed)).toEqual(new Set([material, depthMaterial]));
+        expect(materialNames()).toEqual([]);
+    });
+
+    it.each(starts)("is removed once, like the material, when its removal from the scene disposes the material, starting with %s", (_, dispose) => {
+        const material = new GaussianSplattingMaterial("material", scene);
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((removedMaterial) => {
+            removed.push(removedMaterial);
+            if (removedMaterial === depthMaterial) {
+                material.dispose();
+            }
+        });
+
+        dispose(material, depthMaterial);
+
+        expect(removed).toHaveLength(2);
+        expect(new Set(removed)).toEqual(new Set([material, depthMaterial]));
+        expect(materialNames()).toEqual([]);
+    });
+
+    it.each<[string, () => Scene | AssetContainer]>([
+        ["scene", () => scene],
+        [
+            "asset container",
+            () => {
+                const container = new AssetContainer(scene);
+                container.moveAllFromScene();
+                return container;
+            },
+        ],
+    ])("is disposed once with its %s", (_, getOwner) => {
+        const first = new StandardMaterial("first", scene);
+        new GaussianSplattingMaterial("a", scene);
+        // The last material of the scene takes the place of the one that leaves it
+        first.dispose();
+        new GaussianSplattingMaterial("b", scene);
+        const owner = getOwner();
+        const materials = owner.materials.slice();
+        expect(materials.map((material) => material.name)).toEqual(["gaussianSplattingDepth", "a", "b", "gaussianSplattingDepth"]);
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((material) => removed.push(material));
+
+        owner.dispose();
+
+        expect(removed).toHaveLength(4);
+        expect(new Set(removed)).toEqual(new Set(materials));
+    });
+
+    it("is removed once, like the material, when the scene is disposed with their mesh", () => {
+        // The scene disposes the materials first: then the mesh disposes its material again
+        const mesh = new GaussianSplattingMesh("splats", null, scene);
+        const material = mesh.material!;
+        const depthMaterial = material.shadowDepthWrapper!.baseMaterial;
+        const removed: Material[] = [];
+        scene.onMaterialRemovedObservable.add((removedMaterial) => removed.push(removedMaterial));
+
+        scene.dispose();
+
+        expect(removed).toHaveLength(2);
+        expect(new Set(removed)).toEqual(new Set([material, depthMaterial]));
     });
 });

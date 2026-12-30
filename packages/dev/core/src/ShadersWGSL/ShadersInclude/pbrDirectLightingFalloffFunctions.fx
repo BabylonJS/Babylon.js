@@ -22,11 +22,27 @@ fn computeDistanceLightFalloff_GLTF(lightDistanceSquared: f32, inverseSquaredRan
     return lightDistanceFalloff;
 }
 
-fn computeDirectionalLightFalloff_IES(lightDirection: vec3f, directionToLightCenterW: vec3f, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler) -> f32
+// The IES profile of the light, in the direction of the surface: see getIESAttenuation in lightsFragmentFunctions.
+fn computeDirectionalLightFalloff_IES(directionToLightCenterW: vec3f, iesLightMatrix: mat4x4f, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler) -> f32
 {
-    var cosAngle: f32 = dot(-lightDirection, directionToLightCenterW);
-	var angle = acos(cosAngle) / PI;
-	return textureSampleLevel(iesLightTexture, iesLightTextureSampler, vec2f(angle, 0), 0.).r;
+    // iesLightMatrix takes the direction from the light to the surface to the photometric frame of the light: z at the vertical
+    // angle 0 and x at the horizontal angle 0. The profile's u follows the vertical angle and its v the horizontal angle.
+    var photometricDirection: vec3f = (iesLightMatrix * vec4f(-directionToLightCenterW, 0.)).xyz;
+    // The first and last columns hold the poles at their centers: read between them, so that the wrap doesn't blend the poles. The
+    // last element of iesLightMatrix is the width of the profile.
+    var profileWidth: f32 = iesLightMatrix[3][3];
+    var verticalAngle: f32 = (acos(clamp(photometricDirection.z, -1., 1.)) / PI * (profileWidth - 1.) + 0.5) / profileWidth;
+    // acos of the normalized x is defined wherever the direction is off the vertical axis, where every horizontal angle gives
+    // the same direction, and the sign of y picks the half turn.
+    var horizontalLength: f32 = length(photometricDirection.xy);
+    var horizontalAngle: f32 = 0.;
+    if (horizontalLength > 0.) {
+        horizontalAngle = acos(clamp(photometricDirection.x / horizontalLength, -1., 1.)) / (2. * PI);
+    }
+    if (photometricDirection.y < 0.) {
+        horizontalAngle = 1. - horizontalAngle;
+    }
+    return textureSampleLevel(iesLightTexture, iesLightTextureSampler, vec2f(verticalAngle, horizontalAngle), 0.).r;
 }
 
 fn computeDistanceLightFalloff(lightOffset: vec3f, lightDistanceSquared: f32, range: f32, inverseSquaredRange: f32) -> f32

@@ -25,6 +25,7 @@ import { type WebXRSpaceWarp } from "./features/WebXRSpaceWarp";
 import { type WebXRTrackedSources } from "./features/WebXRTrackedSources";
 import { type IWebXRWalkingLocomotionOptions, type WebXRWalkingLocomotion } from "./features/WebXRWalkingLocomotion";
 import { _ConsumeWebXRFeatureSpecificDisableWarning } from "./webXRFeatureWarningRegistry";
+import { IsWebGPUXRSupported } from "./webXRGraphicsBinding";
 import { type WebXRSessionManager } from "./webXRSessionManager";
 
 /**
@@ -730,17 +731,20 @@ export class WebXRFeaturesManager implements IDisposable {
      * @returns an extended XRSessionInit object
      */
     public async _extendXRSessionInitObject(xrSessionInit: XRSessionInit): Promise<XRSessionInit> {
+        const canUseOptionalWebGPULayers = Boolean(this._xrSessionManager.scene?.getEngine()?.isWebGPU && IsWebGPUXRSupported());
         const enabledFeatures = this.getEnabledFeatures();
         for (const featureName of enabledFeatures) {
             const feature = this._features[featureName];
             const nativeName = feature.featureImplementation.xrNativeFeatureName;
             if (nativeName) {
-                if (feature.required) {
+                const requestAsRequired =
+                    feature.required && !(canUseOptionalWebGPULayers && featureName === WebXRFeatureName.LAYERS && !xrSessionInit.requiredFeatures?.includes(nativeName));
+                if (requestAsRequired) {
                     xrSessionInit.requiredFeatures = xrSessionInit.requiredFeatures || [];
                     if (xrSessionInit.requiredFeatures.indexOf(nativeName) === -1) {
                         xrSessionInit.requiredFeatures.push(nativeName);
                     }
-                } else {
+                } else if (!xrSessionInit.requiredFeatures || xrSessionInit.requiredFeatures.indexOf(nativeName) === -1) {
                     xrSessionInit.optionalFeatures = xrSessionInit.optionalFeatures || [];
                     if (xrSessionInit.optionalFeatures.indexOf(nativeName) === -1) {
                         xrSessionInit.optionalFeatures.push(nativeName);

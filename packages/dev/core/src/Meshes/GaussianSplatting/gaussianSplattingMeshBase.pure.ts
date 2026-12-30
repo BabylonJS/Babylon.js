@@ -19,6 +19,7 @@ import { InternalTextureSource, type InternalTexture } from "core/Materials/Text
 import { Constants } from "core/Engines/constants";
 import { FromHalfFloat, ToHalfFloat } from "core/Misc/textureTools";
 import { type Material } from "core/Materials/material.pure";
+import { type ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type Effect } from "core/Materials/effect.pure";
 import { Scalar } from "core/Maths/math.scalar";
 import { runCoroutineSync, runCoroutineAsync, createYieldingScheduler, type Coroutine } from "core/Misc/coroutine";
@@ -251,7 +252,9 @@ const enum PLYType {
     INT,
     UINT,
     DOUBLE,
+    CHAR,
     UCHAR,
+    SHORT,
     USHORT,
     UNDEFINED,
 }
@@ -2387,6 +2390,15 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     /**
+     * Releases the vertex array objects recorded for an effect. The inner per-camera meshes draw the splats, each with its own geometry.
+     * @param effect the effect
+     * @internal
+     */
+    public _releaseVertexArrayObjects(effect?: Nullable<Effect>): void {
+        this._cameraViewInfos.forEach((cameraViewInfo) => cameraViewInfo.mesh.geometry?._releaseVertexArrayObject(effect));
+    }
+
+    /**
      * Draws the inner per-camera mesh for one render pass. Subclasses may replace selected passes.
      * @param mesh inner per-camera mesh carrying the sorted splat geometry
      * @param subMesh the submesh to draw
@@ -2418,15 +2430,26 @@ export class GaussianSplattingMeshBase extends Mesh {
     private static _TypeNameToEnum(name: string): PLYType {
         switch (name) {
             case "float":
+            case "float32":
                 return PLYType.FLOAT;
             case "int":
+            case "int32":
                 return PLYType.INT;
             case "uint":
+            case "uint32":
                 return PLYType.UINT;
             case "double":
+            case "float64":
                 return PLYType.DOUBLE;
+            case "char":
+            case "int8":
+                return PLYType.CHAR;
             case "uchar":
+            case "uint8":
                 return PLYType.UCHAR;
+            case "short":
+            case "int16":
+                return PLYType.SHORT;
             case "ushort":
             case "uint16":
                 return PLYType.USHORT;
@@ -2667,20 +2690,73 @@ export class GaussianSplattingMeshBase extends Mesh {
 
         return PLYValue.UNDEFINED;
     }
+
+    /**
+     * Size in bytes of the PLY property types
+     * @internal
+     */
+    static readonly _PlyTypeSizes: Readonly<Record<string, number>> = {
+        char: 1,
+        int8: 1,
+        uchar: 1,
+        uint8: 1,
+        short: 2,
+        int16: 2,
+        ushort: 2,
+        uint16: 2,
+        int: 4,
+        int32: 4,
+        uint: 4,
+        uint32: 4,
+        float: 4,
+        float32: 4,
+        double: 8,
+        float64: 8,
+        list: 0,
+    };
+
+    /**
+     * Finds the header of a PLY file and decodes it
+     * @param data the loaded buffer
+     * @returns the header text before "end_header" and the offset in bytes of the data, or null when the data is not a PLY file
+     * @internal
+     */
+    static _DecodePlyHeader(data: ArrayBuffer): Nullable<{ header: string; dataOffset: number }> {
+        const ubuf = new Uint8Array(data);
+        const headerEnd = "end_header\n";
+        // A PLY header has no size limit. Other data is only probed at its start so large raw splat files are not scanned.
+        const isPly = ubuf[0] === 0x70 && ubuf[1] === 0x6c && ubuf[2] === 0x79 && ubuf[3] === 0x0a; // "ply\n"
+        const searchLength = isPly ? ubuf.length : Math.min(ubuf.length, 1024 * 10);
+
+        for (let start = 0; start <= searchLength - headerEnd.length; start++) {
+            let length = 0;
+            while (length < headerEnd.length && ubuf[start + length] === headerEnd.charCodeAt(length)) {
+                length++;
+            }
+            if (length === headerEnd.length) {
+                return { header: new TextDecoder().decode(ubuf.slice(0, start)), dataOffset: start + length };
+            }
+        }
+
+        if (isPly) {
+            throw new Error("PLY header has no end_header line.");
+        }
+
+        return null;
+    }
+
     /**
      * Parse a PLY file header and returns metas infos on splats and chunks
      * @param data the loaded buffer
      * @returns a PLYHeader
      */
     static ParseHeader(data: ArrayBuffer): PLYHeader | null {
-        const ubuf = new Uint8Array(data);
-        const header = new TextDecoder().decode(ubuf.slice(0, 1024 * 10));
-        const headerEnd = "end_header\n";
-        const headerEndIndex = header.indexOf(headerEnd);
-        if (headerEndIndex < 0 || !header) {
+        const plyHeader = GaussianSplattingMeshBase._DecodePlyHeader(data);
+        if (!plyHeader) {
             // standard splat
             return null;
         }
+        const { header, dataOffset } = plyHeader;
         const vertexCount = parseInt(/element vertex (\d+)\n/.exec(header)![1]);
         const chunkElement = /element chunk (\d+)\n/.exec(header);
         let chunkCount = 0;
@@ -2689,17 +2765,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
         let rowVertexOffset = 0;
         let rowChunkOffset = 0;
-        const offsets: Record<string, number> = {
-            double: 8,
-            int: 4,
-            uint: 4,
-            float: 4,
-            short: 2,
-            ushort: 2,
-            uint16: 2,
-            uchar: 1,
-            list: 0,
-        };
+        const offsets = GaussianSplattingMeshBase._PlyTypeSizes;
 
         const enum ElementMode {
             Vertex = 0,
@@ -2710,7 +2776,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         let chunkMode = ElementMode.Chunk;
         const vertexProperties: PlyProperty[] = [];
         const chunkProperties: PlyProperty[] = [];
-        const filtered = header.slice(0, headerEndIndex).split("\n");
+        const filtered = header.split("\n");
         let shDegree = 0;
         let hasSeparateShRows = false;
         for (const prop of filtered) {
@@ -2760,7 +2826,6 @@ export class GaussianSplattingMeshBase extends Mesh {
             }
         }
 
-        const dataOffset = headerEndIndex + headerEnd.length;
         const availableBytes = data.byteLength - dataOffset;
         const availableChunkCount = rowChunkOffset > 0 ? Math.floor(availableBytes / rowChunkOffset) : 0;
         if (chunkCount > availableChunkCount) {
@@ -2926,8 +2991,14 @@ export class GaussianSplattingMeshBase extends Mesh {
                 case PLYType.DOUBLE:
                     value = dataView.getFloat64(offset.value + property.offset, true);
                     break;
+                case PLYType.CHAR:
+                    value = dataView.getInt8(offset.value + property.offset);
+                    break;
                 case PLYType.UCHAR:
                     value = dataView.getUint8(offset.value + property.offset);
+                    break;
+                case PLYType.SHORT:
+                    value = dataView.getInt16(offset.value + property.offset, true);
                     break;
                 case PLYType.USHORT:
                     value = FromHalfFloat(dataView.getUint16(offset.value + property.offset, true));
@@ -4820,6 +4891,20 @@ export class GaussianSplattingMeshBase extends Mesh {
      * @internal
      */
     public bindExtraEffectUniforms(_effect: Effect): void {}
+
+    /**
+     * Creates a material that renders the depth of the splats, whatever the material of the mesh is.
+     * @param shaderLanguage GLSL or WGSL
+     * @param alphaBlendedDepth whether to enable alpha blended depth rendering
+     * @returns depth rendering material
+     * @internal
+     */
+    public _makeDepthRenderingMaterial(shaderLanguage: ShaderLanguage, alphaBlendedDepth: boolean): Material {
+        const material = this.material;
+        return material instanceof GaussianSplattingMaterial
+            ? material.makeDepthRenderingMaterial(this._scene, shaderLanguage, alphaBlendedDepth, this.isCompound)
+            : GaussianSplattingMaterial._MakeDepthRenderingMaterial(this._scene, shaderLanguage, alphaBlendedDepth, this.isCompound);
+    }
 
     /**
      * Processes all splats from a source GaussianSplattingMesh directly into the destination

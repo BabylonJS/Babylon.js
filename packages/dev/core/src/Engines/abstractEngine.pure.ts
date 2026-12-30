@@ -34,6 +34,7 @@ import { type IStencilStateProperties, type IStencilState } from "../States/ISte
 import { type DrawWrapper } from "../Materials/drawWrapper";
 import { type IDrawContext } from "./IDrawContext";
 import { type VertexBuffer } from "../Meshes/buffer";
+import { type IWebGPUVertexStateCacheHolder } from "../Buffers/buffer.pure";
 import { type IAudioEngine } from "../Audio/Interfaces/IAudioEngine";
 import { type WebRequest } from "core/Misc/webRequest";
 import { type PerformanceMonitor } from "core/Misc/performanceMonitor";
@@ -285,6 +286,10 @@ export abstract class AbstractEngine {
     protected _cachedIndexBuffer: Nullable<DataBuffer>;
     /** @internal */
     protected _cachedEffectForVertexBuffers: Nullable<Effect>;
+    /** @internal */
+    public _currentBoundVertexBuffers: Nullable<{ [key: string]: Nullable<VertexBuffer> }> = null;
+    /** @internal */
+    public _currentBoundVertexStateCache: Nullable<IWebGPUVertexStateCacheHolder> = null;
     /** @internal */
     public _currentRenderTarget: Nullable<RenderTargetWrapper> = null;
     /** @internal */
@@ -1175,7 +1180,7 @@ export abstract class AbstractEngine {
         return false;
     }
 
-    protected _processFrame(timestamp?: number) {
+    protected _processFrame(timestamp?: number, suppressRendering = false) {
         this._frameHandler = 0;
 
         if (!this._contextWasLost && !this._isOverFrameTime(timestamp)) {
@@ -1189,7 +1194,7 @@ export abstract class AbstractEngine {
                 this.beginFrame();
 
                 // Child canvases
-                if (!this.skipFrameRender && !this._renderViews()) {
+                if (!suppressRendering && !this.skipFrameRender && !this._renderViews()) {
                     // Main frame
                     this._renderFrame();
                 }
@@ -1201,8 +1206,8 @@ export abstract class AbstractEngine {
     }
 
     /** @internal */
-    public _renderLoop(timestamp?: number): void {
-        this._processFrame(timestamp);
+    public _renderLoop(timestamp?: number, suppressRendering = false): void {
+        this._processFrame(timestamp, suppressRendering);
 
         // The first condition prevents queuing another frame if we no longer have active render loops (e.g., if
         // `stopRenderLoop` is called mid frame). The second condition prevents queuing another frame if one has
@@ -2122,7 +2127,8 @@ export abstract class AbstractEngine {
                                     done();
                                     return false;
                                 },
-                                samplingMode
+                                // the loader can change it to one the device supports for the format of the data
+                                texture.samplingMode
                             );
                         }
                     },
@@ -2680,6 +2686,11 @@ export abstract class AbstractEngine {
      * @internal
      */
     public abstract _releaseBuffer(buffer: DataBuffer): boolean;
+
+    /**
+     * @internal
+     */
+    public _releaseVertexStateCache(_vertexStateCache: IWebGPUVertexStateCacheHolder, _vertexBuffers?: { [key: string]: Nullable<VertexBuffer> }): void {}
 
     /**
      * Create a dynamic uniform buffer

@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
+import { ThinEngine } from "core/Engines/thinEngine";
+import { type RenderTargetCreationOptions } from "core/Materials/Textures/textureCreationOptions";
+import { WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { _KTXTextureLoader } from "core/Materials/Textures/Loaders/ktxTextureLoader";
+import { MirrorTexture } from "core/Materials/Textures/mirrorTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Texture } from "core/Materials/Textures/texture";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import "core/Materials/colorCurves";
 import { Scene } from "core/scene";
 
 interface PendingTexture {
@@ -526,5 +533,317 @@ describe("Texture.clone of a shared image", () => {
         expect(scene.textures.length).toBe(textures);
         source.dispose();
         expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
+});
+
+describe("Texture serialization of how the image is loaded", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const loadArguments = (create: { mock: { lastCall?: unknown[] } }) => {
+        const args = create.mock.lastCall!;
+        return { url: args[0], format: args[9], forcedExtension: args[10], mimeType: args[11] };
+    };
+
+    it("loads a parsed deferred texture with the format, forced extension and mime type of the serialized deferred texture", () => {
+        scene.useDelayedTextureLoading = true;
+        const source = new Texture("color.bin", scene, { format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+        expect(source.delayLoadState).toBe(Constants.DELAYLOADSTATE_NOTLOADED);
+
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.format).toBe(Constants.TEXTUREFORMAT_R);
+        expect(serialized.forcedExtension).toBe(".ktx2");
+        expect(serialized.mimeType).toBe("image/ktx2");
+
+        const create = vi.spyOn(engine, "createTexture");
+        const parsed = Texture.Parse(serialized, scene, "") as Texture;
+        expect(parsed.delayLoadState).toBe(Constants.DELAYLOADSTATE_NOTLOADED);
+        expect(create).not.toHaveBeenCalled();
+        parsed.delayLoad();
+
+        expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+        // and serializing the parsed texture gives the same description
+        expect(JSON.parse(JSON.stringify(parsed.serialize()))).toMatchObject({ format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+    });
+
+    it("loads a parsed texture with the format, forced extension and mime type of the serialized loaded texture", () => {
+        const source = new Texture("color.bin", scene, { format: Constants.TEXTUREFORMAT_RG, forcedExtension: ".png", mimeType: "image/png" });
+        expect(source.getInternalTexture()).not.toBeNull();
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+
+        // another engine, so that the parsed texture loads its image instead of taking it from the cache
+        const otherEngine = new NullEngine();
+        const otherScene = new Scene(otherEngine);
+        try {
+            const create = vi.spyOn(otherEngine, "createTexture");
+            Texture.Parse(serialized, otherScene, "");
+
+            expect(create).toHaveBeenCalledTimes(1);
+            expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_RG, forcedExtension: ".png", mimeType: "image/png" });
+        } finally {
+            otherScene.dispose();
+            otherEngine.dispose();
+        }
+    });
+
+    it("loads a deferred texture of a parsed material with the serialized format and forced extension", () => {
+        scene.useDelayedTextureLoading = true;
+        const material = new StandardMaterial("material", scene);
+        material.diffuseTexture = new Texture("color.bin", scene, { format: Constants.TEXTUREFORMAT_R, forcedExtension: ".png" });
+        const serialized = JSON.parse(JSON.stringify(material.serialize()));
+
+        const create = vi.spyOn(engine, "createTexture");
+        const parsed = StandardMaterial.Parse(serialized, scene, "");
+        const texture = parsed.diffuseTexture as Texture;
+        expect(texture.delayLoadState).toBe(Constants.DELAYLOADSTATE_NOTLOADED);
+        texture.delayLoad();
+
+        expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_R, forcedExtension: ".png", mimeType: undefined });
+    });
+
+    it("loads a texture parsed from a base64 string with the serialized format, forced extension and mime type", () => {
+        const buffer = "data:image/ktx2;base64,AAAA";
+        scene.useDelayedTextureLoading = true;
+        const source = new Texture("data:color", scene, { buffer, format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.base64String).toBe(buffer);
+        scene.useDelayedTextureLoading = false;
+
+        const create = vi.spyOn(engine, "createTexture");
+        Texture.Parse(serialized, scene, "");
+
+        expect(create).toHaveBeenCalledTimes(1);
+        // the bytes of the data, which a binary loader reads from the buffer
+        expect(create.mock.lastCall?.[7]).toEqual(new Uint8Array([0, 0, 0]));
+        expect(loadArguments(create)).toMatchObject({ url: buffer, format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+    });
+
+    const serializeWithForcedBuffers = (texture: Texture) => {
+        const forceSerializeBuffers = Texture.ForceSerializeBuffers;
+        Texture.ForceSerializeBuffers = true;
+        try {
+            return texture.serialize();
+        } finally {
+            Texture.ForceSerializeBuffers = forceSerializeBuffers;
+        }
+    };
+
+    const png = "data:image/png;base64,AAAA";
+    const serializeWithReadBack = (texture: Texture) => {
+        engine._features.supportSyncTextureRead = true;
+        vi.spyOn(texture, "_readPixelsSync").mockReturnValue(new Uint8Array(4 * 256 * 256));
+        vi.stubGlobal("document", {
+            createElement: () => ({
+                getContext: () => ({
+                    createImageData: (width: number, height: number) => ({ data: new Uint8Array(4 * width * height) }),
+                    putImageData: () => {},
+                    translate: () => {},
+                    scale: () => {},
+                    drawImage: () => {},
+                }),
+                toDataURL: () => png,
+            }),
+        });
+        try {
+            return JSON.parse(JSON.stringify(serializeWithForcedBuffers(texture)));
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    };
+
+    it("loads a texture parsed from a read back base64 string with the serialized format but not the source's loader", () => {
+        const source = new Texture("color.bin", scene, { format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+        const serialized = serializeWithReadBack(source);
+        expect(serialized.base64String).toBe(png);
+        // the read back is a PNG: the forced extension and the mime type would pick a loader that cannot read it
+        expect(serialized).not.toHaveProperty("forcedExtension");
+        expect(serialized).not.toHaveProperty("mimeType");
+        expect(serialized.format).toBe(Constants.TEXTUREFORMAT_R);
+
+        const create = vi.spyOn(engine, "createTexture");
+        Texture.Parse(serialized, scene, "");
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(create.mock.lastCall?.[7]).toBe(png);
+        expect(loadArguments(create)).toMatchObject({ format: Constants.TEXTUREFORMAT_R, forcedExtension: undefined, mimeType: undefined });
+    });
+
+    it("does not give a texture parsed from a read back base64 string the compressed format a cloned texture requested", () => {
+        const source = new Texture("color.ktx2", scene, { format: Constants.TEXTUREFORMAT_COMPRESSED_RGBA_BPTC_UNORM });
+        // a clone requests the format its source requested
+        const clone = source.clone();
+        expect(clone.serialize().format).toBe(Constants.TEXTUREFORMAT_COMPRESSED_RGBA_BPTC_UNORM);
+
+        const serialized = serializeWithReadBack(clone);
+        expect(serialized.base64String).toBe(png);
+        // a PNG cannot be decoded into a compressed format
+        expect(serialized).not.toHaveProperty("format");
+
+        const create = vi.spyOn(engine, "createTexture");
+        Texture.Parse(serialized, scene, "");
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(loadArguments(create)).toMatchObject({ format: null, forcedExtension: undefined, mimeType: undefined });
+    });
+
+    it("gives the loader picked by the forced extension and the mime type the bytes of a texture parsed from its embedded data", async () => {
+        scene.useDelayedTextureLoading = true;
+        const bytes = new Uint8Array([0xab, 0x4b, 0x54, 0x58, 0x20, 0x31, 0x31, 0xbb]);
+        const source = new Texture("data:color", scene, { buffer: bytes, forcedExtension: ".ktx", mimeType: "image/ktx" });
+        // a name of its own: a texture named by its data url is serialized by name, without its data
+        source.name = "color.ktx";
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.base64String).toMatch(/^data:image\/ktx;base64,/);
+        scene.useDelayedTextureLoading = false;
+
+        // the engine's own loading, which picks the loader
+        vi.spyOn(engine, "createTexture").mockImplementation((...args) => ThinEngine.prototype.createTexture.call(engine, ...args));
+        const loadData = vi.spyOn(_KTXTextureLoader.prototype, "loadData").mockImplementation(() => {});
+        const parsed = Texture.Parse(serialized, scene, "") as Texture;
+
+        await vi.waitFor(() => expect(loadData).toHaveBeenCalledTimes(1));
+        expect(Array.from(loadData.mock.calls[0][0] as Uint8Array)).toEqual(Array.from(bytes));
+        expect(parsed.loadingError).toBe(false);
+    });
+
+    it.each([true, false])(
+        "loads a parsed texture with the source's loader when a deferred texture has nothing to read back (synchronous read back: %s)",
+        async (supportSyncTextureRead) => {
+            engine._features.supportSyncTextureRead = supportSyncTextureRead;
+            scene.useDelayedTextureLoading = true;
+            const source = new Texture("color.bin", scene, { format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+            const serializationObject = serializeWithForcedBuffers(source);
+            serializationObject.base64String = await serializationObject.base64String;
+            const serialized = JSON.parse(JSON.stringify(serializationObject));
+            expect(serialized.base64String).toBeNull();
+            expect(serialized).toMatchObject({ format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+
+            const create = vi.spyOn(engine, "createTexture");
+            Texture.Parse(serialized, scene, "")!.delayLoad();
+            expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_R, forcedExtension: ".ktx2", mimeType: "image/ktx2" });
+        }
+    );
+
+    it("parses a serialized texture without these fields as before", () => {
+        const create = vi.spyOn(engine, "createTexture");
+        const parsed = Texture.Parse({ name: "color.png", invertY: true, samplingMode: Texture.TRILINEAR_SAMPLINGMODE, noMipmap: false }, scene, "assets/") as Texture;
+
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(loadArguments(create)).toEqual({ url: "assets/color.png", format: null, forcedExtension: undefined, mimeType: undefined });
+        expect(parsed.serialize()).not.toHaveProperty("format");
+
+        // and from a base64 string, which stays the buffer
+        const base64String = "data:image/png;base64,AAAA";
+        Texture.Parse({ name: "color.png", base64String }, scene, "");
+        expect(create).toHaveBeenCalledTimes(2);
+        expect(create.mock.lastCall?.[7]).toBe(base64String);
+        expect(loadArguments(create)).toEqual({ url: base64String, format: null, forcedExtension: undefined, mimeType: undefined });
+    });
+
+    it("loads a parsed texture with an explicitly requested RGBA format", () => {
+        // a JPEG loaded without a format gets an RGB texture
+        scene.useDelayedTextureLoading = true;
+        const source = new Texture("color.bin", scene, { format: Constants.TEXTUREFORMAT_RGBA, forcedExtension: ".jpg" });
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.format).toBe(Constants.TEXTUREFORMAT_RGBA);
+
+        const create = vi.spyOn(engine, "createTexture");
+        const parsed = Texture.Parse(serialized, scene, "") as Texture;
+        parsed.delayLoad();
+        expect(loadArguments(create)).toEqual({ url: "color.bin", format: Constants.TEXTUREFORMAT_RGBA, forcedExtension: ".jpg", mimeType: undefined });
+    });
+
+    it.each([
+        { name: "the RGB format a JPEG is given", imageFormat: Constants.TEXTUREFORMAT_RGB },
+        { name: "no format yet, while it loads", imageFormat: -1 },
+    ])("does not write a format for a clone of a texture loaded without one, when its image has $name", ({ imageFormat }) => {
+        const source = new Texture("color.jpg", scene);
+        source.getInternalTexture()!.format = imageFormat;
+
+        const clone = source.clone();
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        // RGB does not exist on WebGPU: a parse there would fail to create the texture
+        expect(JSON.parse(JSON.stringify(clone.serialize()))).not.toHaveProperty("format");
+
+        // without a cached image, the clone loads the url as its source did, and the engine picks the format again
+        engine.getLoadedTexturesCache().length = 0;
+        const create = vi.spyOn(engine, "createTexture");
+        source.clone();
+        expect(loadArguments(create)).toEqual({ url: "color.jpg", format: null, forcedExtension: undefined, mimeType: undefined });
+    });
+
+    it("parses a render target texture with the format of the serialized render target texture", () => {
+        const source = new RenderTargetTexture("target", 4, scene, { format: Constants.TEXTUREFORMAT_R });
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.format).toBe(Constants.TEXTUREFORMAT_R);
+
+        const create = vi.spyOn(engine, "createRenderTargetTexture");
+        const parsed = Texture.Parse(serialized, scene, "");
+        expect(parsed).toBeInstanceOf(RenderTargetTexture);
+        // the texture it renders into has the format
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(create.mock.calls[0][1]).toMatchObject({ format: Constants.TEXTUREFORMAT_R });
+        expect(parsed!.serialize().format).toBe(Constants.TEXTUREFORMAT_R);
+    });
+
+    it("parses a render target texture with the packed format and type of the serialized render target texture", () => {
+        const format = Constants.TEXTUREFORMAT_RGB;
+        const type = Constants.TEXTURETYPE_UNSIGNED_INT_10F_11F_11F_REV;
+        const source = new RenderTargetTexture("target", 4, scene, { format, type });
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized).toMatchObject({ format, textureType: type });
+
+        const create = vi.spyOn(engine, "createRenderTargetTexture");
+        const parsed = Texture.Parse(serialized, scene, "");
+        expect(parsed).toBeInstanceOf(RenderTargetTexture);
+        expect(create).toHaveBeenCalledTimes(1);
+        const options = create.mock.calls[0][1] as RenderTargetCreationOptions;
+        expect(options).toMatchObject({ format, type });
+        // WebGPU has RGB only packed with this type: with the default type, creating the texture fails
+        expect(WebGPUTextureHelper.GetWebGPUTextureFormat(options.type!, options.format!)).toBe("rg11b10ufloat");
+        expect(() => WebGPUTextureHelper.GetWebGPUTextureFormat(Constants.TEXTURETYPE_UNSIGNED_BYTE, format)).toThrow();
+        expect(parsed!.serialize()).toMatchObject({ format, textureType: type });
+    });
+
+    it("parses a mirror texture with the type of the serialized mirror texture", () => {
+        const source = new MirrorTexture("mirror", 4, scene, false, Constants.TEXTURETYPE_HALF_FLOAT);
+        const serialized = JSON.parse(JSON.stringify(source.serialize()));
+        expect(serialized.textureType).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
+
+        const create = vi.spyOn(engine, "createRenderTargetTexture");
+        const parsed = Texture.Parse(serialized, scene, "");
+        expect(parsed).toBeInstanceOf(MirrorTexture);
+        expect(create.mock.calls[0][1]).toMatchObject({ type: Constants.TEXTURETYPE_HALF_FLOAT });
+    });
+
+    it("does not write the RGBA format and the unsigned byte type a render target texture creates its texture with", () => {
+        for (const options of [{}, { format: Constants.TEXTUREFORMAT_RGBA, type: Constants.TEXTURETYPE_UNSIGNED_BYTE }]) {
+            const serialized = new RenderTargetTexture("target", 4, scene, options).serialize();
+            expect(serialized).not.toHaveProperty("format");
+            expect(serialized).not.toHaveProperty("textureType");
+        }
+        expect(new MirrorTexture("mirror", 4, scene).serialize()).not.toHaveProperty("textureType");
+    });
+
+    it.each([
+        { name: "no options", options: {} },
+        { name: "an empty forced extension and mime type", options: { forcedExtension: "", mimeType: "" } },
+    ])("does not write the format, forced extension or mime type for $name", ({ options }) => {
+        for (const delayed of [false, true]) {
+            scene.useDelayedTextureLoading = delayed;
+            const serialized = new Texture("color.png", scene, options).serialize();
+            expect(serialized).not.toHaveProperty("format");
+            expect(serialized).not.toHaveProperty("forcedExtension");
+            expect(serialized).not.toHaveProperty("mimeType");
+        }
     });
 });

@@ -228,8 +228,8 @@ export class VideoTexture extends Texture {
             }
 
             this.video.setAttribute("playsinline", "");
-            this.video.addEventListener("paused", this._updateInternalTexture);
-            this.video.addEventListener("seeked", this._updateInternalTexture);
+            this.video.addEventListener("pause", this._updateStillImage);
+            this.video.addEventListener("seeked", this._updateStillImage);
             this.video.addEventListener("loadeddata", this._updateInternalTexture);
             this.video.addEventListener("emptied", this._reset);
 
@@ -442,6 +442,12 @@ export class VideoTexture extends Texture {
         this._getEngine()!.updateVideoTexture(this._texture, this._externalTexture ? this._externalTexture : this.video, this._invertY);
     };
 
+    private _updateStillImage = (): void => {
+        // Reset the frame ID: the video can show another picture than the one of an earlier update in the same frame
+        this._frameId = -1;
+        this._updateInternalTexture();
+    };
+
     /**
      * Get the underlying external texture (if supported by the current engine, else null)
      */
@@ -486,12 +492,12 @@ export class VideoTexture extends Texture {
         }
 
         this.video.removeEventListener(this._createInternalTextureOnEvent, this._createInternalTexture);
+        this.video.removeEventListener("resize", this._resizeInternalTexture);
         if (!this._settings.independentVideoSource) {
-            this.video.removeEventListener("paused", this._updateInternalTexture);
-            this.video.removeEventListener("seeked", this._updateInternalTexture);
+            this.video.removeEventListener("pause", this._updateStillImage);
+            this.video.removeEventListener("seeked", this._updateStillImage);
             this.video.removeEventListener("loadeddata", this._updateInternalTexture);
             this.video.removeEventListener("emptied", this._reset);
-            this.video.removeEventListener("resize", this._resizeInternalTexture);
             this.video.pause();
         }
 

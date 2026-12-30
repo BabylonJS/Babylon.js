@@ -247,6 +247,7 @@
     }
 
 
+    const SMALLEST_ABOVE_ZERO: f32 = 1.1754943508e-38;
     const GREATEST_LESS_THAN_ONE: f32 = 0.99999994;
 
     // We need to disable uniformity analysis when using CSM, as there's no textureLod overload that takes a sampler2DArrayShadow.
@@ -353,9 +354,14 @@
     {
         var clipSpace: vec3f = vPositionFromLight.xyz / vPositionFromLight.w;
         var uvDepth: vec3f =  vec3f(0.5 * clipSpace.xyz +  vec3f(0.5));
-        uvDepth.z = getZInClip(clipSpace, uvDepth);
+        // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+    #ifdef USE_REVERSE_DEPTHBUFFER
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), SMALLEST_ABOVE_ZERO, 1.);
+    #else
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), 0., GREATEST_LESS_THAN_ONE);
+    #endif
 
-        if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+        if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
             return 1.0;
         } else {
             var shadow: f32 = textureSampleCompareLevel(shadowTexture, shadowSampler, uvDepth.xy, uvDepth.z);
@@ -373,9 +379,14 @@
     {
         var clipSpace: vec3f = vPositionFromLight.xyz / vPositionFromLight.w;
         var uvDepth: vec3f =  vec3f(0.5 * clipSpace.xyz +  vec3f(0.5));
-        uvDepth.z = getZInClip(clipSpace, uvDepth);
+        // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+    #ifdef USE_REVERSE_DEPTHBUFFER
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), SMALLEST_ABOVE_ZERO, 1.);
+    #else
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), 0., GREATEST_LESS_THAN_ONE);
+    #endif
 
-        if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+        if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
             return 1.0;
         } else {
             var uv: vec2f = uvDepth.xy * shadowMapSizeAndInverse.x;	// uv in texel units
@@ -414,9 +425,14 @@
     {
         var clipSpace: vec3f = vPositionFromLight.xyz / vPositionFromLight.w;
         var uvDepth: vec3f =  vec3f(0.5 * clipSpace.xyz +  vec3f(0.5));
-        uvDepth.z = getZInClip(clipSpace, uvDepth);
+        // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+    #ifdef USE_REVERSE_DEPTHBUFFER
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), SMALLEST_ABOVE_ZERO, 1.);
+    #else
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), 0., GREATEST_LESS_THAN_ONE);
+    #endif
 
-        if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+        if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
             return 1.0;
         } else {
             var uv: vec2f = uvDepth.xy * shadowMapSizeAndInverse.x;	// uv in texel units
@@ -654,19 +670,25 @@
     {
         var clipSpace: vec3f = vPositionFromLight.xyz / vPositionFromLight.w;
         var uvDepth: vec3f =  vec3f(0.5 * clipSpace.xyz +  vec3f(0.5));
-        uvDepth.z = getZInClip(clipSpace, uvDepth);
+        // Compare a receiver beyond the far plane as if it lay on it, as the other filters do.
+    #ifdef USE_REVERSE_DEPTHBUFFER
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), SMALLEST_ABOVE_ZERO, 1.);
+    #else
+        uvDepth.z = clamp(getZInClip(clipSpace, uvDepth), 0., GREATEST_LESS_THAN_ONE);
+    #endif
 
-        if (depthMetric < 0.0 || depthMetric > 1.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
+        if (depthMetric < 0.0 || uvDepth.x < 0. || uvDepth.x > 1.0 || uvDepth.y < 0. || uvDepth.y > 1.0) {
             return 1.0;
         }
 
+        var receiverDepth: f32 = min(depthMetric, 1.);
         var blockerDepth: f32 = 0.0;
         var sumBlockerDepth: f32 = 0.0;
         var numBlocker: f32 = 0.0;
         for (var i: i32 = 0; i < searchTapCount; i ++) {
             blockerDepth = textureSampleLevel(depthTexture, depthSampler, uvDepth.xy + (lightSizeUV * shadowMapSizeInverse * PoissonSamplers32[i].xy), 0).r;
-            numBlocker += select(0., 1., blockerDepth < depthMetric);
-            sumBlockerDepth += select(0., blockerDepth, blockerDepth < depthMetric);
+            numBlocker += select(0., 1., blockerDepth < receiverDepth);
+            sumBlockerDepth += select(0., blockerDepth, blockerDepth < receiverDepth);
         }
 
         if (numBlocker < 1.0) {
@@ -679,7 +701,7 @@
         var AAOffset: f32 = shadowMapSizeInverse * 10.;
         // Do not dividing by z despite being physically incorrect looks better due to the limited kernel size.
         // var penumbraRatio: f32 = (depthMetric - avgBlockerDepth) / avgBlockerDepth;
-        var penumbraRatio: f32 = ((depthMetric - avgBlockerDepth) + AAOffset);
+        var penumbraRatio: f32 = ((receiverDepth - avgBlockerDepth) + AAOffset);
         var filterRadius: f32 = penumbraRatio * lightSizeUV * shadowMapSizeInverse;
 
         var random: f32 = getRand(vPositionFromLight.xy);
@@ -697,7 +719,7 @@
         shadow /=  f32(pcfTapCount);
 
         // Blocker distance falloff
-        shadow = mix(shadow, 1., depthMetric - avgBlockerDepth);
+        shadow = mix(shadow, 1., receiverDepth - avgBlockerDepth);
 
         // Apply darkness
         shadow = mix(darkness, 1., shadow);

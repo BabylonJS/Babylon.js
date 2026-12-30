@@ -80,11 +80,25 @@ export enum CompressionCodes {
     ZIP_COMPRESSION,
     PIZ_COMPRESSION,
     PXR24_COMPRESSION,
+    B44_COMPRESSION,
+    B44A_COMPRESSION,
+    DWAA_COMPRESSION,
+    DWAB_COMPRESSION,
 }
 
 enum LineOrders {
     INCREASING_Y,
     DECREASING_Y,
+}
+
+/**
+ * Gets the size of a value in the file
+ * @param pixelType defines the pixel type of the channel
+ * @returns the number of bytes
+ * @internal
+ */
+export function GetBytesPerValue(pixelType: number): number {
+    return pixelType === 1 ? INT16_SIZE : FLOAT32_SIZE; // HALF has 2 bytes, UINT and FLOAT have 4
 }
 
 /**
@@ -106,7 +120,8 @@ export function ParseNullTerminatedString(buffer: ArrayBufferLike, offset: DataC
     const uintBuffer = new Uint8Array(buffer);
     let endOffset = 0;
 
-    while (uintBuffer[offset.value + endOffset] != 0) {
+    // The end of the data also ends the string
+    while (uintBuffer[offset.value + endOffset]) {
         endOffset += 1;
     }
 

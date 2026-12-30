@@ -160,4 +160,37 @@ describe("CubeTexture", () => {
             expect(clonedTexture.irradianceTexture).toBe(irradianceBaseTexture);
         });
     });
+
+    describe("serialization of the format", () => {
+        const parseAndLoad = (serialized: any) => {
+            const createCube = vi.spyOn(engine, "createCubeTexture").mockImplementation(() => new InternalTexture(engine, InternalTextureSource.Cube));
+            scene.useDelayedTextureLoading = true;
+            const parsed = CubeTexture.Parse(serialized, scene, "");
+            expect(parsed.delayLoadState).toBe(Constants.DELAYLOADSTATE_NOTLOADED);
+            expect(createCube).not.toHaveBeenCalled();
+            parsed.delayLoad();
+            expect(createCube).toHaveBeenCalledTimes(1);
+            // url, format, forced extension
+            return [createCube.mock.calls[0][0], createCube.mock.calls[0][6], createCube.mock.calls[0][7]];
+        };
+
+        it("loads a parsed deferred cube texture with the format and forced extension of the serialized deferred cube texture", () => {
+            scene.useDelayedTextureLoading = true;
+            const source = new CubeTexture("sky.bin", scene, { format: Constants.TEXTUREFORMAT_RGB, forcedExtension: ".dds" });
+            expect(source.delayLoadState).toBe(Constants.DELAYLOADSTATE_NOTLOADED);
+
+            const serialized = JSON.parse(JSON.stringify(source.serialize()));
+            expect(serialized.format).toBe(Constants.TEXTUREFORMAT_RGB);
+
+            expect(parseAndLoad(serialized)).toEqual(["sky.bin", Constants.TEXTUREFORMAT_RGB, ".dds"]);
+        });
+
+        it("parses a serialized cube texture without a format as RGBA, and does not write the RGBA format", () => {
+            expect(parseAndLoad({ name: "sky.bin", isCube: true, forcedExtension: ".dds" })).toEqual(["sky.bin", Constants.TEXTUREFORMAT_RGBA, ".dds"]);
+
+            scene.useDelayedTextureLoading = true;
+            expect(new CubeTexture("sky.bin", scene).serialize()).not.toHaveProperty("format");
+            expect(new CubeTexture("sky.bin", scene, { format: Constants.TEXTUREFORMAT_RGBA }).serialize()).not.toHaveProperty("format");
+        });
+    });
 });

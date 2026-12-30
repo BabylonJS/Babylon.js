@@ -59,6 +59,8 @@ export class TrailMesh extends Mesh {
     private _sectionPolygonPointsCount: number = 4;
     private _sectionVectors: Array<Vector3>;
     private _sectionNormalVectors: Array<Vector3>;
+    private _sectionCos: Float32Array;
+    private _sectionSin: Float32Array;
     private _beforeRenderObserver: Nullable<Observer<Scene>>;
 
     /**
@@ -105,7 +107,13 @@ export class TrailMesh extends Mesh {
 
         this._sectionVectors = [];
         this._sectionNormalVectors = [];
+        this._sectionCos = new Float32Array(this._sectionPolygonPointsCount + 1);
+        this._sectionSin = new Float32Array(this._sectionPolygonPointsCount + 1);
+        const alpha = (2 * Math.PI) / this._sectionPolygonPointsCount;
         for (let i: number = 0; i <= this._sectionPolygonPointsCount; i++) {
+            const angle = i !== this._sectionPolygonPointsCount ? i * alpha : 0;
+            this._sectionCos[i] = Math.cos(angle);
+            this._sectionSin[i] = Math.sin(angle);
             this._sectionVectors[i] = Vector3.Zero();
             this._sectionNormalVectors[i] = Vector3.Zero();
         }
@@ -163,11 +171,14 @@ export class TrailMesh extends Mesh {
 
     private _updateSectionVectors(): void {
         const wm = this._generator.getWorldMatrix();
-        const alpha: number = (2 * Math.PI) / this._sectionPolygonPointsCount;
+        const diameter = this.diameter;
+        const cosTable = this._sectionCos;
+        const sinTable = this._sectionSin;
         for (let i: number = 0; i <= this._sectionPolygonPointsCount; i++) {
-            const angle = i !== this._sectionPolygonPointsCount ? i * alpha : 0;
-            this._sectionVectors[i].copyFromFloats(Math.cos(angle) * this.diameter, Math.sin(angle) * this.diameter, 0);
-            this._sectionNormalVectors[i].copyFromFloats(Math.cos(angle), Math.sin(angle), 0);
+            const c = cosTable[i];
+            const s = sinTable[i];
+            this._sectionVectors[i].copyFromFloats(c * diameter, s * diameter, 0);
+            this._sectionNormalVectors[i].copyFromFloats(c, s, 0);
             Vector3.TransformCoordinatesToRef(this._sectionVectors[i], wm, this._sectionVectors[i]);
             Vector3.TransformNormalToRef(this._sectionNormalVectors[i], wm, this._sectionNormalVectors[i]);
         }
@@ -193,6 +204,16 @@ export class TrailMesh extends Mesh {
             this._running = false;
             this.getScene().onBeforeRenderObservable.remove(this._beforeRenderObserver);
         }
+    }
+
+    /**
+     * Stops the trail and releases the resources associated with this mesh.
+     * @param doNotRecurse Set to true to not recurse into each children (recurse into each children by default)
+     * @param disposeMaterialAndTextures Set to true to also dispose referenced materials and textures (false by default)
+     */
+    public override dispose(doNotRecurse?: boolean, disposeMaterialAndTextures = false): void {
+        this.stop();
+        super.dispose(doNotRecurse, disposeMaterialAndTextures);
     }
 
     /**
@@ -225,8 +246,8 @@ export class TrailMesh extends Mesh {
                 normals[l + 3 * i + 1] = this._sectionNormalVectors[i].y;
                 normals[l + 3 * i + 2] = this._sectionNormalVectors[i].z;
             }
-            this.updateVerticesData(VertexBuffer.PositionKind, positions, true, false);
-            this.updateVerticesData(VertexBuffer.NormalKind, normals, true, false);
+            this.updateVerticesData(VertexBuffer.PositionKind, positions, !this.doNotSyncBoundingInfo, false);
+            this.updateVerticesData(VertexBuffer.NormalKind, normals, false, false);
         }
     }
 
@@ -249,8 +270,8 @@ export class TrailMesh extends Mesh {
                     normals[l + 3 * j + 2] = this._sectionNormalVectors[j].z;
                 }
             }
-            this.updateVerticesData(VertexBuffer.PositionKind, positions, true, false);
-            this.updateVerticesData(VertexBuffer.NormalKind, normals, true, false);
+            this.updateVerticesData(VertexBuffer.PositionKind, positions, !this.doNotSyncBoundingInfo, false);
+            this.updateVerticesData(VertexBuffer.NormalKind, normals, false, false);
         }
     }
 
@@ -280,6 +301,12 @@ export class TrailMesh extends Mesh {
         super.serialize(serializationObject);
 
         serializationObject.generatorId = this._generator.id;
+        serializationObject.diameter = this.diameter;
+        serializationObject._length = this._length;
+        serializationObject._segments = this._segments;
+        serializationObject._sectionPolygonPointsCount = this._sectionPolygonPointsCount;
+        serializationObject._doNotTaper = this._doNotTaper;
+        serializationObject._autoStart = this._autoStart;
     }
 
     /**

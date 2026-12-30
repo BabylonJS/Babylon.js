@@ -5,7 +5,11 @@ import { Matrix, TmpVectors, Vector3 } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { Light } from "./light";
 import { Axis } from "../Maths/math.axis";
-import { type Nullable } from "core/types";
+import { type DeepImmutable, type Nullable } from "core/types";
+import { type Effect } from "../Materials/effect";
+import { type BaseTexture } from "../Materials/Textures/baseTexture";
+import { type Texture } from "../Materials/Textures/texture";
+import { type Observer } from "../Misc/observable";
 import { Constants } from "core/Engines/constants";
 /**
  * Interface describing all the common properties and methods a shadow light needs to implement.
@@ -215,6 +219,18 @@ export abstract class ShadowLight extends Light implements IShadowLight {
 
     private _needProjectionMatrixCompute: boolean = true;
 
+    /** @internal The IES profile of a light that supports one (spot and point lights) */
+    protected _iesProfileTexture: Nullable<BaseTexture> = null;
+    private _iesProfileLoadObserver: Nullable<Observer<Texture>> = null;
+
+    // The photometric frame of the light's IES profile, and what it was computed from
+    private _iesProfileMatrix: Nullable<Matrix> = null;
+    private _iesProfileMatrixParentWorld: Nullable<Matrix> = null;
+    private _iesProfileMatrixParentWorldFlag = -1;
+    private _iesProfileMatrixRightHanded = false;
+    private readonly _iesProfileMatrixNadir = new Vector3(NaN, NaN, NaN);
+    private _iesProfileMatrixWidth = -1;
+
     /**
      * Computes the transformed information (transformedPosition and transformedDirection in World space) of the current light
      * @returns true if the information has been computed, false if it does not need to (no parenting)
@@ -254,6 +270,134 @@ export abstract class ShadowLight extends Light implements IShadowLight {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     public getShadowDirection(faceIndex?: number): Vector3 {
         return this.transformedDirection ? this.transformedDirection : this.direction;
+    }
+
+    /**
+     * Sets the IES profile texture of a light that supports one.
+     * @param value the profile texture, or null to remove it
+     */
+    protected _setIESProfileTexture(value: Nullable<BaseTexture>): void {
+        if (this._iesProfileTexture === value) {
+            return;
+        }
+
+        this._removeIESProfileLoadObserver();
+        this._iesProfileTexture = value;
+
+        // A clustered light container binds no texture of its own for each light: the light leaves it to render with its profile.
+        if (value && this._clusteredContainer) {
+            (this._clusteredContainer as unknown as { removeLight(light: Light): number }).removeLight(this);
+        }
+
+        // The defines follow the texture: set, cleared, or replaced by one that is already loaded
+        this._markMeshesAsLightDirty();
+        const texture = value as Nullable<Texture>;
+        if (texture && texture.onLoadObservable && !texture.isReady()) {
+            this._iesProfileLoadObserver = texture.onLoadObservable.addOnce(() => {
+                this._iesProfileLoadObserver = null;
+                this._markMeshesAsLightDirty();
+            });
+        }
+    }
+
+    /**
+     * Disposes the IES profile texture of a light that supports one.
+     */
+    protected _disposeIESProfileTexture(): void {
+        this._removeIESProfileLoadObserver();
+        if (this._iesProfileTexture) {
+            this._iesProfileTexture.dispose();
+            this._iesProfileTexture = null;
+        }
+    }
+
+    private _removeIESProfileLoadObserver(): void {
+        if (this._iesProfileLoadObserver) {
+            (this._iesProfileTexture as Texture).onLoadObservable.remove(this._iesProfileLoadObserver);
+            this._iesProfileLoadObserver = null;
+        }
+    }
+
+    /**
+     * @internal
+     * Binds the light's IES profile and its photometric frame to an effect.
+     * @param effect the effect to bind them to
+     * @param lightIndex the index of the light in the effect
+     * @param profile the profile texture, which is ready
+     * @param localNadir the vertical angle 0, in the space of the light
+     */
+    public _bindIESProfileTexture(effect: Effect, lightIndex: string, profile: BaseTexture, localNadir: DeepImmutable<Vector3>): void {
+        effect.setMatrix("iesLightMatrix" + lightIndex, this._getIESProfileMatrix(localNadir, profile.getSize().width));
+        effect.setTexture("iesLightTexture" + lightIndex, profile);
+    }
+
+    /**
+     * @internal
+     * Gets the matrix that takes a world space direction to the photometric frame of the light's IES profile (see
+     * _computeIESProfileMatrixToRef), with the width of the profile texture as its last element. It is computed again only
+     * when the parent's world matrix, the handedness of the scene, the vertical axis or the width changes.
+     * @param localNadir the vertical angle 0, in the space of the light
+     * @param profileWidth the width of the profile texture
+     * @returns the matrix
+     */
+    public _getIESProfileMatrix(localNadir: DeepImmutable<Vector3>, profileWidth: number): Matrix {
+        const parentWorld = this.parent && this.parent.getWorldMatrix ? this.parent.getWorldMatrix() : null;
+        const rightHanded = this.getScene().useRightHandedSystem;
+        if (!this._iesProfileMatrix) {
+            this._iesProfileMatrix = Matrix.Identity();
+        } else if (
+            parentWorld === this._iesProfileMatrixParentWorld &&
+            (!parentWorld || parentWorld.updateFlag === this._iesProfileMatrixParentWorldFlag) &&
+            rightHanded === this._iesProfileMatrixRightHanded &&
+            this._iesProfileMatrixNadir.equals(localNadir) &&
+            profileWidth === this._iesProfileMatrixWidth
+        ) {
+            return this._iesProfileMatrix;
+        }
+
+        this._iesProfileMatrixParentWorld = parentWorld;
+        this._iesProfileMatrixParentWorldFlag = parentWorld ? parentWorld.updateFlag : -1;
+        this._iesProfileMatrixRightHanded = rightHanded;
+        this._iesProfileMatrixNadir.copyFrom(localNadir);
+        this._iesProfileMatrixWidth = profileWidth;
+        this._computeIESProfileMatrixToRef(localNadir, this._iesProfileMatrix);
+        // The shaders read the width of the profile from the element that a direction, with its w of 0, doesn't use
+        return this._iesProfileMatrix.setRowFromFloats(3, 0, 0, 0, profileWidth);
+    }
+
+    /**
+     * @internal
+     * Computes the matrix that takes a world space direction to the photometric frame of the light's IES profile. Its z axis
+     * is localNadir, the vertical angle 0. Its x axis, the horizontal angle 0, is the local X axis made perpendicular to z (the
+     * local Z axis when z is along X), and its y axis is the horizontal angle 90, counterclockwise seen from the side opposite
+     * to z. The parent's world matrix orients the frame as it orients the light's direction.
+     * @param localNadir the vertical angle 0, in the space of the light
+     * @param result the matrix to store the result in
+     * @returns result
+     */
+    public _computeIESProfileMatrixToRef(localNadir: DeepImmutable<Vector3>, result: Matrix): Matrix {
+        const parentWorld = this.parent && this.parent.getWorldMatrix ? this.parent.getWorldMatrix() : Matrix.IdentityReadOnly;
+        const nadir = TmpVectors.Vector3[0];
+        const horizontal0 = TmpVectors.Vector3[1];
+        const horizontal90 = TmpVectors.Vector3[2];
+        Vector3.TransformNormalToRef(localNadir, parentWorld, nadir).normalize();
+        Vector3.TransformNormalToRef(Axis.X, parentWorld, horizontal0).normalize();
+        horizontal0.subtractInPlace(nadir.scaleToRef(Vector3.Dot(horizontal0, nadir), horizontal90));
+        if (horizontal0.lengthSquared() < 1e-6) {
+            Vector3.TransformNormalToRef(Axis.Z, parentWorld, horizontal0).normalize();
+            horizontal0.subtractInPlace(nadir.scaleToRef(Vector3.Dot(horizontal0, nadir), horizontal90));
+        }
+        horizontal0.normalize();
+        // Counterclockwise seen from above (from the side opposite to the nadir)
+        if (this.getScene().useRightHandedSystem) {
+            Vector3.CrossToRef(horizontal0, nadir, horizontal90);
+        } else {
+            Vector3.CrossToRef(nadir, horizontal0, horizontal90);
+        }
+
+        // The columns are the axes, so that the matrix projects a direction on each of them.
+        Matrix.FromValuesToRef(horizontal0.x, horizontal90.x, nadir.x, 0, horizontal0.y, horizontal90.y, nadir.y, 0, horizontal0.z, horizontal90.z, nadir.z, 0, 0, 0, 0, 1, result);
+        return result;
     }
 
     /**

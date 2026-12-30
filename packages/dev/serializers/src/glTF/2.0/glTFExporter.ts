@@ -52,6 +52,7 @@ import {
     IsChildCollapsible,
     FloatsNeed16BitInteger,
     IsStandardVertexAttribute,
+    NeedsMeshQuantization,
     IndicesArrayToTypedSubarray,
     GetVertexBufferInfo,
     CollapseChildIntoParent,
@@ -73,7 +74,7 @@ import { EnumerateFloatValues, AreIndices32Bits } from "core/Buffers/bufferUtils
 import { type Bone, type Skeleton } from "core/Bones";
 import { _GLTFAnimation, type IAnimationBakeContext } from "./glTFAnimation";
 import { type MorphTarget } from "core/Morph";
-import { BuildMorphTargetBuffers, type IMorphTargetData } from "./glTFMorphTargetsUtilities";
+import { BuildMorphTargetBuffers, GetMorphTargetAttributes, type IMorphTargetData } from "./glTFMorphTargetsUtilities";
 import { LinesMesh } from "core/Meshes/linesMesh";
 import { GreasedLineBaseMesh } from "core/Meshes/GreasedLine/greasedLineBaseMesh";
 import { Color3, Color4 } from "core/Maths/math.color";
@@ -125,9 +126,6 @@ class ExporterState {
     public readonly convertToRightHanded: boolean;
 
     public readonly wasAddedByNoopNode: boolean;
-
-    // Only used when convertToRightHanded is true.
-    public readonly convertedToRightHandedBuffers = new Map<Buffer, Uint8Array>();
 
     public getIndicesAccessor(indices: Nullable<IndicesArray>, start: number, count: number, offset: number, flip: boolean): number | undefined {
         return this._indicesAccessorMap.get(indices)?.get(start)?.get(count)?.get(offset)?.get(flip);
@@ -306,6 +304,9 @@ export class GLTFExporter {
     // Babylon material -> the glTF materials its primitives use: the exported material, or copies of it
     private readonly _materialPrimitiveIndices = new Map<Material, Set<number>>();
 
+    // Whether an accessor has a format that is only allowed with KHR_mesh_quantization
+    private _usesMeshQuantization = false;
+
     // A material in this set requires UVs
     public readonly _materialNeedsUVsSet = new Set<Material>();
 
@@ -454,6 +455,15 @@ export class GLTFExporter {
                 }
             }
         });
+
+        if (this._usesMeshQuantization) {
+            for (const key of ["extensionsUsed", "extensionsRequired"] as const) {
+                const names = (this._glTF[key] ||= []);
+                if (names.indexOf("KHR_mesh_quantization") === -1) {
+                    names.push("KHR_mesh_quantization");
+                }
+            }
+        }
     }
 
     private _loadExtensions(): void {
@@ -810,6 +820,7 @@ export class GLTFExporter {
     // Export babylon cameras to glTF cameras
     private _listAvailableCameras(): void {
         for (const camera of this._babylonScene.cameras) {
+            const engine = camera.getEngine();
             const glTFCamera: ICamera = {
                 type: camera.mode === Camera.PERSPECTIVE_CAMERA ? CameraType.PERSPECTIVE : CameraType.ORTHOGRAPHIC,
             };
@@ -819,18 +830,22 @@ export class GLTFExporter {
             }
 
             if (glTFCamera.type === CameraType.PERSPECTIVE) {
+                const aspectRatio = engine.getAspectRatio(camera);
                 glTFCamera.perspective = {
-                    aspectRatio: camera.getEngine().getAspectRatio(camera),
-                    yfov: camera.fovMode === Camera.FOVMODE_VERTICAL_FIXED ? camera.fov : camera.fov * camera.getEngine().getAspectRatio(camera),
+                    aspectRatio,
+                    yfov: camera.fovMode === Camera.FOVMODE_VERTICAL_FIXED ? camera.fov : 2 * Math.atan(Math.tan(camera.fov / 2) / aspectRatio),
                     znear: camera.minZ,
-                    zfar: camera.maxZ,
                 };
+                // A maxZ of 0 is an infinite projection, which is a perspective without zfar in glTF.
+                if (camera.maxZ !== 0) {
+                    glTFCamera.perspective.zfar = camera.maxZ;
+                }
             } else if (glTFCamera.type === CameraType.ORTHOGRAPHIC) {
-                const halfWidth = camera.orthoLeft && camera.orthoRight ? 0.5 * (camera.orthoRight - camera.orthoLeft) : camera.getEngine().getRenderWidth() * 0.5;
-                const halfHeight = camera.orthoBottom && camera.orthoTop ? 0.5 * (camera.orthoTop - camera.orthoBottom) : camera.getEngine().getRenderHeight() * 0.5;
+                const halfWidth = engine.getRenderWidth() * 0.5;
+                const halfHeight = engine.getRenderHeight() * 0.5;
                 glTFCamera.orthographic = {
-                    xmag: halfWidth,
-                    ymag: halfHeight,
+                    xmag: 0.5 * ((camera.orthoRight ?? halfWidth) - (camera.orthoLeft ?? -halfWidth)),
+                    ymag: 0.5 * ((camera.orthoTop ?? halfHeight) - (camera.orthoBottom ?? -halfHeight)),
                     znear: camera.minZ,
                     zfar: camera.maxZ,
                 };
@@ -1378,7 +1393,23 @@ export class GLTFExporter {
             if (state.convertToRightHanded) {
                 for (const vertexBuffer of vertexBuffers) {
                     const meshes = vertexBufferToMeshesMap.get(vertexBuffer)!;
-                    const { byteOffset, byteStride, componentCount, type, count, normalized, kind } = GetVertexBufferInfo(vertexBuffer, meshes);
+                    const { byteOffset, byteStride, componentCount, type, count, normalized, totalVertices, kind } = GetVertexBufferInfo(vertexBuffer, meshes);
+
+                    if (kind === VertexBuffer.PositionKind && type !== VertexBuffer.FLOAT) {
+                        // An unsigned type cannot hold the negated x, and a signed one cannot hold the negated minimum.
+                        const max = normalized ? 1 : type === VertexBuffer.BYTE ? 127 : 32767;
+                        let canNegate = type === VertexBuffer.BYTE || type === VertexBuffer.SHORT;
+                        const positions = new Float32Array(vertexBuffer.getFloatData(totalVertices)!);
+                        for (let i = 0; i < positions.length; i += componentCount) {
+                            positions[i] = -positions[i];
+                            canNegate &&= positions[i] <= max;
+                        }
+                        if (!canNegate) {
+                            // Write these positions as floats.
+                            state.setRemappedBufferView(buffer, vertexBuffer, this._bufferManager.createBufferView(positions, componentCount * Float32Array.BYTES_PER_ELEMENT));
+                            continue;
+                        }
+                    }
 
                     switch (kind) {
                         case VertexBuffer.PositionKind:
@@ -1390,9 +1421,6 @@ export class GLTFExporter {
                         }
                     }
                 }
-
-                // Save converted bytes for min/max computation.
-                state.convertedToRightHandedBuffers.set(buffer, bytes);
             }
 
             // Create buffer view, but defer accessor creation for later. Instead, track it via ExporterState.
@@ -1707,20 +1735,25 @@ export class GLTFExporter {
         let accessorIndex = state.getVertexAccessor(vertexBuffer, start, count);
 
         if (accessorIndex === undefined) {
-            // Get min/max from converted or original data.
-            const data = state.convertedToRightHandedBuffers.get(vertexBuffer._buffer) || vertexBuffer._buffer.getData()!;
-            const minMax = kind === VertexBuffer.PositionKind ? GetMinMax(data, vertexBuffer, start, count) : undefined;
+            // For the remapped buffer views we created for float matrices indices and mirrored unsigned positions, make sure to use their updated information.
+            const remappedBufferView = state.getRemappedBufferView(vertexBuffer._buffer, vertexBuffer);
+            const isRemapped = remappedBufferView !== undefined;
+            const bufferView = remappedBufferView ?? state.getVertexBufferView(vertexBuffer._buffer)!;
+            const byteStride = isRemapped ? (remappedBufferView.byteStride ?? 4) : vertexBuffer.byteStride;
+            const byteOffset = (isRemapped ? 0 : vertexBuffer.byteOffset) + start * byteStride;
+            const vertexBufferNormalized = isRemapped ? undefined : vertexBuffer.normalized;
+            let vertexBufferType = vertexBuffer.type;
+            if (isRemapped) {
+                vertexBufferType = kind === VertexBuffer.PositionKind ? VertexBuffer.FLOAT : byteStride === 8 ? VertexBuffer.UNSIGNED_SHORT : VertexBuffer.UNSIGNED_BYTE;
+            }
 
-            // For the remapped buffer views we created for float matrices indices, make sure to use their updated information.
-            const isFloatMatricesIndices =
-                (kind === VertexBuffer.MatricesIndicesKind || kind === VertexBuffer.MatricesIndicesExtraKind) && vertexBuffer.type === VertexBuffer.FLOAT;
+            // Get min/max from the exported data.
+            const minMax =
+                kind === VertexBuffer.PositionKind
+                    ? GetMinMax(this._bufferManager.getData(bufferView), byteOffset, byteStride, vertexBuffer.getSize(), vertexBufferType, count)
+                    : undefined;
+            this._usesMeshQuantization ||= NeedsMeshQuantization(kind, vertexBufferType, !!vertexBufferNormalized);
 
-            const bufferView = isFloatMatricesIndices ? state.getRemappedBufferView(vertexBuffer._buffer, vertexBuffer)! : state.getVertexBufferView(vertexBuffer._buffer)!;
-            const remappedByteStride = bufferView.byteStride ?? 4;
-            const vertexBufferType = isFloatMatricesIndices ? (remappedByteStride === 8 ? VertexBuffer.UNSIGNED_SHORT : VertexBuffer.UNSIGNED_BYTE) : vertexBuffer.type;
-            const vertexBufferNormalized = isFloatMatricesIndices ? undefined : vertexBuffer.normalized;
-
-            const byteOffset = isFloatMatricesIndices ? start * remappedByteStride : vertexBuffer.byteOffset + start * vertexBuffer.byteStride;
             this._accessors.push(
                 this._bufferManager.createAccessor(
                     bufferView,
@@ -1901,7 +1934,7 @@ export class GLTFExporter {
                 if (morphTargets) {
                     primitive.targets = [];
                     for (const gltfMorphTarget of morphTargets) {
-                        primitive.targets.push(gltfMorphTarget.attributes);
+                        primitive.targets.push(GetMorphTargetAttributes(gltfMorphTarget, subMesh.verticesStart, subMesh.verticesCount, this._bufferManager, this._accessors));
                     }
                 }
 
