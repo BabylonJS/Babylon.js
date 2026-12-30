@@ -2,6 +2,8 @@ import { type _IProcessingOptions } from "./shaderProcessingOptions";
 
 const DefaultAttributeKeywordName = "attribute";
 const DefaultVaryingKeywordName = "varying";
+// A GLSL uniform block with a layout, as in "layout(std140) uniform Name {". One that has a binding already is left as it is
+const UniformBufferWithLayoutRegex = /^layout\s*\((?![^)]*\bbinding\b)[^)]*\)\s*uniform\s+\w+\s*(?:\{|$)/;
 
 /** @internal */
 export class ShaderCodeNode {
@@ -55,6 +57,9 @@ export class ShaderCodeNode {
                     }
                 } else if (processor.textureProcessor && processor.textureRegexp && processor.textureRegexp.test(code)) {
                     value = processor.textureProcessor(code, options.isFragment, preprocessors, options.processingContext);
+                } else if (processor.uniformBufferProcessor && !options.lookForClosingBracketForUniformBuffer && UniformBufferWithLayoutRegex.test(code)) {
+                    value = processor.uniformBufferProcessor(code, options.isFragment, options.processingContext);
+                    options.lookForClosingBracketForUniformBuffer = true;
                 } else if ((processor.uniformProcessor || processor.uniformBufferProcessor) && code.startsWith("uniform") && !options.lookForClosingBracketForUniformBuffer) {
                     const regex = /uniform\s+(?:(?:highp)?|(?:lowp)?)\s*(\S+)\s+(\S+)\s*;/;
 

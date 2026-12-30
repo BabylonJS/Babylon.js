@@ -271,7 +271,11 @@ export class WebGPUShaderProcessorGLSL extends WebGPUShaderProcessor {
 
             this._addBufferBindingDescription(name, uniformBufferInfo, WebGPUConstants.BufferBindingType.Uniform, !isFragment);
 
-            uniformBuffer = uniformBuffer.replace("uniform", `layout(set = ${uniformBufferInfo.binding.groupIndex}, binding = ${uniformBufferInfo.binding.bindingIndex}) uniform`);
+            // The block can have a layout of its own, as in "layout(std140) uniform Name {": its qualifiers are kept
+            uniformBuffer = uniformBuffer.replace(/(?:layout\s*\(([^)]*)\)\s*)?uniform/, (_match, qualifiers?: string) => {
+                const ownQualifiers = qualifiers?.trim() ? `${qualifiers.trim()}, ` : "";
+                return `layout(${ownQualifiers}set = ${uniformBufferInfo.binding.groupIndex}, binding = ${uniformBufferInfo.binding.bindingIndex}) uniform`;
+            });
         }
         return uniformBuffer;
     }
