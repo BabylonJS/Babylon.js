@@ -4,6 +4,8 @@ import { ShaderStore } from "core/Engines/shaderStore";
 import { PointLight } from "core/Lights/pointLight";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import { SpotLight } from "core/Lights/spotLight";
+import { DitheredTileFadeMaterialPlugin } from "core/Materials/ditheredTileFadeMaterialPlugin";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { ShadowDepthWrapper } from "core/Materials/shadowDepthWrapper";
@@ -43,7 +45,7 @@ describe("ShadowDepthWrapper WGSL fragment declarations", () => {
         return mesh;
     };
 
-    const createBox = (fragmentDeclarations = "") => {
+    const createBox = (fragmentDeclarations = "", remappedVariables?: string[]) => {
         const material = new ShaderMaterial(
             "custom",
             scene,
@@ -67,6 +69,17 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
             },
             { attributes: ["position"], uniforms: ["world", "viewProjection"], needAlphaBlending: true, shaderLanguage: ShaderLanguage.WGSL }
         );
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene, { remappedVariables });
+        const mesh = CreateBox("box", {}, scene);
+        mesh.material = material;
+        return mesh;
+    };
+
+    // The plugin includes the dither functions, which soft transparent shadows include as well
+    const createDitheredBox = () => {
+        const material = new PBRMaterial("pbr", scene);
+        material.alpha = 0.5;
+        DitheredTileFadeMaterialPlugin.GetOrCreate(material).isEnabled = true;
         material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
         const mesh = CreateBox("box", {}, scene);
         mesh.material = material;
@@ -88,6 +101,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         ["a custom shader", createBox],
         ["a custom shader that includes the dither functions", () => createBox("#include<bayerDitherFunctions>")],
         ["a custom shader with an include that names the entry point in a comment", () => createBox("#include<helpersOfTheTest>")],
+        ["a PBR material with a dithered tile fade", createDitheredBox],
     ];
 
     it.each(casters)("declares what the depth of a point light reads once in %s", async (_name, createCaster) => {
@@ -102,7 +116,17 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         expect(countMatches(code, /^@fragment\b/gm)).toBe(1);
     });
 
-    it.each(casters)("declares what soft transparent shadows read once in %s", async (_name, createCaster) => {
+    // The helpers an application can declare in its shader, as it had to for soft transparent shadows: their names must not be taken
+    const dither2 = "fn bayerDither2(p: vec2f) -> f32 { return (2.0 * p.y + p.x + 1.0) % 4.0; }";
+    const dither8 = "fn bayerDither8(p: vec2f) -> f32 { return (p.x + 8.0 * p.y) % 64.0; }";
+    const castersWithDitherHelpers: [string, () => Mesh][] = [
+        ["a custom shader with its own dither helpers and softness", () => createBox(`uniform softTransparentShadowSM: vec2f;\n${dither2}\n${dither8}`)],
+        ["a custom shader with its own bayerDither2", () => createBox(dither2)],
+        ["a custom shader with its own bayerDither8", () => createBox(dither8)],
+        ["a custom shader with its own dither helper of another signature", () => createBox("fn bayerDither8(p: vec2u, scale: f32) -> f32 { return f32(p.x) * scale; }")],
+    ];
+
+    it.each([...casters, ...castersWithDitherHelpers])("declares what soft transparent shadows read once in %s", async (_name, createCaster) => {
         const generator = new ShadowGenerator(16, new SpotLight("light", Vector3.Zero(), Vector3.Forward(), 1, 1, scene));
         generator.transparencyShadow = true;
         generator.enableSoftTransparentShadow = true;
@@ -111,6 +135,21 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
         expect(code).toContain("uniforms.softTransparentShadowSM");
         expect(countMatches(code, /\bsoftTransparentShadowSM\s*:\s*vec2f/g)).toBe(1);
-        expect(countMatches(code, /\bfn bayerDither8\b/g)).toBe(1);
+        expect(countMatches(code, /\bfn bayerDitherSM8\b/g)).toBe(1);
+        const functionNames = code.match(/\bfn\s+\w+/g)!;
+        expect(functionNames).toEqual([...new Set(functionNames)]);
+        // The shadow code calls its own helper, whatever the shader of the material declares
+        expect(code).toMatch(/\bbayerDitherSM8\(floor\(\(\(fragmentInputs\.position/);
+        expect(code).not.toMatch(/\bbayerDither8\(floor\(\(\(fragmentInputs\.position/);
+    });
+
+    it("remaps the variables of the material in the soft transparent shadow code", async () => {
+        const generator = new ShadowGenerator(16, new SpotLight("light", Vector3.Zero(), Vector3.Forward(), 1, 1, scene));
+        generator.transparencyShadow = true;
+        generator.enableSoftTransparentShadow = true;
+
+        const code = await getDepthFragmentCodeAsync(createBox("", ["alpha", "myAlpha"]), generator);
+
+        expect(code).toMatch(/\bbayerDitherSM8\(.*uniforms\.softTransparentShadowSM\.x\s*\*\s*myAlpha\b/);
     });
 });

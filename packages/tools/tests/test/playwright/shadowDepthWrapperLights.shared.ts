@@ -4,7 +4,8 @@ import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 /**
  * Render splats and a box with a custom shader, which both cast their shadow through a ShadowDepthWrapper, above a white floor seen from above, with
- * a point light and with soft transparent shadows, and read back the floor in the shadow and beside it.
+ * a point light and with soft transparent shadows, and read back the floor in the shadow and beside it. A custom shader can have its own dither
+ * functions, with the names of the ones of the shadows: its shadow is still drawn with the latter.
  * @param engineName "webgl2" or "webgpu"
  */
 export function testShadowDepthWrapperLights(engineName: "webgl2" | "webgpu"): void {
@@ -44,7 +45,7 @@ export function testShadowDepthWrapperLights(engineName: "webgl2" | "webgpu"): v
                     splats.updateData(data, undefined, { flipY: false });
                     return splats;
                 };
-                const createBox = (scene: Scene) => {
+                const createBox = (scene: Scene, declarations = { wgsl: "", glsl: "" }) => {
                     const box = B.MeshBuilder.CreateBox("box", { size: 1 }, scene);
                     box.position.y = height;
                     const wgsl = {
@@ -58,6 +59,7 @@ export function testShadowDepthWrapperLights(engineName: "webgl2" | "webgpu"): v
                                 vertexOutputs.position = uniforms.viewProjection * worldPos;
                             }`,
                         fragmentSource: `
+                            ${declarations.wgsl}
                             @fragment
                             fn main(input: FragmentInputs) -> FragmentOutputs {
                                 let alpha = 0.9;
@@ -76,6 +78,7 @@ export function testShadowDepthWrapperLights(engineName: "webgl2" | "webgpu"): v
                             }`,
                         fragmentSource: `
                             precision highp float;
+                            ${declarations.glsl}
                             void main() {
                                 float alpha = 0.9;
                                 gl_FragColor = vec4(1.0, 0.0, 0.0, alpha);
@@ -91,6 +94,17 @@ export function testShadowDepthWrapperLights(engineName: "webgl2" | "webgpu"): v
                     box.material = material;
                     return box;
                 };
+                // A shadow drawn with these would be empty: they discard every pixel. GLSL only accepts them with other parameters
+                const createBoxWithDitherHelpers = (scene: Scene) =>
+                    createBox(scene, {
+                        wgsl: `
+                            uniform softTransparentShadowSM: vec2f;
+                            fn bayerDither2(p: vec2f) -> f32 { return 64.0; }
+                            fn bayerDither8(p: vec2f) -> f32 { return 64.0; }`,
+                        glsl: `
+                            float bayerDither2(vec2 p, float scale) { return 64.0 * scale; }
+                            float bayerDither8(vec2 p, float scale) { return 64.0 * scale; }`,
+                    });
 
                 const renderAsync = async (createCaster: typeof createSplats | typeof createBox, pointLight: boolean) => {
                     const scene = new B.Scene(engine);
@@ -152,6 +166,7 @@ export function testShadowDepthWrapperLights(engineName: "webgl2" | "webgpu"): v
                     "splats, soft transparent shadow": await renderAsync(createSplats, false),
                     "custom shader, point light": await renderAsync(createBox, true),
                     "custom shader, soft transparent shadow": await renderAsync(createBox, false),
+                    "custom shader with its own dither functions, soft transparent shadow": await renderAsync(createBoxWithDitherHelpers, false),
                 };
             });
 
