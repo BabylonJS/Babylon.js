@@ -27,11 +27,15 @@ import { type GaussianSplattingMaterial } from "core/Materials/GaussianSplatting
 import { ConvertSpzToSplatAsync, DefaultSpzLibraryUrl, GetSpzModule, ParseSpz } from "./spz";
 import { Mode, type IParsedSplat } from "./splatDefs";
 import { ParseSogMeta, ParseSogMetaAsTextures, type SOGRootData } from "./sog.pure";
+import { Cross2D, EarClip, GetSignedArea2D, ProjectPolygonTo2D } from "../polygonTriangulation";
 import { Tools } from "core/Misc/tools.pure";
 import { type ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 
 // FFlate access
 declare const fflate: any;
+
+// Ear clipping takes quadratic time, so a single huge face could block the page. Faces with a uchar length have at most 255 corners.
+const MaxEarClippedCorners = 1024;
 
 interface IPlyElement {
     name: string;
@@ -613,18 +617,56 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
     }
 
     /**
+     * Splits a polygon into triangles and adds them to the faces.
+     * @param corners the vertex index of each corner
+     * @param positions the converted vertices, whose rows of 8 values start with the position
+     * @param faces the vertex indices of the triangles
+     */
+    private static _AddPolygon(corners: number[], positions: Float32Array, faces: number[]): void {
+        // The projected corners are in counterclockwise order. A fan is wrong for a concave polygon if it has a clockwise triangle.
+        const points = ProjectPolygonTo2D(corners, positions, 8);
+        const area = points ? GetSignedArea2D(points) : 0;
+        if (points?.some((point, i) => i > 1 && Cross2D(points[0], points[i - 1], point) < -1e-9 * area)) {
+            if (corners.length > MaxEarClippedCorners) {
+                throw new Error(`A concave PLY face has ${corners.length} corners, but at most ${MaxEarClippedCorners} are supported.`);
+            }
+            const triangles = EarClip(points, true, area);
+            if (triangles) {
+                for (const [a, b, c] of triangles) {
+                    faces.push(corners[c], corners[b], corners[a]); // change face winding
+                }
+                return;
+            }
+        }
+        for (let i = 2; i < corners.length; i++) {
+            faces.push(corners[i], corners[i - 1], corners[0]); // change face winding
+        }
+    }
+
+    /**
      * Reads the faces of a PLY mesh, and the camera limits and orientation that some tools store after the splats.
      * @param view the data after the header
      * @param elements the elements of the header
+     * @param positions the converted vertices, whose rows of 8 values start with the position
      * @returns the vertex indices of the triangles, and the metadata
      */
-    private static _ReadPlyFacesAndMetadata(view: DataView, elements: IPlyElement[]): { faces: number[]; metaData: Partial<IParsedSplat> } {
+    private static _ReadPlyFacesAndMetadata(view: DataView, elements: IPlyElement[], positions: Float32Array): { faces: number[]; metaData: Partial<IParsedSplat> } {
         const sizes = GaussianSplattingMesh._PlyTypeSizes;
         const faces: number[] = [];
         const metaData: Partial<IParsedSplat> = {};
         let offset = 0;
 
         for (const { name, count, properties } of elements) {
+            if (!count) {
+                continue;
+            }
+            // A list takes at least the size of its length
+            const rowLength = properties.reduce((length, { type, countType }) => length + sizes[countType ?? type], 0);
+            const available = view.byteLength - offset;
+            if (!(count * rowLength <= available)) {
+                throw new Error(`PLY ${name} count is ${count}, but only ${Math.floor(available / rowLength) || 0} fit in the data.`);
+            }
+
             // Lists have to be read one by one to know their length
             if (properties.some(({ countType }) => countType)) {
                 const corners = name === "face" && properties.find((property) => property.name === "vertex_indices" || property.name === "vertex_index");
@@ -635,12 +677,20 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                         if (countType) {
                             valueCount = SPLATFileLoader._ReadPlyValue(view, countType, offset);
                             offset += sizes[countType];
+                            if (!(valueCount >= 0 && valueCount * sizes[type] <= view.byteLength - offset)) {
+                                throw new Error(`PLY ${name} ${row} has a list of ${valueCount} values, which does not fit in the data.`);
+                            }
                         }
                         if (property === corners) {
-                            // Split polygons into a fan of triangles around their first corner
                             const readCorner = (corner: number) => SPLATFileLoader._ReadPlyValue(view, type, offset + corner * sizes[type]);
-                            for (let corner = 2; corner < valueCount; corner++) {
-                                faces.push(readCorner(corner), readCorner(corner - 1), readCorner(0)); // change face winding
+                            if (valueCount === 3) {
+                                faces.push(readCorner(2), readCorner(1), readCorner(0)); // change face winding
+                            } else {
+                                const polygon: number[] = [];
+                                for (let corner = 0; corner < valueCount; corner++) {
+                                    polygon.push(readCorner(corner));
+                                }
+                                SPLATFileLoader._AddPolygon(polygon, positions, faces);
                             }
                         }
                         offset += valueCount * sizes[type];
@@ -649,7 +699,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                 continue;
             }
 
-            if (count && properties.length) {
+            if (properties.length) {
                 const { type } = properties[0];
                 const readValue = (index = 0) => SPLATFileLoader._ReadPlyValue(view, type, offset + index * sizes[type]);
                 if (name === "safe_orbit_camera_elevation_min_max_radians") {
@@ -662,7 +712,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                     metaData.chirality = readValue() === 0 ? "LeftHanded" : "RightHanded";
                 }
             }
-            offset += count * properties.reduce((length, { type }) => length + sizes[type], 0);
+            offset += count * rowLength;
         }
 
         return { faces, metaData };
@@ -693,13 +743,14 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
         // The core converter validates the chunk and vertex counts before either reader processes the records.
         // eslint-disable-next-line github/no-then
         return (GaussianSplattingMesh.ConvertPLYWithSHToSplatAsync(data) as any).then(async (splatsData: any) => {
-            const { faces, metaData } = SPLATFileLoader._ReadPlyFacesAndMetadata(new DataView(data, dataOffset), elements);
+            const { faces, metaData } = SPLATFileLoader._ReadPlyFacesAndMetadata(new DataView(data, dataOffset), elements, new Float32Array(splatsData.buffer));
             const vertexProperties = elements.find((element) => element.name === "vertex")!.properties;
 
             // early exit for chunked/quantized ply
             if (elements.some((element) => element.name === "chunk" && element.count)) {
                 return await new Promise((resolve) => {
                     resolve({
+                        ...metaData,
                         mode: Mode.Splat,
                         data: splatsData.buffer,
                         sh: splatsData.sh,
