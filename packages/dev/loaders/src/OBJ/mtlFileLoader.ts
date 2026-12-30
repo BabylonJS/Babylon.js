@@ -68,8 +68,8 @@ export class MTLFileLoader {
                 continue;
             }
 
-            //Get the first parameter (keyword)
-            const pos = line.indexOf(" ");
+            //Get the first parameter (keyword), which can be followed by any whitespace such as a tab
+            const pos = line.search(/\s/);
             let key = pos >= 0 ? line.substring(0, pos) : line;
             key = key.toLowerCase();
 
