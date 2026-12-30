@@ -364,6 +364,12 @@ export class OpenPBRMaterialPropertyGridComponent extends React.Component<IOpenP
                         onSelectionChangedObservable={this.props.onSelectionChangedObservable}
                         onDebugSelectionChangeObservable={this._onDebugSelectionChangeObservable}
                     />
+                    <CheckBoxLineComponent
+                        label="Alpha from base color texture"
+                        target={material}
+                        propertyName="useAlphaFromBaseColorTexture"
+                        onPropertyChangedObservable={this.props.onPropertyChangedObservable}
+                    />
                     <SliderLineComponent
                         lockObject={this.props.lockObject}
                         label="Metalness"
@@ -419,6 +425,12 @@ export class OpenPBRMaterialPropertyGridComponent extends React.Component<IOpenP
                         material={material}
                         onSelectionChangedObservable={this.props.onSelectionChangedObservable}
                         onDebugSelectionChangeObservable={this._onDebugSelectionChangeObservable}
+                    />
+                    <CheckBoxLineComponent
+                        label="Weight from texture alpha"
+                        target={material}
+                        propertyName="useSpecularWeightFromTextureAlpha"
+                        onPropertyChangedObservable={this.props.onPropertyChangedObservable}
                     />
                     <Color3LineComponent
                         lockObject={this.props.lockObject}
@@ -535,6 +547,12 @@ export class OpenPBRMaterialPropertyGridComponent extends React.Component<IOpenP
                         material={material}
                         onSelectionChangedObservable={this.props.onSelectionChangedObservable}
                         onDebugSelectionChangeObservable={this._onDebugSelectionChangeObservable}
+                    />
+                    <CheckBoxLineComponent
+                        label="Roughness from green channel"
+                        target={material}
+                        propertyName="useCoatRoughnessFromGreenChannel"
+                        onPropertyChangedObservable={this.props.onPropertyChangedObservable}
                     />
                     <SliderLineComponent
                         lockObject={this.props.lockObject}
@@ -731,6 +749,12 @@ export class OpenPBRMaterialPropertyGridComponent extends React.Component<IOpenP
                         material={material}
                         onSelectionChangedObservable={this.props.onSelectionChangedObservable}
                         onDebugSelectionChangeObservable={this._onDebugSelectionChangeObservable}
+                    />
+                    <CheckBoxLineComponent
+                        label="Opacity from texture alpha"
+                        target={material}
+                        propertyName="useGeometryOpacityFromTextureAlpha"
+                        onPropertyChangedObservable={this.props.onPropertyChangedObservable}
                     />
                     <TextureLinkLineComponent
                         label="Normal"
