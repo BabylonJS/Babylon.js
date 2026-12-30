@@ -311,11 +311,13 @@ export class CSG2 implements IDisposable {
 
         // eslint-disable-next-line @typescript-eslint/naming-convention
         const manifoldMesh = new ManifoldMesh({ numProp: numProp, vertProperties, triVerts, runIndex, runOriginalID });
-        manifoldMesh.merge();
+        // In Manifold v3.5.5, merge() updates the mesh in place and returns a boolean.
+        // In Manifold v4.0.0, merge() leaves the mesh alone and returns a merged copy.
+        const merged = manifoldMesh.merge();
 
         let returnValue: CSG2;
         try {
-            returnValue = new CSG2(new Manifold(manifoldMesh), numProp, structure);
+            returnValue = new CSG2(new Manifold(typeof merged === "boolean" ? manifoldMesh : merged), numProp, structure);
         } catch (e) {
             throw new Error("Error while creating the CSG: " + e.message, { cause: e });
         }
