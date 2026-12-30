@@ -4682,7 +4682,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     /**
      * Modifies the mesh geometry according to the passed transformation matrix.
      * This method returns nothing, but it really modifies the mesh even if it's originally not set as updatable.
-     * The mesh normals are modified using the same transformation.
+     * The mesh normals are modified using the inverse transpose of the transformation, so that they stay orthogonal to the surface.
      * Note that, under the hood, this method sets a new VertexBuffer each call.
      * @param transform defines the transform matrix to use
      * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/transforms/center_origin/bakingTransforms
@@ -4700,6 +4700,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         let data = <FloatArray>this.getVerticesData(VertexBuffer.PositionKind);
 
+        const determinant = transform.determinant();
         const temp = Vector3.Zero();
         let index: number;
         for (index = 0; index < data.length; index += 3) {
@@ -4711,8 +4712,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Normals
         if (this.isVerticesDataPresent(VertexBuffer.NormalKind)) {
             data = <FloatArray>this.getVerticesData(VertexBuffer.NormalKind);
+            const normalTransform = determinant !== 0 ? transform.toNormalMatrix(new Matrix()) : transform;
             for (index = 0; index < data.length; index += 3) {
-                Vector3.TransformNormalFromFloatsToRef(data[index], data[index + 1], data[index + 2], transform, temp)
+                Vector3.TransformNormalFromFloatsToRef(data[index], data[index + 1], data[index + 2], normalTransform, temp)
                     .normalize()
                     .toArray(data, index);
             }
@@ -4726,12 +4728,16 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 Vector3.TransformNormalFromFloatsToRef(data[index], data[index + 1], data[index + 2], transform, temp)
                     .normalize()
                     .toArray(data, index);
+                if (determinant < 0) {
+                    // The cross product of a mirrored normal and a mirrored tangent is the opposite of the mirrored bitangent
+                    data[index + 3] = -data[index + 3];
+                }
             }
             this.setVerticesData(VertexBuffer.TangentKind, data, (<VertexBuffer>this.getVertexBuffer(VertexBuffer.TangentKind)).isUpdatable());
         }
 
         // flip faces?
-        if (transform.determinant() < 0) {
+        if (determinant < 0) {
             this.flipFaces();
         }
 
