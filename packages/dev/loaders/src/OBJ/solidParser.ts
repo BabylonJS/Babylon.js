@@ -42,6 +42,8 @@ export class SolidParser {
     public static UseMtlDescriptor = /^usemtl /;
     /** Smooth descriptor */
     public static SmoothDescriptor = /^s /;
+    /** Statements whose value is one name or file name, which can contain whitespace */
+    private static readonly _NameDescriptor = /^(?:o|g|usemtl|mtllib)\s/;
 
     // Patterns
     /** Pattern used to detect a vertex */
@@ -615,8 +617,10 @@ export class SolidParser {
         lineLines.push(currentGroup);
 
         for (let i = 0; i < linesOBJ.length; i++) {
-            // Values can be separated by tabs or by any number of spaces
-            const line = linesOBJ[i].trim().replace(/\s+/g, " ");
+            // Values can be separated by tabs or by any number of spaces.
+            // Names and file names are kept as they are: only the separator after the keyword changes.
+            const trimmedLine = linesOBJ[i].trim();
+            const line = trimmedLine.replace(SolidParser._NameDescriptor.test(trimmedLine) ? /\s+/ : /\s+/g, " ");
 
             // Comment or newLine
             if (line.length === 0 || line.charAt(0) === "#") {

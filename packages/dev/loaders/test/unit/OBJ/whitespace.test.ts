@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { ImportMeshAsync } from "core/Loading/sceneLoader";
+import { Tools } from "core/Misc/tools";
 import { Scene } from "core/scene";
 import "loaders/OBJ/objFileLoader";
+import { OBJFileLoader } from "loaders/OBJ/objFileLoader.pure";
 
 // Every kind of statement the loader reads, with one space between the values.
 const Lines = [
@@ -21,9 +23,9 @@ const Lines = [
     "f 1/1/1 2/2/1 3/3/1",
     "usemtl blue",
     "f 1/1/1 3/3/1 4/4/1",
-    "g positions and normals",
+    "g positions_normals",
     "f 1//1 2//1 3//1 4//1",
-    "g positions and uvs",
+    "g positions_uvs",
     "f 1/1 2/2 3/3 4/4",
     "o positions",
     "f 1 2 3 4",
@@ -41,6 +43,7 @@ describe("OBJ whitespace", () => {
     });
 
     afterEach(() => {
+        vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
     });
@@ -76,5 +79,35 @@ describe("OBJ whitespace", () => {
 
         expect(triangle.indices).toEqual([0, 1, 2]);
         expect(triangle.positions).toEqual([-1, 2, 3, -4, 5, 6, -7, 8, 10]);
+    });
+
+    it.each([
+        ["one space", " "],
+        ["two spaces", "  "],
+        ["a tab", "\t"],
+        ["a no-break space", "\u00a0"],
+    ])("keeps %s inside the names of objects, groups, materials and MTL files", async (_name, whitespace) => {
+        const material = `metal${whitespace}blue`;
+        const loadFile = vi.spyOn(Tools, "LoadFile").mockImplementation((_url, onSuccess) => {
+            queueMicrotask(() => onSuccess(`newmtl ${material}\nKd 0 0 1\n`));
+            return { abort: vi.fn() } as unknown as ReturnType<typeof Tools.LoadFile>;
+        });
+        const lines = [
+            `mtllib\tmy${whitespace}model.mtl`,
+            `o\tmy${whitespace}object`,
+            "v\t0\t0\t0",
+            "v\t1\t0\t0",
+            "v\t0\t1\t0",
+            `usemtl\t${material}`,
+            "f\t1\t2\t3",
+            `g\tmy${whitespace}group`,
+            "f\t1\t2\t3",
+        ];
+
+        const { meshes } = await new OBJFileLoader().importMeshAsync(null, scene, lines.join("\n"), "/assets/");
+
+        expect(loadFile.mock.calls.map(([url]) => url)).toEqual([`/assets/my${whitespace}model.mtl`]);
+        expect(meshes.map((mesh) => mesh.name)).toEqual([`my${whitespace}object`, `my${whitespace}group`]);
+        expect(meshes.map((mesh) => mesh.material?.name)).toEqual([material, material]);
     });
 });
