@@ -841,7 +841,7 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         }
     }
 
-    // Copies the encoding of the normals of the renderer in use to the effects, which can change after the pipeline was built
+    // Copies the space and the encoding of the normals to the effects: the renderer in use can change them after the pipeline was built
     private _syncNormals(): void {
         const geometryBufferRenderer = this._geometryBufferRenderer;
         this._thinSSRRenderingPipeline.normalsAreInWorldSpace = !!(geometryBufferRenderer ?? this._prePassRenderer)?.generateNormalsInWorldSpace;

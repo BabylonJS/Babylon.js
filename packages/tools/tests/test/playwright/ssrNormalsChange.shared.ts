@@ -41,7 +41,7 @@ export function testSsrNormalsChange(engineName: "webgl2" | "webgpu"): void {
             await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
 
             try {
-                const results = await page.evaluate(
+                const unsupported = await page.evaluate(
                     async ({ engineName, scenario }) => {
                         const B = window.BABYLON;
                         const canvas = document.getElementById("babylon-canvas") as HTMLCanvasElement;
@@ -50,9 +50,21 @@ export function testSsrNormalsChange(engineName: "webgl2" | "webgpu"): void {
                             const webgpuEngine = new B.WebGPUEngine(canvas, { antialias: false, setMaximumLimits: true, enableAllFeatures: true });
                             window.engine = webgpuEngine;
                             await webgpuEngine.initAsync();
+                            if (scenario.iblShadows && !(webgpuEngine as any)._deviceEnabledExtensions.includes("texture-formats-tier1")) {
+                                return "The voxel grid of the IBL shadows requires texture-formats-tier1";
+                            }
                         } else {
                             window.engine = new B.Engine(canvas, false);
                         }
+                        return window.engine.getCaps().textureFloatRender ? "" : "Requires float render targets";
+                    },
+                    { engineName, scenario }
+                );
+                test.skip(!!unsupported, unsupported);
+
+                const results = await page.evaluate(
+                    async ({ scenario }) => {
+                        const B = window.BABYLON;
                         const engine = window.engine!;
                         engine.renderEvenInBackground = true;
                         engine.getCaps().parallelShaderCompile = undefined;
@@ -186,7 +198,7 @@ export function testSsrNormalsChange(engineName: "webgl2" | "webgpu"): void {
                             viewSpaceAgain: compare(changedBack, before),
                         };
                     },
-                    { engineName, scenario }
+                    { scenario }
                 );
 
                 const details = JSON.stringify(results);

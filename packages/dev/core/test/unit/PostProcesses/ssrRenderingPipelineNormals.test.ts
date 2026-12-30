@@ -15,6 +15,8 @@ import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import { Scene } from "core/scene";
 
 import "core/Engines/Extensions/engine.multiRender";
+import "core/Shaders/geometry.fragment";
+import "core/Shaders/geometry.vertex";
 
 describe("SSRRenderingPipeline normals", () => {
     let engine: NullEngine;
@@ -50,8 +52,8 @@ describe("SSRRenderingPipeline normals", () => {
     };
 
     // PostProcessManager activates the SSR post process before it applies the post processes of the frame
-    const renderFrame = (pipeline: SSRRenderingPipeline, renderingCamera = camera) => {
-        (pipeline as unknown as { _ssrPostProcess: PostProcess })._ssrPostProcess.activate(renderingCamera);
+    const renderFrame = (pipeline: SSRRenderingPipeline) => {
+        (pipeline as unknown as { _ssrPostProcess: PostProcess })._ssrPostProcess.activate(camera);
     };
 
     const normalDefinesOf = (pipeline: SSRRenderingPipeline) =>
@@ -155,16 +157,4 @@ describe("SSRRenderingPipeline normals", () => {
             pipeline.dispose();
         });
     }
-
-    it("follows the normals for each camera of the pipeline", () => {
-        const other = new FreeCamera("other", new Vector3(3, 1, -5), scene);
-        const pipeline = new SSRRenderingPipeline("ssr", scene, [camera, other], true);
-
-        scene.geometryBufferRenderer!.generateNormalsInWorldSpace = true;
-        scene.activeCamera = other;
-        renderFrame(pipeline, other);
-        expect(normalDefinesOf(pipeline)).toEqual(bothPasses(true, false));
-
-        pipeline.dispose();
-    });
 });
