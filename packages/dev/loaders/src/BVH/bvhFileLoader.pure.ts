@@ -62,7 +62,8 @@ export class BVHFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlugi
      * @returns true if the text is a BVH header
      */
     public isBvhHeader(text: string): boolean {
-        return text.split("\n")[0] == "HIERARCHY";
+        // Same comparison as in ReadBvh: the first line ends with "\r" in the files with Windows line endings
+        return text.split("\n", 1)[0].trim().toUpperCase() === "HIERARCHY";
     }
 
     /**
