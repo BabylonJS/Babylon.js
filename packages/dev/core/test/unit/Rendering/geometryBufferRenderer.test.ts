@@ -56,6 +56,82 @@ function mockMultipleRenderTargets(engine: NullEngine) {
     });
 }
 
+describe("GeometryBufferRenderer transparent meshes", () => {
+    // The source of the instances is flagged when only its instances are active. A pass that leaves it flagged hides them in the next passes
+    it("clears the intermediate flag of the source of instances it does not render", () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            renderer.renderTransparentMeshes = false;
+            const source = CreateBox("source", {}, scene);
+            source.isVisible = false;
+            source.createInstance("instance");
+            source._internalAbstractMeshDataInfo._isActiveIntermediate = true;
+            const transparent = new SmartArray<SubMesh>(1);
+            transparent.push(source.subMeshes[0]);
+            const none = new SmartArray<SubMesh>(1);
+
+            renderer.getGBuffer().customRenderFunction!(none, none, transparent, none);
+
+            expect(source._internalAbstractMeshDataInfo._isActiveIntermediate).toBe(false);
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it.each([false, true])("keeps drawing the instance of a hidden source when the geometry buffer is toggled (renderTransparentMeshes = %s)", async (renderTransparentMeshes) => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        // The null engine has no context to render to several attachments with
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "generateMipMapsMultiFramebuffer").mockImplementation(() => {});
+        const scene = new Scene(engine);
+        try {
+            new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+            const source = CreateBox("source", {}, scene);
+            const material = new StandardMaterial("transparent", scene);
+            material.alpha = 0.6;
+            source.material = material;
+            source.isVisible = false;
+            source.createInstance("instance");
+            await scene.whenReadyAsync();
+
+            // The draws of the frame itself, without those of the geometry buffer
+            let draws = 0;
+            const drawElementsType = engine.drawElementsType.bind(engine);
+            vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
+                draws += scene._isInIntermediateRendering() ? 0 : 1;
+                drawElementsType(...args);
+            });
+            const drawsOfFrames = () => {
+                const frames: number[] = [];
+                for (let frame = 0; frame < 3; frame++) {
+                    draws = 0;
+                    scene.render();
+                    frames.push(draws);
+                }
+                return frames;
+            };
+
+            expect(drawsOfFrames()).toEqual([1, 1, 1]);
+            for (let toggle = 1; toggle <= 2; toggle++) {
+                scene.enableGeometryBufferRenderer()!.renderTransparentMeshes = renderTransparentMeshes;
+                expect(drawsOfFrames(), `enabled, time ${toggle}`).toEqual([1, 1, 1]);
+                scene.disableGeometryBufferRenderer();
+                expect(drawsOfFrames(), `disabled, time ${toggle}`).toEqual([1, 1, 1]);
+            }
+        } finally {
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
 describe("GeometryBufferRenderer color outputs", () => {
     it("counts optional color outputs but not the sampleable depth attachment", async () => {
         const engine = new NullEngine();
