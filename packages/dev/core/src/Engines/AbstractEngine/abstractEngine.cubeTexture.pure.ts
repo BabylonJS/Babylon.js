@@ -165,7 +165,14 @@ export function RegisterAbstractEngineCubeTexture(): void {
 
         const loaderPromise = _GetCompatibleTextureLoader(extension);
 
+        // set once the load reports its result, through onLoad or onError, which it reports once: a face of a cascade can fail after another
+        let loadReported = false;
         const localOnError = (message?: string, exception?: any) => {
+            // not texture.isReady: a loader can set it before it reports an error
+            if (loadReported) {
+                return;
+            }
+            loadReported = true;
             // if an error was thrown during load, dispose the texture, otherwise it will stay in the cache
             texture.dispose();
             if (onError) {
@@ -205,35 +212,49 @@ export function RegisterAbstractEngineCubeTexture(): void {
         };
 
         if (loaderPromise) {
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            loaderPromise.then((loader) => {
-                const onLoadData = (data: ArrayBufferView | ArrayBufferView[]) => {
-                    if (beforeLoadCubeDataCallback) {
-                        beforeLoadCubeDataCallback(texture, data);
-                    }
-                    loader.loadCubeData(data, texture, createPolynomials, onLoad, (message?: string, exception?: any) => {
-                        localOnError(message, exception);
-                    });
-                };
-                if (buffer) {
-                    onLoadData(buffer);
-                } else if (files && files.length === 6) {
-                    if (loader.supportCascades) {
-                        this._cascadeLoadFiles(scene, (images) => onLoadData(images.map((image) => new Uint8Array(image))), files, localOnError);
+            const loadAsync = async () => {
+                try {
+                    const loader = await loaderPromise;
+                    const onLoadData = (data: ArrayBufferView | ArrayBufferView[]) => {
+                        if (beforeLoadCubeDataCallback) {
+                            beforeLoadCubeDataCallback(texture, data);
+                        }
+                        const onLoaded = (loadedData?: any) => {
+                            loadReported = true;
+                            onLoad?.(loadedData);
+                        };
+                        loader.loadCubeData(data, texture, createPolynomials, onLoaded, (message?: string, exception?: any) => {
+                            localOnError(message, exception);
+                        });
+                    };
+                    if (buffer) {
+                        onLoadData(buffer);
+                    } else if (files && files.length === 6) {
+                        if (loader.supportCascades) {
+                            this._cascadeLoadFiles(scene, (images) => onLoadData(images.map((image) => new Uint8Array(image))), files, localOnError);
+                        } else {
+                            localOnError("Textures type does not support cascades.");
+                        }
                     } else {
-                        localOnError("Textures type does not support cascades.");
+                        this._loadFile(
+                            rootUrl,
+                            (data) => onLoadData(new Uint8Array(data as ArrayBuffer)),
+                            undefined,
+                            scene ? scene.offlineProvider || null : undefined,
+                            true,
+                            onInternalError
+                        );
                     }
-                } else {
-                    this._loadFile(
-                        rootUrl,
-                        (data) => onLoadData(new Uint8Array(data as ArrayBuffer)),
-                        undefined,
-                        scene ? scene.offlineProvider || null : undefined,
-                        true,
-                        onInternalError
-                    );
+                } catch (reason) {
+                    // an exception once the texture is ready or the load reported its result comes from a callback, such as an observer of the
+                    // texture: let it through. Otherwise, a loader that fails to load, or a load that throws, fails the texture like a failed request
+                    if (loadReported || texture.isReady) {
+                        throw reason;
+                    }
+                    localOnError("Failed to load the cube texture", reason);
                 }
-            });
+            };
+            void loadAsync();
         } else {
             if (!files || files.length === 0) {
                 throw new Error("Cannot load cubemap because files were not defined, or the correct loader was not found.");
