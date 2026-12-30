@@ -366,6 +366,7 @@ export class GLTFLoader implements IGLTFLoader {
             for (const impl of materialImpls) {
                 if (material instanceof impl.materialClass) {
                     adapter = new impl.adapterClass(material);
+                    adapter.applyLoadingDefaults?.();
                     break;
                 }
             }

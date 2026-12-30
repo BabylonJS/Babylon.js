@@ -80,9 +80,15 @@ export interface ITransmissionHelperOptions {
 
 /**
  * A class to handle setting up the rendering of opaque objects to be shown through transmissive objects.
- * @internal
+ * The glTF loader uses the scene's helper for the materials it loads with transmission. An application can use it for the
+ * materials it builds itself: get the scene's helper with TransmissionHelper.GetOrCreate, register the material classes with
+ * addMaterialImpl, and add the materials with addMaterial.
  */
 export class TransmissionHelper {
+    // The materials removed with removeMaterial, which the capture isn't bound to again until they are added again. Shared by the
+    // helpers, so that the removal holds for the next helper of the scene once the one it was removed from is disposed.
+    private static readonly _RemovedMaterials = new WeakSet<Material>();
+
     /**
      * Creates the default options for the helper.
      * @returns the default options
@@ -110,9 +116,11 @@ export class TransmissionHelper {
     private _newMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _removedMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _disposed = false;
-    // Only helpers created by the loader are owned by their materials. A container can
+    // The materials the capture is bound to, or that were added with addMaterial. A container can
     // retain a material even when none of its meshes are currently in the scene.
-    private _consumers?: Map<Material, Observer<Material>>;
+    private readonly _consumers = new Map<Material, Observer<Material>>();
+    // Only the helpers created by GetOrCreate (as the loader does) are owned by their consumers, and disposed with the last one.
+    private _shared = false;
     private readonly _sceneDisposeObserver: Observer<Scene>;
 
     // A mesh added to the scene is classified two SetImmediate ticks later: Scene.addMesh defers onNewMeshAddedObservable,
@@ -233,6 +241,25 @@ export class TransmissionHelper {
     }
 
     /**
+     * Gets the scene's helper, or creates one. A helper created here is shared with the glTF loader, and disposed, with its
+     * render target, once the last material using it is disposed or removed with removeMaterial: the materials added with
+     * addMaterial, the materials the glTF loader loads with transmission, and the materials the capture is bound to (until then, it
+     * is kept with the scene). Call this again rather than keeping the helper. A helper created with its constructor is left to its
+     * owner.
+     * @param scene The scene
+     * @returns The scene's helper
+     */
+    public static GetOrCreate(scene: Scene): TransmissionHelper {
+        const existingHelper = (scene as Scene & ITransmissionHelperHolder)._transmissionHelper;
+        if (existingHelper) {
+            return existingHelper;
+        }
+        const helper = new TransmissionHelper({}, scene);
+        helper._shared = true;
+        return helper;
+    }
+
+    /**
      * Registers a material implementation with the helper so it can classify and create
      * adapters for materials of that type. Safe to call multiple times with the same
      * implementation — duplicates are ignored.
@@ -288,31 +315,110 @@ export class TransmissionHelper {
     }
 
     /**
-     * Records a user of the shared capture, even if its mesh is not in the scene yet.
-     * @param material The material using the capture
-     * @param createdByLoader Whether this call is for the material that created the helper
-     * @internal
+     * Uses the capture for a material the application built, as the refraction background of a PBRMaterial or an OpenPBRMaterial
+     * (or of a material of another class registered with addMaterialImpl). The capture is bound to the material when it is
+     * translucent (when its transmission or subsurface weight isn't 0), and the meshes drawn with it are left out of the capture
+     * as long as it is, as for the materials the glTF loader loads. The helper's meshes are classified when they are added to the
+     * scene or their material changes, but a material notifies no change of its properties: call this again after turning the
+     * material's transmission on or off. The material is used, and a helper created by GetOrCreate kept, even while none of its
+     * meshes is in the scene, until the material is disposed or removed with removeMaterial.
+     * @param material The material, of a class registered with addMaterialImpl
      */
-    public _trackConsumer(material: Material, createdByLoader = false): void {
-        if (createdByLoader) {
-            this._consumers ??= new Map();
+    public addMaterial(material: Material): void {
+        if (this._disposed) {
+            throw new Error("TransmissionHelper: addMaterial was called on a disposed helper. Get the scene's helper with TransmissionHelper.GetOrCreate.");
         }
-        const consumers = this._consumers;
-        if (!consumers || consumers.has(material)) {
+        const adapter = this._getOrCreateAdapter(material);
+        if (!adapter) {
+            throw new Error(`TransmissionHelper: no material implementation is registered for ${material.getClassName()}. Register one with addMaterialImpl.`);
+        }
+        if (material._isMaterialDisposed) {
             return;
         }
-        consumers.set(material, material.onDisposeObservable.addOnce(this._onConsumerDisposed));
+        TransmissionHelper._RemovedMaterials.delete(material);
+        // Like the loader, recreate the render target if it was disposed in this turn (with a material's textures, for example).
+        if (!this._isRenderTargetValid()) {
+            this._setupRenderTargets();
+        }
+        this._trackConsumer(material);
+        if (!adapter.isTranslucent()) {
+            // Its meshes are drawn into the capture: it mustn't sample it, nor have the scene render it.
+            this._unbindCapture(adapter);
+        } else if (adapter.refractionBackgroundTexture !== this._opaqueRenderTarget) {
+            adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+        }
+        this._reclassifyMeshesDrawnWith(material);
+    }
+
+    /**
+     * Stops using the capture for a material: it is unbound from the material, and isn't bound to it again, by this helper or the
+     * scene's next one, until it is added again with addMaterial. The meshes drawn with it are classified again. A helper created by
+     * GetOrCreate is disposed if no other material uses it.
+     * @param material The material
+     */
+    public removeMaterial(material: Material): void {
+        if (this._disposed) {
+            return;
+        }
+        TransmissionHelper._RemovedMaterials.add(material);
+        const adapter = this._getOrCreateAdapter(material);
+        if (adapter) {
+            this._unbindCapture(adapter);
+        }
+        this._reclassifyMeshesDrawnWith(material);
+        const observer = this._consumers.get(material);
+        if (observer) {
+            observer.remove();
+            this._consumers.delete(material);
+            this._disposeIfUnused();
+        }
+    }
+
+    /**
+     * Unbind the capture from a material, if it is bound to one of the helper's targets. A texture the application bound is kept.
+     * @param adapter The adapter of the material
+     */
+    private _unbindCapture(adapter: IMaterialLoadingAdapter): void {
+        const texture = adapter.refractionBackgroundTexture;
+        if (texture && this._createdTargets.has(texture)) {
+            adapter.refractionBackgroundTexture = null;
+        }
+    }
+
+    /**
+     * Classify again the classified meshes drawn with a material, in one pass over the caches.
+     * @param material The material
+     */
+    private _reclassifyMeshesDrawnWith(material: Material): void {
+        this._refreshMeshesWithoutMaterial();
+        this._reclassifyCachedMeshes((mesh) => {
+            const meshMaterial = mesh.material ?? this._classifiedDefaultMaterial;
+            return meshMaterial === material || (meshMaterial instanceof MultiMaterial && meshMaterial.subMaterials.includes(material));
+        });
+    }
+
+    /**
+     * Records a user of the shared capture, even if its mesh is not in the scene yet.
+     * @param material The material using the capture
+     * @internal
+     */
+    public _trackConsumer(material: Material): void {
+        if (this._disposed || this._consumers.has(material)) {
+            return;
+        }
+        this._consumers.set(material, material.onDisposeObservable.addOnce(this._onConsumerDisposed));
     }
 
     private readonly _onConsumerDisposed = (material: Material) => {
-        if (this._consumers?.delete(material)) {
+        if (this._consumers.delete(material)) {
             this._disposeIfUnused();
         }
     };
 
     private _disposeIfUnused(): void {
         const consumers = this._consumers;
-        if (!consumers || consumers.size > 0) {
+        // A check deferred while meshes were waiting to be classified can run after another one disposed the helper.
+        if (this._disposed || !this._shared || consumers.size > 0) {
             return;
         }
 
@@ -635,14 +741,15 @@ export class TransmissionHelper {
     private _bindCapture(adapter: IMaterialLoadingAdapter, mesh?: AbstractMesh): void {
         // MultiMaterial can still reference a disposed sub-material when deferred classification runs.
         // Its disposal notification has already fired, so it could never release the capture.
-        if (adapter.material._isMaterialDisposed) {
+        // Nor is the capture bound to a material the application removed.
+        if (adapter.material._isMaterialDisposed || TransmissionHelper._RemovedMaterials.has(adapter.material)) {
             return;
         }
         const texture = adapter.refractionBackgroundTexture;
         if (mesh || (texture && this._createdTargets.has(texture))) {
             // A stopped removal notification can leave a stale classification queued.
             // Only check scene membership for a potential first user during deferred disposal.
-            if (mesh && this._consumers?.size === 0 && !this._scene.meshes.includes(mesh)) {
+            if (mesh && this._shared && this._consumers.size === 0 && !this._scene.meshes.includes(mesh)) {
                 return;
             }
             // A material assigned after import (for example a clone) can share the same capture.
@@ -903,7 +1010,19 @@ export class TransmissionHelper {
             existingObjectRenderer: objectRenderer,
         });
         this._createdTargets.add(this._opaqueRenderTarget);
-        this._opaqueRenderTarget.onDisposeObservable.addOnce(() => objectRenderer.dispose());
+        this._opaqueRenderTarget.onDisposeObservable.addOnce((target) => {
+            objectRenderer.dispose();
+            // A material disposed with its textures disposes the target it shares with the others, which would never be ready
+            // again: they are bound to a new one, once the material is done with its disposal.
+            // The helper replaces its target itself: a replaced one isn't the current one by then.
+            if (!this._disposed && target === this._opaqueRenderTarget) {
+                Tools.SetImmediate(() => {
+                    if (!this._disposed && target === this._opaqueRenderTarget) {
+                        this._setupRenderTargets();
+                    }
+                });
+            }
+        });
         objectRenderer.customIsReadyFunction = this._isMeshReadyForCapture;
         // The submeshes of the meshes drawn through LOD levels are swapped, and the selections of those skipped unset, only for the
         // target's dispatch (see _isMeshReadyForCapture).
@@ -974,7 +1093,7 @@ export class TransmissionHelper {
         });
 
         // Detached containers and copies awaiting their first classification are not in the mesh caches.
-        if (previousTarget && this._consumers) {
+        if (previousTarget) {
             this._trackCopies(previousTarget);
             this._consumers.forEach((_, material) => {
                 if (material.hasTexture(previousTarget)) {
@@ -1009,8 +1128,20 @@ export class TransmissionHelper {
         // a null _opaqueRenderTarget onto transmission materials after disposal.
         this._disposed = true;
         this._sceneDisposeObserver.remove(true);
-        this._consumers?.forEach((observer) => observer.remove(true));
-        this._consumers = undefined;
+        // The materials the capture is bound to would keep sampling a disposed target, and never be ready again.
+        const target = this._opaqueRenderTarget;
+        if (target) {
+            const unbind = (material: Material) => {
+                const adapter = !material._isMaterialDisposed && material.hasTexture(target) && this._getOrCreateAdapter(material);
+                if (adapter) {
+                    this._unbindCapture(adapter);
+                }
+            };
+            this._consumers.forEach((_, material) => unbind(material));
+            this._scene.materials.forEach(unbind);
+        }
+        this._consumers.forEach((observer) => observer.remove(true));
+        this._consumers.clear();
 
         // Unregister scene-level observers so this helper stops reacting to mesh changes.
         this._newMeshObserver?.remove();
@@ -1057,15 +1188,13 @@ export function ensureTransmissionHelper(loader: GLTFLoader, babylonMaterial: Ma
     if (loader.parent.dontUseTransmissionHelper) {
         return;
     }
-    const scene = babylonMaterial.getScene() as unknown as ITransmissionHelperHolder;
-    const existingHelper = scene._transmissionHelper;
-    const helper = existingHelper ?? new TransmissionHelper({}, babylonMaterial.getScene());
-    helper._trackConsumer(babylonMaterial, !existingHelper);
+    const helper = TransmissionHelper.GetOrCreate(babylonMaterial.getScene());
+    helper._trackConsumer(babylonMaterial);
     for (const impl of Array.from(loader._pbrMaterialImpls.values())) {
         helper.addMaterialImpl(impl);
     }
-    if (existingHelper && !existingHelper._isRenderTargetValid()) {
-        existingHelper._setupRenderTargets();
+    if (!helper._isRenderTargetValid()) {
+        helper._setupRenderTargets();
     }
 
     // An AssetContainer can be cloned and disposed without ever entering the scene.
