@@ -183,6 +183,9 @@ export class ImageBasedSlider extends BaseSlider {
             return;
         }
 
+        // The getter is false without a thumb image. Save the setting itself, so a thumb assigned later is displayed.
+        serializationObject.displayThumb = this._displayThumb;
+
         for (const key of ImageProperties) {
             const image = this[key];
             if (image && (image.isSerializable || force)) {

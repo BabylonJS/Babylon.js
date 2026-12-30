@@ -41,6 +41,21 @@ describe("ImageBasedSlider serialization", () => {
         expect(serialized).not.toHaveProperty("backgroundImage");
         expect((slider.clone() as ImageBasedSlider).backgroundImage.name).toBe("danube");
     });
+
+    it.each([true, false])("keeps displayThumb: %s for a thumb image assigned after a copy", (displayThumb) => {
+        const slider = new ImageBasedSlider("slider");
+        slider.displayThumb = displayThumb;
+        const serialized = {};
+        slider.serialize(serialized);
+        const parsed = new ImageBasedSlider();
+        parsed.parse(serialized);
+
+        for (const copy of [parsed, slider.clone() as ImageBasedSlider]) {
+            expect(copy.displayThumb).toBe(false);
+            copy.thumbImage = new Image("second berlingo");
+            expect(copy.displayThumb).toBe(displayThumb);
+        }
+    });
 });
 
 describe("Slider step", () => {
