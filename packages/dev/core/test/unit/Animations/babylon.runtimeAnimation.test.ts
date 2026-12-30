@@ -1,3 +1,4 @@
+import { type Animatable } from "core/Animations/animatable";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Engine } from "core/Engines/engine";
 import { Scene } from "core/scene";
@@ -8,6 +9,7 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { TransformNode } from "core/Meshes/transformNode";
 import { MorphTarget } from "core/Morph/morphTarget";
 import { Vector3 } from "core/Maths/math.vector";
+import { type Nullable } from "core/types";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 
 describe("Babylon RuntimeAnimation", function () {
@@ -274,6 +276,241 @@ describe("Babylon RuntimeAnimation", function () {
             // animate replaces the start with the first key: the range that is played is 0 to 80, also after the loop
             for (let i = 0; i < 70; i++) {
                 expect(step()).toBeCloseTo((140 + direction * i) % 80);
+            }
+        });
+    });
+
+    describe("loop events", () => {
+        const startAnimation = (from: number, to: number, speedRatio = 1, loop = true, loopMode = Animation.ANIMATIONLOOPMODE_CYCLE) => {
+            const scene = new Scene(engine);
+            const node = new TransformNode("node", scene);
+            const animation = new Animation("animation", "position.x", 10, Animation.ANIMATIONTYPE_FLOAT, loopMode);
+            animation.setKeys([
+                { frame: -20, value: -20 },
+                { frame: 20, value: 20 },
+            ]);
+            const group = new AnimationGroup("group", scene);
+            group.addTargetedAnimation(animation, node);
+
+            let loops = 0;
+            group.onAnimationGroupLoopObservable.add(() => loops++);
+            group.start(loop, speedRatio, from, to);
+
+            // Plays one frame of the animation per step, and returns the steps that raised the event
+            const play = (steps: number) => {
+                const loopSteps: number[] = [];
+                for (let i = 0; i < steps; i++) {
+                    const before = loops;
+                    scene._animate(100);
+                    for (let j = before; j < loops; j++) {
+                        loopSteps.push(i);
+                    }
+                }
+                return loopSteps;
+            };
+            return { group, node, play, scene };
+        };
+
+        it.each([
+            { from: 0, to: 10, speedRatio: 1 },
+            { from: 5, to: 15, speedRatio: 1 },
+            { from: -5, to: 5, speedRatio: 1 },
+            { from: 0, to: 10, speedRatio: -1 },
+            { from: 10, to: 0, speedRatio: 1 },
+            { from: 15, to: 5, speedRatio: 1 },
+            { from: 5, to: -5, speedRatio: 1 },
+        ])("are raised once per loop and not by the first step, range $from to $to at speed $speedRatio", ({ from, to, speedRatio }) => {
+            for (const loopMode of [Animation.ANIMATIONLOOPMODE_CYCLE, Animation.ANIMATIONLOOPMODE_RELATIVE, Animation.ANIMATIONLOOPMODE_CONSTANT]) {
+                const { play } = startAnimation(from, to, speedRatio, true, loopMode);
+                expect(play(25)).toEqual([10, 20]);
+            }
+        });
+
+        it("are not raised by a reversed animation that does not loop", () => {
+            const { node, play } = startAnimation(10, 0, 1, false);
+            expect(play(15)).toEqual([]);
+            expect(node.position.x).toBe(0);
+        });
+
+        it("are not raised by the first step after a restart or a reset", () => {
+            const { group, play } = startAnimation(10, 0);
+            play(4);
+
+            group.stop();
+            group.start(true, 1, 10, 0);
+            expect(play(15)).toEqual([10]);
+
+            group.reset();
+            expect(play(15)).toEqual([10]);
+
+            // In the second swing of a yoyo loop
+            const yoyo = startAnimation(0, 10, 1, true, Animation.ANIMATIONLOOPMODE_YOYO);
+            expect(yoyo.play(15)).toEqual([11]);
+            yoyo.group.reset();
+            expect(yoyo.play(15)).toEqual([11]);
+        });
+
+        it("are not raised by the step that resumes a paused animation", () => {
+            const { group, play } = startAnimation(10, 0);
+            group.pause();
+            expect(play(3)).toEqual([]);
+            group.restart();
+            expect(play(5)).toEqual([]);
+
+            group.pause();
+            expect(play(3)).toEqual([]);
+            group.restart();
+            expect(play(10)).toEqual([5]);
+        });
+
+        it("are not raised by a jump within the range", () => {
+            // Before the first step
+            const { group, play } = startAnimation(15, 5);
+            group.goToFrame(8);
+            expect(play(10)).toEqual([3]);
+
+            // While playing
+            group.goToFrame(8);
+            expect(play(10)).toEqual([2]);
+        });
+
+        it.each([
+            { from: 5, to: 15, speedRatio: 1, end: 15 },
+            { from: 5, to: 15, speedRatio: -1, end: 5 },
+            { from: 15, to: 5, speedRatio: 1, end: 5 },
+            { from: -5, to: 5, speedRatio: 1, end: 5 },
+        ])("are raised by the first step after a jump to the end, range $from to $to at speed $speedRatio", ({ from, to, speedRatio, end }) => {
+            const { group, play, scene } = startAnimation(from, to, speedRatio);
+            group.goToFrame(end);
+            expect(play(15)).toEqual([0, 10]);
+            group.stop();
+
+            const parsed = AnimationGroup.Parse(group.serialize(), scene);
+            const loopSteps: number[] = [];
+            let step = 0;
+            parsed.onAnimationGroupLoopObservable.add(() => loopSteps.push(step));
+            parsed.start(true, speedRatio, from, to);
+            parsed.goToFrame(end);
+            for (; step < 15; step++) {
+                scene._animate(100);
+            }
+            expect(loopSteps).toEqual([0, 10]);
+        });
+
+        it("follow the root of a chain of synchronized animatables", () => {
+            const scene = new Scene(engine);
+            const begin = (loops: number[]) => {
+                const animation = new Animation("animation", "position.x", 10, Animation.ANIMATIONTYPE_FLOAT, Animation.ANIMATIONLOOPMODE_CYCLE);
+                animation.setKeys([
+                    { frame: 0, value: 0 },
+                    { frame: 10, value: 10 },
+                ]);
+                return scene.beginDirectAnimation(new TransformNode("node", scene), [animation], 10, 0, true, 1, undefined, () => loops.push(step));
+            };
+            let step = 0;
+            const rootLoops: number[] = [];
+            const jumpedLoops: number[][] = [[], []];
+            const joinedLoops: number[][] = [[], []];
+
+            const root = begin(rootLoops);
+            for (; step < 25; step++) {
+                // The followers join on the very step the root loops
+                if (step === 10) {
+                    for (const [first, second] of [jumpedLoops, joinedLoops]) {
+                        const follower = begin(first).syncWith(root);
+                        const secondFollower = begin(second).syncWith(follower);
+                        if (first === jumpedLoops[0]) {
+                            follower.goToFrame(0);
+                            secondFollower.goToFrame(0);
+                        }
+                    }
+                }
+                scene._animate(100);
+            }
+
+            expect(rootLoops).toEqual([10, 20]);
+            // Moved to the end of the range, they loop with the root
+            expect(jumpedLoops).toEqual([
+                [10, 20],
+                [10, 20],
+            ]);
+            // Without a frame of their own yet, they have nothing to loop from
+            expect(joinedLoops).toEqual([[20], [20]]);
+        });
+
+        it("are raised exactly when the frame moves back from a frame that was set, whatever the operations", () => {
+            let seed = 1;
+            const random = (count: number) => {
+                seed = (seed * 48271) % 2147483647;
+                return seed % count;
+            };
+
+            for (let run = 0; run < 300; run++) {
+                const scene = new Scene(engine);
+                const tracks = Array.from({ length: 3 }, () => {
+                    const animation = new Animation("animation", "position.x", 10, Animation.ANIMATIONTYPE_FLOAT, Animation.ANIMATIONLOOPMODE_CYCLE);
+                    animation.setKeys([
+                        { frame: -20, value: -20 },
+                        { frame: 20, value: 20 },
+                    ]);
+                    const from = random(41) - 20;
+                    const to = random(41) - 20;
+                    const track = { loops: 0, previousFrame: null as Nullable<number>, animatable: null as unknown as Animatable };
+                    track.animatable = scene.beginDirectAnimation(new TransformNode("node", scene), [animation], from, to, true, 1 + random(3), undefined, () => track.loops++);
+                    return track;
+                });
+                const goToFrame = (track: (typeof tracks)[0]) => {
+                    const { animatable } = track;
+                    animatable.goToFrame([animatable.fromFrame, animatable.toFrame, random(41) - 20][random(3)]);
+                    track.previousFrame = animatable.masterFrame;
+                };
+
+                // A chain of followers for a part of the runs
+                for (let index = 1; index < random(4); index++) {
+                    tracks[index].animatable.syncWith(tracks[index - 1].animatable);
+                }
+                for (const track of tracks) {
+                    if (random(2)) {
+                        goToFrame(track);
+                    }
+                }
+
+                for (let step = 0; step < 30; step++) {
+                    const track = tracks[random(3)];
+                    switch (random(20)) {
+                        case 0:
+                            goToFrame(track);
+                            break;
+                        case 1:
+                            track.animatable.reset();
+                            track.previousFrame = null;
+                            break;
+                        case 2:
+                            track.animatable.speedRatio *= -1;
+                            break;
+                        case 3:
+                            track.animatable.pause();
+                            break;
+                        case 4:
+                            track.animatable.restart();
+                            break;
+                    }
+
+                    for (const track of tracks) {
+                        track.loops = 0;
+                    }
+                    scene._animate(100);
+
+                    for (const [index, track] of tracks.entries()) {
+                        const { paused, masterFrame, speedRatio } = track.animatable;
+                        const looped = !paused && track.previousFrame !== null && (speedRatio > 0 ? track.previousFrame > masterFrame : track.previousFrame < masterFrame);
+                        expect(track.loops, `run ${run}, step ${step}, track ${index}`).toBe(looped ? 1 : 0);
+                        if (!paused) {
+                            track.previousFrame = masterFrame;
+                        }
+                    }
+                }
+                scene.dispose();
             }
         });
     });
