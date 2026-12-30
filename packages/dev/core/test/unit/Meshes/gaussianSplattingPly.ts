@@ -5,6 +5,8 @@ export interface IPlyOptions {
     format?: string;
     /** Comment lines of the header */
     comments?: string[];
+    /** Positions of the vertices */
+    positions?: number[][];
     /** Type of x, y and z */
     positionType?: string;
     /** Type of the other floating point properties */
@@ -15,10 +17,12 @@ export interface IPlyOptions {
     skippedTypes?: string[];
     /** Vertex indices of the polygons to append as a face element */
     faces?: number[][];
+    /** Type of the number of corners of each face */
+    faceLengthType?: string;
     /** Adds a color and a list of texture coordinates around the vertex indices of each face, as MeshLab does */
     faceAttributes?: boolean;
-    /** Elements with a single property to append after the faces. With a count type, all values are one list. */
-    elements?: { name: string; type: string; values: number[]; countType?: string }[];
+    /** Elements with a single property to append after the faces. With a count type, all values are one list. A count replaces the real one in the header. */
+    elements?: { name: string; type: string; values: number[]; countType?: string; count?: number }[];
 }
 
 export const PlyPositions = [
@@ -49,17 +53,19 @@ export function BuildSplatPly(options: IPlyOptions = {}): ArrayBuffer {
     const {
         format = "binary_little_endian",
         comments = [],
+        positions = PlyPositions,
         positionType = "float",
         floatType = "float",
         colorType = "uchar",
         skippedTypes = [],
         faces = [],
+        faceLengthType = "uchar",
         faceAttributes = false,
         elements = [],
     } = options;
 
     const properties: { name: string; type: string; value: (splat: number) => number }[] = [
-        ...["x", "y", "z"].map((name, axis) => ({ name, type: positionType, value: (splat: number) => PlyPositions[splat][axis] })),
+        ...["x", "y", "z"].map((name, axis) => ({ name, type: positionType, value: (splat: number) => positions[splat][axis] })),
         ...skippedTypes.map((type, index) => ({ name: `skipped_${index}`, type, value: () => 101 })),
         ...["scale_0", "scale_1", "scale_2"].map((name, axis) => ({ name, type: floatType, value: (splat: number) => -axis - splat * 0.25 })),
         { name: "opacity", type: floatType, value: (splat) => splat - 0.5 },
@@ -72,29 +78,30 @@ export function BuildSplatPly(options: IPlyOptions = {}): ArrayBuffer {
             "ply",
             `format ${format} 1.0`,
             ...comments.map((comment) => `comment ${comment}`),
-            `element vertex ${PlyPositions.length}`,
+            `element vertex ${positions.length}`,
             ...properties.map((property) => `property ${property.type} ${property.name}`),
             ...(faces.length ? [`element face ${faces.length}`] : []),
             ...(faceAttributes ? ["property uchar red", "property uchar green", "property uchar blue"] : []),
-            ...(faces.length ? ["property list uchar int vertex_indices"] : []),
+            ...(faces.length ? [`property list ${faceLengthType} int vertex_indices`] : []),
             ...(faceAttributes ? ["property list uchar float texcoord"] : []),
-            ...elements.flatMap(({ name, type, values, countType }) =>
-                countType ? [`element ${name} 1`, `property list ${countType} ${type} ${name}`] : [`element ${name} ${values.length}`, `property ${type} ${name}`]
-            ),
+            ...elements.flatMap(({ name, type, values, countType, count = countType ? 1 : values.length }) => [
+                `element ${name} ${count}`,
+                `property ${countType ? `list ${countType} ` : ""}${type} ${name}`,
+            ]),
             "end_header\n",
         ].join("\n")
     );
 
     const values: [type: string, value: number][] = [];
     const add = (type: string, ...added: number[]) => added.forEach((value) => values.push([type, value]));
-    for (let splat = 0; splat < PlyPositions.length; splat++) {
+    for (let splat = 0; splat < positions.length; splat++) {
         properties.forEach((property) => add(property.type, property.value(splat)));
     }
     for (const face of faces) {
         if (faceAttributes) {
             add("uchar", 200, 100, 50);
         }
-        add("uchar", face.length);
+        add(faceLengthType, face.length);
         add("int", ...face);
         if (faceAttributes) {
             add("uchar", 2);
