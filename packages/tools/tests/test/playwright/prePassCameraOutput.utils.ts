@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
 import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 /**
  * Shared scenarios for the scene prepass when the rendering camera changes, run once per engine from the thin
@@ -24,6 +25,9 @@ type Scenario =
     | "inheritingAfterCameraTarget"
     | "inheritingCameraSwitch"
     | "sharedRenderTarget"
+    | "cameraSharedTarget"
+    | "cameraSharedTargetSecondSSAO"
+    | "cameraSharedTargetSharedPostProcess"
     | "outputAfterDetach"
     | "updateDuringTarget"
     | "firstCameraReplaced"
@@ -35,6 +39,8 @@ type Scenario =
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
 type RenderTargetState = { name: string; camera: string; prePass: boolean };
+
+type SharedTargetDraw = { camera: string; prePass: boolean; ssaoAttachments: boolean; sameTextures: boolean };
 
 type ScenarioResult = {
     center?: number[];
@@ -52,6 +58,8 @@ type ScenarioResult = {
     alternatingVelocity?: boolean[];
     targetsDuringFrames?: RenderTargetState[];
     targetsDuringCapture?: RenderTargetState[];
+    sharedTargetDraws?: SharedTargetDraw[];
+    sharedTargetAttachmentsWritten?: { depth: boolean; normal: boolean };
     outputFrame?: { boundToOutput: boolean; prePass: boolean };
     replacedOutputCorner?: number[];
     prePassAtViewportDraw?: PrePassState;
@@ -83,6 +91,7 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             const targetCamera = new B.FreeCamera("target", viewport.position.clone(), scene);
             targetCamera.setTarget(B.Vector3.Zero());
             const firstCameraReplaced = scenario === "firstCameraReplaced" || scenario === "firstCameraReplacedWithoutPrePass";
+            const cameraShared = scenario === "cameraSharedTarget" || scenario === "cameraSharedTargetSecondSSAO" || scenario === "cameraSharedTargetSharedPostProcess";
 
             const alternating = scenario === "alternatingCameras" || scenario === "alternatingCamerasImageProcessing" || scenario === "alternatingCamerasCustomRegistration";
             if (scenario === "alternatingCamerasImageProcessing") {
@@ -98,10 +107,12 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 ssaoCameras = [viewport, targetCamera];
             } else if (scenario === "firstCameraReplaced") {
                 ssaoCameras = [targetCamera];
+            } else if (scenario === "cameraSharedTargetSecondSSAO") {
+                ssaoCameras = [capture];
             }
             const prePassRenderer = scene.enablePrePassRenderer()!;
             // With several custom render targets, SSAO2 is added after they rendered (below), so that they have prepass targets before the prepass is enabled.
-            const delaySSAO = scenario === "inheritingAfterCameraTarget" || scenario === "activeCamerasTargets";
+            const delaySSAO = scenario === "inheritingAfterCameraTarget" || scenario === "activeCamerasTargets" || cameraShared;
             const createSSAO = () => new B.SSAO2RenderingPipeline("ssao", scene, 0.5, ssaoCameras);
             if (!delaySSAO) {
                 createSSAO();
@@ -183,6 +194,23 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 customTargets.push(shared);
                 scene.activeCameras = [viewport];
             }
+            let cameraSharedTarget: RenderTargetTexture | null = null;
+            if (cameraShared) {
+                // A target without a camera in the render targets of both active cameras, so each of them draws it in every frame, with its own
+                // post-processes. Only the viewport, which renders first, has SSAO2, or only the capture camera. Each draw clears the target to a
+                // color of its own, which shows which draw the target holds.
+                const target = (cameraSharedTarget = createTarget("shared", null, viewport.customRenderTargets));
+                capture.customRenderTargets.push(target);
+                scene.activeCameras = [viewport, capture];
+                target.onBeforeRenderObservable.add(() => {
+                    target.clearColor = scene.activeCamera === viewport ? new B.Color4(1, 1, 0, 1) : new B.Color4(1, 0, 1, 1);
+                });
+                if (scenario === "cameraSharedTargetSharedPostProcess") {
+                    // Both cameras start with the same post-process, which only the viewport follows with SSAO2 (created below, after it).
+                    const sharedPass = new B.PassPostProcess("sharedPass", 1, viewport);
+                    capture.attachPostProcess(sharedPass);
+                }
+            }
             if (scenario === "outputAfterDetach") {
                 // The viewport, with SSAO2, renders first to its output render target, and a scene render target without post-processes renders before it.
                 viewportOutput = new B.RenderTargetTexture("viewportOutput", 64, scene);
@@ -262,6 +290,84 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 }
                 await waitForFrames(2);
                 recording = false;
+                return result;
+            }
+
+            if (cameraSharedTarget) {
+                // Each draw of the target must have the prepass state of the camera drawing it, with the SSAO2 attachments for the camera with
+                // SSAO2, without replacing the textures of its prepass from draw to draw.
+                const target = cameraSharedTarget;
+                const prePassTarget = target._prePassRenderTarget;
+                if (!prePassTarget) {
+                    throw new Error("The shared render target has no prepass target");
+                }
+                const firstTextures = prePassTarget.textures.map((texture) => texture.getInternalTexture());
+                const draws: SharedTargetDraw[] = [];
+                target.onAfterRenderObservable.add(() => {
+                    const textures = prePassTarget.textures.map((texture) => texture.getInternalTexture());
+                    draws.push({
+                        camera: scene.activeCamera!.name,
+                        prePass: prePassTarget.enabled,
+                        ssaoAttachments:
+                            prePassTarget.enabled &&
+                            prePassRenderer.getIndex(B.Constants.PREPASS_DEPTH_TEXTURE_TYPE) !== -1 &&
+                            prePassRenderer.getIndex(B.Constants.PREPASS_NORMAL_TEXTURE_TYPE) !== -1,
+                        sameTextures: textures.length === firstTextures.length && textures.every((texture, index) => texture === firstTextures[index]),
+                    });
+                });
+                // Two frames, rendered here so that their errors fail the test. The target is then read as the capture camera, which draws it
+                // last, left it, before another frame can render it.
+                engine.stopRenderLoop();
+                let rendered = 0;
+                await new Promise<void>((resolve, reject) =>
+                    engine.runRenderLoop(() => {
+                        try {
+                            scene.render();
+                        } catch (error) {
+                            engine.stopRenderLoop();
+                            reject(error instanceof Error ? error : new Error(String(error)));
+                            return;
+                        }
+                        if (++rendered === 2) {
+                            engine.stopRenderLoop();
+                            resolve();
+                        }
+                    })
+                );
+                result.sharedTargetDraws = draws;
+                const size = target.getSize();
+                const rgba = (await target.readPixels()) as Uint8Array;
+                const center = (Math.floor(size.height / 2) * size.width + Math.floor(size.width / 2)) * 4;
+                result.center = Array.from(rgba.slice(center, center + 4));
+                result.corner = Array.from(rgba.slice(0, 4));
+                // An attachment written by the draw with SSAO2 has the box at the center, and its clear value of 0 in the corner. Only the color
+                // channels are compared, as a single channel texture can be read with an alpha of 1.
+                const isWritten = async (type: number) => {
+                    const index = prePassRenderer.getIndex(type);
+                    const texture = index === -1 ? undefined : prePassTarget.textures[index];
+                    if (!texture) {
+                        return false;
+                    }
+                    const textureSize = texture.getSize();
+                    // The attachments have float or half float values, or bytes.
+                    const data = (await texture.readPixels()) as Float32Array | Uint16Array | Uint8Array | null;
+                    if (!data) {
+                        throw new Error("The attachment could not be read");
+                    }
+                    const channels = data.length / (textureSize.width * textureSize.height);
+                    const centerTexel = (Math.floor(textureSize.height / 2) * textureSize.width + Math.floor(textureSize.width / 2)) * channels;
+                    let centerSet = false;
+                    let cornerCleared = true;
+                    for (let i = 0; i < Math.min(channels, 3); i++) {
+                        centerSet ||= data[centerTexel + i] !== 0;
+                        cornerCleared &&= data[i] === 0;
+                    }
+                    return centerSet && cornerCleared;
+                };
+                result.sharedTargetAttachmentsWritten = {
+                    depth: await isWritten(B.Constants.PREPASS_DEPTH_TEXTURE_TYPE),
+                    normal: await isWritten(B.Constants.PREPASS_NORMAL_TEXTURE_TYPE),
+                };
                 return result;
             }
 
@@ -695,6 +801,47 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
             { name: "captureOwned", camera: "capture", prePass: false },
         ];
         expect(result.targetsDuringFrames).toEqual([...frame, ...frame]);
+    });
+
+    // A render target without a camera or post-processes of its own in the render targets of two cameras is drawn by each of them, with the
+    // post-processes of that camera: only the draw of the camera with SSAO2 uses the prepass, with the SSAO2 attachments, and the other one
+    // draws into the target itself.
+    const sharedTargetFrames = (ssaoCamera: "viewport" | "capture") => {
+        const frame = ["viewport", "capture"].map((camera) => ({ camera, prePass: camera === ssaoCamera, ssaoAttachments: camera === ssaoCamera, sameTextures: true }));
+        return [...frame, ...frame];
+    };
+
+    test(`A render target in the render targets of two cameras uses the prepass only for the camera with SSAO2 on ${engineName}`, async ({ page }) => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await runScenarioAsync(page, "cameraSharedTarget");
+
+        expect(result.sharedTargetDraws).toEqual(sharedTargetFrames("viewport"));
+        // The capture camera, without post-processes, draws last, into the target, cleared to magenta.
+        expect(result.center).toEqual([255, 0, 0, 255]);
+        expect(result.corner).toEqual([255, 0, 255, 255]);
+        // The draw of the viewport, with SSAO2, wrote the depth and the normals that SSAO2 reads.
+        expect(result.sharedTargetAttachmentsWritten).toEqual({ depth: true, normal: true });
+    });
+
+    test(`A render target in the render targets of two cameras gets the SSAO2 attachments when the second camera draws it on ${engineName}`, async ({ page }) => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await runScenarioAsync(page, "cameraSharedTargetSecondSSAO");
+
+        expect(result.sharedTargetDraws).toEqual(sharedTargetFrames("capture"));
+        expect(result.sharedTargetAttachmentsWritten).toEqual({ depth: true, normal: true });
+        // The capture camera draws last, cleared to magenta, through SSAO2 into the target.
+        expect(result.corner).toEqual([255, 0, 255, 255]);
+    });
+
+    test(`A render target in the render targets of two cameras with the same first post-process is drawn by each of them on ${engineName}`, async ({ page }) => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.40.0");
+        const result = await runScenarioAsync(page, "cameraSharedTargetSharedPostProcess");
+
+        // Only the viewport, which has SSAO2 after the shared post-process, draws the target with the prepass. The capture camera's draw, cleared
+        // to magenta, is the one the shared post-process reads into the target, not the prepass output of the viewport's draw.
+        expect(result.sharedTargetDraws).toEqual(sharedTargetFrames("viewport"));
+        expect(result.center).toEqual([255, 0, 0, 255]);
+        expect(result.corner).toEqual([255, 0, 255, 255]);
     });
 
     test(`A camera-inheriting render target uses the screenshot camera prepass on ${engineName}`, async ({ page }) => {

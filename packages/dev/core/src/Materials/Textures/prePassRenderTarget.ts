@@ -51,6 +51,14 @@ export class PrePassRenderTarget extends MultiRenderTarget {
     public enabled: boolean = false;
 
     /**
+     * Whether the last update of the prepass enabled this render target. A render target texture that the render targets of several cameras
+     * list is enabled only for the draws of the cameras whose post-processes use its prepass (see PrePassRenderer._selectTargetForDraw), and
+     * `enabled` is then that of its last draw.
+     * @internal
+     */
+    public _enabledForUpdate = false;
+
+    /**
      * Render target associated with this prePassRenderTarget
      * If this is `null`, it means this prePassRenderTarget is associated with the scene
      */

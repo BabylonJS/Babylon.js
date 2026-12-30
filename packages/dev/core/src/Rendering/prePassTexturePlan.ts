@@ -430,6 +430,24 @@ export function IsListedBy(plan: IPrePassTexturePlan, target: PrePassRenderTarge
  * @param plan the plan
  * @param target the prepass target of a render target texture
  * @param renderId the render of the scene
+ * @returns true if the render targets of two cameras or more list the texture for that render: each of them draws it
+ * @internal
+ */
+export function IsListedByCameras(plan: IPrePassTexturePlan, target: PrePassRenderTarget, renderId: number): boolean {
+    let count = 0;
+    for (let index = target._planIndex; index !== -1; index = plan.next[index]) {
+        // (one entry per camera listing it)
+        if (plan.cameras[index] && plan.last[index] !== Infinity && plan.listedLast[index] >= renderId && ++count === 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @param plan the plan
+ * @param target the prepass target of a render target texture
+ * @param renderId the render of the scene
  * @param camera the camera whose customRenderTargets list was scanned
  * @param cameraListScanId the active camera-list scan token
  * @returns true if that exact camera has a listed lifetime stamped by the active scan for that render
