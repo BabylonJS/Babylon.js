@@ -202,6 +202,8 @@ export class MixMaterial extends PushMaterial {
         const engine = scene.getEngine();
 
         // Textures
+        defines.DIFFUSE = false;
+        defines.MIXMAP2 = false;
         if (scene.texturesEnabled) {
             if (!this._mixTexture1 || !this._mixTexture1.isReady()) {
                 return false;

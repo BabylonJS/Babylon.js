@@ -211,6 +211,9 @@ export class FurMaterial extends PushMaterial {
 
         // Textures
         if (defines._areTexturesDirty) {
+            defines._needUVs = false;
+            defines.DIFFUSE = false;
+            defines.HEIGHTMAP = false;
             if (scene.texturesEnabled) {
                 if (this.diffuseTexture && MaterialFlags.DiffuseTextureEnabled) {
                     if (!this.diffuseTexture.isReady()) {

@@ -17,12 +17,12 @@ uniform vDiffuseInfos: vec2f;
 #endif
 
 // Fire
+#ifdef DIFFUSE
 var distortionSamplerSampler: sampler;
 var distortionSampler: texture_2d<f32>;
 var opacitySamplerSampler: sampler;
 var opacitySampler: texture_2d<f32>;
 
-#ifdef DIFFUSE
 varying vDistortionCoords1: vec2f;
 varying vDistortionCoords2: vec2f;
 varying vDistortionCoords3: vec2f;

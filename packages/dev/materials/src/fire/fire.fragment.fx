@@ -18,10 +18,10 @@ uniform vec2 vDiffuseInfos;
 #endif
 
 // Fire
+#ifdef DIFFUSE
 uniform sampler2D distortionSampler;
 uniform sampler2D opacitySampler;
 
-#ifdef DIFFUSE
 varying vec2 vDistortionCoords1;
 varying vec2 vDistortionCoords2;
 varying vec2 vDistortionCoords3;

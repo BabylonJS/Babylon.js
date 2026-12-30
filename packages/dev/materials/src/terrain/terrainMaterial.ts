@@ -177,6 +177,8 @@ export class TerrainMaterial extends PushMaterial {
         const engine = scene.getEngine();
 
         // Textures
+        defines.DIFFUSE = false;
+        defines.BUMP = false;
         if (scene.texturesEnabled) {
             if (!this.mixTexture || !this.mixTexture.isReady()) {
                 return false;

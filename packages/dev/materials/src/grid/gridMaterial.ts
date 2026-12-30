@@ -296,6 +296,7 @@ export class GridMaterial extends PushMaterial {
         // Textures
         if (defines._areTexturesDirty) {
             defines._needUVs = false;
+            defines.OPACITY = false;
             if (scene.texturesEnabled) {
                 if (this._opacityTexture && MaterialFlags.OpacityTextureEnabled) {
                     if (!this._opacityTexture.isReady()) {
