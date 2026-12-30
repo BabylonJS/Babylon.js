@@ -34,6 +34,7 @@ import { MorphTarget } from "core/Morph/morphTarget";
 import { MorphTargetManager } from "core/Morph/morphTargetManager";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
+import { type PrePassRenderer } from "core/Rendering/prePassRenderer";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
@@ -671,6 +672,30 @@ describe("GeometryBufferRenderer mesh-blending tags", () => {
             expect(createRenderTargetsSpy).toHaveBeenCalledTimes(2);
             expect(renderer.enableMeshBlendingTag).toBe(false);
             expect(renderer.getTextureIndex(GeometryBufferRenderer.MESH_BLEND_TAG_TEXTURE_TYPE)).toBe(-1);
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
+describe("GeometryBufferRenderer linked to a disabled prepass", () => {
+    it.each([0, 1, 2, 3])("clears the intermediate flag of the meshes it does not render (list %i)", (list) => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            renderer._linkPrePassRenderer({ enabled: false } as PrePassRenderer);
+            const box = CreateBox("box", {}, scene);
+            box._internalAbstractMeshDataInfo._isActiveIntermediate = true;
+            const lists = Array.from({ length: 4 }, () => new SmartArray<SubMesh>(1));
+            lists[list].push(box.subMeshes[0]);
+
+            renderer.getGBuffer().customRenderFunction!(lists[0], lists[1], lists[2], lists[3]);
+
+            expect(box._internalAbstractMeshDataInfo._isActiveIntermediate).toBe(false);
         } finally {
             renderer.dispose();
             scene.dispose();
