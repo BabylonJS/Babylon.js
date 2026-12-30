@@ -365,26 +365,57 @@ describe("GeometryBufferRenderer color bytes per sample", () => {
         }
     });
 
-    it.each<{ output: "enableObjectId" | "enableMeshBlendingTag"; setup: Array<(scene: Scene) => void> }>([
-        { output: "enableObjectId", setup: [(scene) => scene.enableGeometryBufferRenderer(), enablePositionAndVelocity] },
-        { output: "enableMeshBlendingTag", setup: [enableForIblShadows, (scene) => enableForSsr(scene, true)] },
-    ])("stays unchanged when $output does not fit", ({ output, setup }) => {
-        const { engine, scene, createTarget } = createScene(32);
-        // The tags need WebGPU or WebGL2
-        vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
-        try {
-            setup.forEach((step) => step(scene));
-            const renderer = scene.geometryBufferRenderer!;
-            const target = renderer.getGBuffer();
-            const requests = createTarget.mock.calls.length;
-            expect(() => (renderer[output] = true)).toThrow(/bytes per sample/);
-            expect(renderer[output]).toBe(false);
-            expect(renderer.getGBuffer()).toBe(target);
-            expect(createTarget).toHaveBeenCalledTimes(requests);
-        } finally {
-            scene.dispose();
-            engine.dispose();
-        }
+    const outputs = {
+        enableDepth: GeometryBufferRenderer.DEPTH_TEXTURE_TYPE,
+        enableNormal: GeometryBufferRenderer.NORMAL_TEXTURE_TYPE,
+        enablePosition: GeometryBufferRenderer.POSITION_TEXTURE_TYPE,
+        enableVelocity: GeometryBufferRenderer.VELOCITY_TEXTURE_TYPE,
+        enableVelocityLinear: GeometryBufferRenderer.VELOCITY_LINEAR_TEXTURE_TYPE,
+        enableReflectivity: GeometryBufferRenderer.REFLECTIVITY_TEXTURE_TYPE,
+        enableScreenspaceDepth: GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE,
+        enableIrradiance: GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE,
+        enableObjectId: GeometryBufferRenderer.OBJECT_ID_TEXTURE_TYPE,
+        enableMeshBlendingTag: GeometryBufferRenderer.MESH_BLEND_TAG_TEXTURE_TYPE,
+    };
+    type Output = keyof typeof outputs;
+
+    describe.each([
+        { name: "bytes per sample", limit: 32, maxDrawBuffers: 8 },
+        { name: "color attachments", limit: undefined, maxDrawBuffers: 4 },
+    ])("at the limit of $name", ({ name, limit, maxDrawBuffers }) => {
+        it.each(Object.keys(outputs) as Output[])("stays unchanged when %s does not fit", (output) => {
+            const { engine, scene, createTarget } = createScene(limit);
+            engine.getCaps().maxDrawBuffers = maxDrawBuffers;
+            // The tags need WebGPU or WebGL2
+            vi.spyOn(engine, "isWebGPU", "get").mockReturnValue(true);
+            try {
+                const renderer = scene.enableGeometryBufferRenderer()!;
+                renderer.enableDepth = false;
+                renderer.enableNormal = false;
+                // Four textures of 8 bytes
+                const others = (["enableNormal", "enablePosition", "enableVelocity", "enableReflectivity", "enableIrradiance"] as Output[]).filter((o) => o !== output).slice(0, 4);
+                others.forEach((other) => (renderer[other] = true));
+
+                const state = () => (Object.keys(outputs) as Output[]).map((o) => [o, renderer[o], renderer.getTextureIndex(outputs[o])]);
+                const before = state();
+                const target = renderer.getGBuffer();
+                const requests = createTarget.mock.calls.length;
+                expect(() => (renderer[output] = true)).toThrow(name);
+                expect(state()).toEqual(before);
+                expect(renderer.getGBuffer()).toBe(target);
+                expect(target.renderTarget).not.toBeNull();
+                expect(createTarget).toHaveBeenCalledTimes(requests);
+
+                // It fits in the place of another one
+                renderer[others[3]] = false;
+                renderer[output] = true;
+                expect(renderer.getGBuffer().renderTarget).not.toBeNull();
+                expect(createTarget.mock.lastCall![1].textureCount).toBe(4);
+            } finally {
+                scene.dispose();
+                engine.dispose();
+            }
+        });
     });
 
     it("keeps the formats requested later for the textures it does not have, without changing the caller's object", () => {

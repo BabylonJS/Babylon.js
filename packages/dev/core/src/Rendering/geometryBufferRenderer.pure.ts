@@ -51,18 +51,6 @@ import {
 
 const TempDimensions = { width: 0, height: 0 };
 
-// The shaders write these two outputs in these formats only
-const ObjectIdTypeAndFormat = {
-    textureType: Constants.TEXTURETYPE_UNSIGNED_BYTE,
-    textureFormat: Constants.TEXTUREFORMAT_RGBA,
-    samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
-};
-const MeshBlendTagTypeAndFormat = {
-    textureType: Constants.TEXTURETYPE_UNSIGNED_BYTE,
-    textureFormat: Constants.TEXTUREFORMAT_RED_INTEGER,
-    samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
-};
-
 /** @internal */
 interface ISavedTransformationMatrix {
     world: Matrix;
@@ -519,12 +507,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not object's depths are enabled for the G buffer.
      */
     public set enableDepth(enable: boolean) {
-        this._enableDepth = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableDepth", "_depthIndex", enable);
     }
 
     /**
@@ -538,12 +521,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not object's normals are enabled for the G buffer.
      */
     public set enableNormal(enable: boolean) {
-        this._enableNormal = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableNormal", "_normalIndex", enable);
     }
 
     /**
@@ -557,13 +535,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not objects positions are enabled for the G buffer.
      */
     public set enablePosition(enable: boolean) {
-        this._enablePosition = enable;
-
-        // PrePass handles index and texture links
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enablePosition", "_positionIndex", enable);
     }
 
     /**
@@ -577,15 +549,10 @@ export class GeometryBufferRenderer {
      * Sets whether or not objects velocities are enabled for the G buffer.
      */
     public set enableVelocity(enable: boolean) {
-        this._enableVelocity = enable;
+        this._setOutput("_enableVelocity", "_velocityIndex", enable);
 
         if (!enable) {
             this._previousTransformationMatrices = {};
-        }
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
         }
     }
 
@@ -600,12 +567,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not object's linear velocities are enabled for the G buffer.
      */
     public set enableVelocityLinear(enable: boolean) {
-        this._enableVelocityLinear = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableVelocityLinear", "_velocityLinearIndex", enable);
     }
 
     /**
@@ -623,12 +585,7 @@ export class GeometryBufferRenderer {
      * pbr.useMetallnessFromMetallicTextureBlue = true;
      */
     public set enableReflectivity(enable: boolean) {
-        this._enableReflectivity = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableReflectivity", "_reflectivityIndex", enable);
     }
 
     /**
@@ -639,12 +596,7 @@ export class GeometryBufferRenderer {
     }
 
     public set enableScreenspaceDepth(enable: boolean) {
-        this._enableScreenspaceDepth = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableScreenspaceDepth", "_screenspaceDepthIndex", enable);
     }
 
     /**
@@ -658,12 +610,7 @@ export class GeometryBufferRenderer {
      * Sets whether or not objects irradiance are enabled for the G buffer.
      */
     public set enableIrradiance(enable: boolean) {
-        this._enableIrradiance = enable;
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
-        }
+        this._setOutput("_enableIrradiance", "_irradianceIndex", enable);
     }
 
     /**
@@ -689,19 +636,9 @@ export class GeometryBufferRenderer {
             throw new Error("GeometryBufferRenderer: object ID textures currently require samples to be 1");
         }
 
-        if (enable && !this._enableObjectId && !this._linkedWithPrePass) {
-            // throws before anything changes if the engine cannot render one more texture
-            this._getColorTextureSettings([...this._assignRenderTargetIndices()[2], ObjectIdTypeAndFormat]);
-        }
-
-        this._enableObjectId = enable;
+        this._setOutput("_enableObjectId", "_objectIdIndex", enable);
         if (!enable) {
             this._objectIdIndex = -1;
-        }
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
         }
     }
 
@@ -742,18 +679,11 @@ export class GeometryBufferRenderer {
             if (this.samples !== 1) {
                 throw new Error("GeometryBufferRenderer: mesh-blending tag textures require samples to be 1");
             }
-            // throws before anything changes if the engine cannot render one more texture
-            this._getColorTextureSettings([...this._assignRenderTargetIndices()[2], MeshBlendTagTypeAndFormat]);
         }
 
-        this._enableMeshBlendTag = enable;
+        this._setOutput("_enableMeshBlendTag", "_meshBlendTagIndex", enable);
         if (!enable) {
             this._meshBlendTagIndex = -1;
-        }
-
-        if (!this._linkedWithPrePass) {
-            this.dispose();
-            this._createRenderTargets();
         }
     }
 
@@ -1574,14 +1504,22 @@ export class GeometryBufferRenderer {
             this._objectIdIndex = count;
             count++;
             textureNames.push("gBuffer_ObjectId");
-            textureTypesAndFormats.push(ObjectIdTypeAndFormat);
+            textureTypesAndFormats.push({
+                textureType: Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                textureFormat: Constants.TEXTUREFORMAT_RGBA,
+                samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            });
         }
 
         if (this._enableMeshBlendTag) {
             this._meshBlendTagIndex = count;
             count++;
             textureNames.push("gBuffer_MeshBlendTag");
-            textureTypesAndFormats.push(MeshBlendTagTypeAndFormat);
+            textureTypesAndFormats.push({
+                textureType: Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                textureFormat: Constants.TEXTUREFORMAT_RED_INTEGER,
+                samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            });
         }
 
         this._colorAttachmentCount = count;
@@ -1645,6 +1583,55 @@ export class GeometryBufferRenderer {
         }
 
         return [textureTypes, textureFormats, samplingModes];
+    }
+
+    private _setOutput(
+        enabledKey:
+            | "_enableDepth"
+            | "_enableNormal"
+            | "_enablePosition"
+            | "_enableVelocity"
+            | "_enableVelocityLinear"
+            | "_enableReflectivity"
+            | "_enableScreenspaceDepth"
+            | "_enableIrradiance"
+            | "_enableObjectId"
+            | "_enableMeshBlendTag",
+        indexKey:
+            | "_depthIndex"
+            | "_normalIndex"
+            | "_positionIndex"
+            | "_velocityIndex"
+            | "_velocityLinearIndex"
+            | "_reflectivityIndex"
+            | "_screenspaceDepthIndex"
+            | "_irradianceIndex"
+            | "_objectIdIndex"
+            | "_meshBlendTagIndex",
+        enable: boolean
+    ): void {
+        const wasEnabled = this[enabledKey];
+        const index = this[indexKey];
+
+        this[enabledKey] = enable;
+
+        // PrePass handles index and texture links
+        if (this._linkedWithPrePass) {
+            return;
+        }
+
+        try {
+            this._getColorTextureSettings(this._assignRenderTargetIndices()[2]);
+        } catch (e) {
+            // The engine cannot render one more texture: keep the current ones
+            this[enabledKey] = wasEnabled;
+            this._assignRenderTargetIndices();
+            this[indexKey] = index;
+            throw e;
+        }
+
+        this.dispose();
+        this._createRenderTargets();
     }
 
     protected _createRenderTargets(): void {

@@ -202,8 +202,23 @@ export function testGeometryBufferAttachmentBytes(engineName: "webgl2" | "webgpu
                             },
                         },
                     ];
-                    // These need more than 32 bytes even with the smallest formats
-                    if (maxBytes !== 32) {
+                    // The others need more than 32 bytes even with the smallest formats
+                    if (maxBytes === 32) {
+                        cases.push({
+                            name: "IBL shadows, then an output that does not fit",
+                            control: "shadows",
+                            setup: async (p) => {
+                                p.createIblShadows();
+                                await scene.whenReadyAsync();
+                                try {
+                                    scene.geometryBufferRenderer.enableReflectivity = true;
+                                    errors.push("The reflectivity fits");
+                                } catch {
+                                    // expected, and the shadows stay
+                                }
+                            },
+                        });
+                    } else {
                         cases.push(
                             {
                                 name: "SSR with position and velocity",
@@ -215,15 +230,12 @@ export function testGeometryBufferAttachmentBytes(engineName: "webgl2" | "webgpu
                                 },
                             },
                             {
-                                // a new SSR: the first one was built before the normals were in world space
-                                name: "SSR, IBL shadows, then a new SSR",
+                                name: "SSR, then IBL shadows",
                                 control: "reflectionsWithIblShadows",
                                 setup: async (p) => {
                                     p.createSsr();
                                     await scene.whenReadyAsync();
                                     p.createIblShadows();
-                                    await scene.whenReadyAsync();
-                                    p.createSsr();
                                 },
                             },
                             {
