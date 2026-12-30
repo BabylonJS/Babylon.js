@@ -1,6 +1,13 @@
 import { GaussianSplattingWorkBuffer } from "loaders/SPLAT/gaussianSplattingWorkBuffer";
 import * as Shaders from "loaders/SPLAT/gaussianSplattingWorkBufferShaders";
-import { describe, expect, it, vi } from "vitest";
+import { NullEngine } from "core/Engines/nullEngine";
+import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
+import { Mesh } from "core/Meshes/mesh";
+import { Scene } from "core/scene";
+import { type Nullable } from "core/types";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const Proto = GaussianSplattingWorkBuffer.prototype as any;
 
@@ -45,6 +52,7 @@ const makeDecodeHost = (overrides: Record<string, unknown> = {}): any => ({
     _material: makeMaterial(),
     _quad: {},
     _mrt: { renderList: [], render: vi.fn() },
+    _renderCorePass: Proto._renderCorePass,
     _scene: { onBeforeRenderObservable: { addOnce: vi.fn() }, getEngine: () => ({ enableScissor: vi.fn(), disableScissor: vi.fn() }) },
     ...overrides,
 });
@@ -123,6 +131,56 @@ describe("GaussianSplattingWorkBuffer range decode", () => {
 
             expect(host._material.setInt).toHaveBeenCalledWith("uOffset", 25);
             expect(enableScissor).toHaveBeenCalledWith(0, 2, 10, 4);
+        });
+    });
+
+    describe("core textures", () => {
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        it.each([
+            [40, ["centers covA covB colors"]],
+            [32, ["centers covA covB", "colors only"]],
+        ])("writes them in passes that fit in %i bytes per sample", (maxBytes, expectedPasses) => {
+            const engine = new NullEngine() as any;
+            const scene = new Scene(engine);
+            const names = ["centers", "covA", "covB", "colors"];
+            engine._caps.drawBuffersExtension = true;
+            engine._caps.textureHalfFloatRender = true;
+            engine._isWebGPU = true;
+            engine.currentLimits = { maxColorAttachmentBytesPerSample: maxBytes };
+            engine.createMultipleRenderTarget = (size: any, options: any) => {
+                const wrapper = new RenderTargetWrapper(true, false, size, engine);
+                wrapper.setTextures(options.targetTypes[0] === -1 ? [] : names.map(() => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)));
+                return wrapper;
+            };
+            let attachments: Nullable<number[]> = null;
+            engine.buildTextureLayout = (status: boolean[]) => status.map((enabled, index) => (enabled ? index + 1 : 0));
+            engine.bindAttachments = (layout: number[]) => (attachments = layout);
+
+            const target = new MultiRenderTarget("target", 8, 4, scene, { generateDepthBuffer: false });
+            target.onClearObservable.add(() => {});
+            const internalTextures = target.textures.map((texture) => texture.getInternalTexture());
+            const material = makeMaterial();
+            const passes: string[] = [];
+            vi.spyOn(MultiRenderTarget.prototype, "render").mockImplementation(function (this: MultiRenderTarget) {
+                attachments = null;
+                this.onBeforeRenderObservable.notifyObservers(0);
+                const written = this.textures.slice(0, attachments?.length).map((texture) => names[internalTextures.indexOf(texture.getInternalTexture())]);
+                const colorsOnly = material.setInt.mock.lastCall?.[0] === "uColorsOnly" && material.setInt.mock.lastCall[1] === 1;
+                expect(this.onClearObservable.hasObservers() || this.skipInitialClear).toBe(true);
+                passes.push(written.join(" ") + (colorsOnly ? " only" : ""));
+            });
+
+            Proto._renderCorePass.call({ _scene: scene, _quad: new Mesh("quad", scene) }, target, material);
+
+            expect(passes).toEqual(expectedPasses);
+            // The next pass writes the centers again, to textures that are still there
+            expect(material.setInt.mock.lastCall?.[1] ?? 0).toBe(0);
+            expect(target.textures.map((texture) => texture.getInternalTexture())).toEqual(internalTextures);
+            expect(internalTextures[3]!._references).toBe(1);
+            engine.dispose();
         });
     });
 

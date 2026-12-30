@@ -189,6 +189,8 @@ uniform uSourceOffset : i32;
 uniform uCount : i32;
 uniform uDestWidth : i32;
 uniform uSrcWidth : i32;
+// 1 in the pass that only writes the colors, to its single attachment
+uniform uColorsOnly : i32;
 
 @fragment
 fn main(input : FragmentInputs) -> FragmentOutputs {
@@ -200,11 +202,39 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     let k : i32 = global - uniforms.uOffset + uniforms.uSourceOffset;
     let src : vec2<i32> = vec2<i32>(k - (k / uniforms.uSrcWidth) * uniforms.uSrcWidth, k / uniforms.uSrcWidth);
 
+    let c0 : vec4<f32> = textureLoad(sogSh0Tex, src, 0);
+    let SH_C0 : f32 = 0.28209479177387814;
+    var colRgb : vec3<f32>;
+    var colA : f32;
+    if (uniforms.uVersion >= 2) {
+        var c3 : vec3<f32>;
+        c3.x = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.x * 255.0 + 0.5), 0), 0).r;
+        c3.y = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.y * 255.0 + 0.5), 0), 0).r;
+        c3.z = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.z * 255.0 + 0.5), 0), 0).r;
+        colRgb = vec3<f32>(0.5) + c3 * SH_C0;
+        if (uniforms.uVersion >= 3) {
+            // v3 opacity is (a / 204)^2 and can reach 1.5625: kept unclamped (half-float color target), the final blend alpha is clamped when drawing
+            let a3 : f32 = c0.w * 255.0 / 204.0;
+            colA = a3 * a3;
+        } else {
+            colA = c0.w;
+        }
+    } else {
+        let cLerp : vec4<f32> = mix(uniforms.sogSh0Min, uniforms.sogSh0Max, c0);
+        colRgb = vec3<f32>(0.5) + cLerp.xyz * SH_C0;
+        colA = 1.0 / (1.0 + exp(-cLerp.w));
+    }
+
+    let color : vec4<f32> = vec4<f32>(clamp(colRgb, vec3<f32>(0.0), vec3<f32>(1.0)), colA);
+    if (uniforms.uColorsOnly == 1) {
+        fragmentOutputs.fragData0 = color;
+        return fragmentOutputs;
+    }
+
     let mL : vec3<f32> = textureLoad(sogMeansLTex, src, 0).xyz;
     let mU : vec3<f32> = textureLoad(sogMeansUTex, src, 0).xyz;
     let sRaw : vec3<f32> = textureLoad(sogScalesTex, src, 0).xyz;
     let qRaw : vec4<f32> = textureLoad(sogQuatsTex, src, 0);
-    let c0 : vec4<f32> = textureLoad(sogSh0Tex, src, 0);
 
     let q16 : vec3<f32> = (mU * 256.0 + mL) * (255.0 / 65535.0);
     let nPos : vec3<f32> = mix(uniforms.sogMeansMin, uniforms.sogMeansMax, q16);
@@ -262,32 +292,10 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     );
     let Sigma : mat3x3<f32> = R * S2 * transpose(R);
 
-    let SH_C0 : f32 = 0.28209479177387814;
-    var colRgb : vec3<f32>;
-    var colA : f32;
-    if (uniforms.uVersion >= 2) {
-        var c3 : vec3<f32>;
-        c3.x = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.x * 255.0 + 0.5), 0), 0).r;
-        c3.y = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.y * 255.0 + 0.5), 0), 0).r;
-        c3.z = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.z * 255.0 + 0.5), 0), 0).r;
-        colRgb = vec3<f32>(0.5) + c3 * SH_C0;
-        if (uniforms.uVersion >= 3) {
-            // v3 opacity is (a / 204)^2 and can reach 1.5625: kept unclamped (half-float color target), the final blend alpha is clamped when drawing
-            let a3 : f32 = c0.w * 255.0 / 204.0;
-            colA = a3 * a3;
-        } else {
-            colA = c0.w;
-        }
-    } else {
-        let cLerp : vec4<f32> = mix(uniforms.sogSh0Min, uniforms.sogSh0Max, c0);
-        colRgb = vec3<f32>(0.5) + cLerp.xyz * SH_C0;
-        colA = 1.0 / (1.0 + exp(-cLerp.w));
-    }
-
     fragmentOutputs.fragData0 = vec4<f32>(center, 1.0);
     fragmentOutputs.fragData1 = vec4<f32>(Sigma[0][0], Sigma[0][1], Sigma[0][2], Sigma[1][1]);
     fragmentOutputs.fragData2 = vec4<f32>(Sigma[1][2], Sigma[2][2], 0.0, 0.0);
-    fragmentOutputs.fragData3 = vec4<f32>(clamp(colRgb, vec3<f32>(0.0), vec3<f32>(1.0)), colA);
+    fragmentOutputs.fragData3 = color;
 }
 `;
 
@@ -856,6 +864,8 @@ uniform uUseMap : i32;
 // Region-scoped relayout (hosted compound atlas), both default 0 (standalone square path unchanged).
 uniform uSrcBaseOffset : i32;
 uniform uDstBaseRow : i32;
+// 1 in the pass that only writes the colors, to its single attachment
+uniform uColorsOnly : i32;
 
 @fragment
 fn main(input : FragmentInputs) -> FragmentOutputs {
@@ -871,9 +881,15 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
         srcIdx = (p.y - uniforms.uDstBaseRow) * uniforms.uDstWidth + p.x;
     }
     let s : vec2<i32> = vec2<i32>(srcIdx - (srcIdx / uniforms.uSrcWidth) * uniforms.uSrcWidth, srcIdx / uniforms.uSrcWidth);
+    let color : vec4<f32> = textureLoad(uSrc3, s, 0);
+    if (uniforms.uColorsOnly == 1) {
+        fragmentOutputs.fragData0 = color;
+        return fragmentOutputs;
+    }
+
     fragmentOutputs.fragData0 = textureLoad(uSrc0, s, 0);
     fragmentOutputs.fragData1 = textureLoad(uSrc1, s, 0);
     fragmentOutputs.fragData2 = textureLoad(uSrc2, s, 0);
-    fragmentOutputs.fragData3 = textureLoad(uSrc3, s, 0);
+    fragmentOutputs.fragData3 = color;
 }
 `;
