@@ -1,5 +1,6 @@
 import {
     type Observer,
+    type Node,
     type Nullable,
     type Scene,
     type SubMesh,
@@ -76,6 +77,10 @@ interface IHighlightLayerMesh {
      * The mesh render callback use to come to the default behavior
      */
     observerDefault: Nullable<Observer<Mesh>>;
+    /**
+     * The mesh dispose callback used to remove the mesh from the layer
+     */
+    observerDispose: Nullable<Observer<Node>>;
     /**
      * If it exists, the emissive color of the material will be used to generate the glow.
      * Else it falls back to the current color.
@@ -515,12 +520,11 @@ export class ThinHighlightLayer extends ThinEffectLayer {
                         this._defaultStencilReference(mesh);
                     }
                 }),
+                observerDispose: mesh.onDisposeObservable.add(() => {
+                    this._disposeMesh(mesh);
+                }),
                 glowEmissiveOnly: glowEmissiveOnly,
             };
-
-            mesh.onDisposeObservable.add(() => {
-                this._disposeMesh(mesh);
-            });
         }
 
         this._shouldRender = true;
@@ -543,6 +547,10 @@ export class ThinHighlightLayer extends ThinEffectLayer {
 
             if (meshHighlight.observerDefault) {
                 mesh.onAfterRenderObservable.remove(meshHighlight.observerDefault);
+            }
+
+            if (meshHighlight.observerDispose) {
+                mesh.onDisposeObservable.remove(meshHighlight.observerDispose);
             }
             delete this._meshes[mesh.uniqueId];
         }
@@ -597,6 +605,10 @@ export class ThinHighlightLayer extends ThinEffectLayer {
 
                     if (meshHighlight.observerDefault) {
                         meshHighlight.mesh.onAfterRenderObservable.remove(meshHighlight.observerDefault);
+                    }
+
+                    if (meshHighlight.observerDispose) {
+                        meshHighlight.mesh.onDisposeObservable.remove(meshHighlight.observerDispose);
                     }
                 }
             }

@@ -12,6 +12,8 @@ import { ThinEffectLayer, type IThinEffectLayerOptions } from "./thinEffectLayer
 import { Constants } from "../Engines/constants";
 import { Color4 } from "../Maths/math.color.pure";
 import { type PBRMaterial } from "../Materials/PBR/pbrMaterial";
+import { type Observer } from "../Misc/observable";
+import { type Node } from "../node";
 
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { ThinBlurPostProcess } from "core/PostProcesses/thinBlurPostProcess";
@@ -114,6 +116,7 @@ export class ThinGlowLayer extends ThinEffectLayer {
     /** @internal */
     public _excludedMeshes: number[] = [];
     private _meshesUsingTheirOwnMaterials: number[] = [];
+    private _ownMaterialDisposeObservers = new Map<number, Observer<Node>>();
 
     /**
      * Callback used to let the user override the color selection on a per mesh basis
@@ -573,9 +576,14 @@ export class ThinGlowLayer extends ThinEffectLayer {
 
         this._meshesUsingTheirOwnMaterials.push(mesh.uniqueId);
 
-        mesh.onDisposeObservable.add(() => {
-            this._disposeMesh(mesh as Mesh);
-        });
+        if (!this._ownMaterialDisposeObservers.has(mesh.uniqueId)) {
+            this._ownMaterialDisposeObservers.set(
+                mesh.uniqueId,
+                mesh.onDisposeObservable.add(() => {
+                    this._disposeMesh(mesh as Mesh);
+                })
+            );
+        }
     }
 
     /**
@@ -589,6 +597,9 @@ export class ThinGlowLayer extends ThinEffectLayer {
             this._meshesUsingTheirOwnMaterials.splice(index, 1);
             index = this._meshesUsingTheirOwnMaterials.indexOf(mesh.uniqueId);
         }
+        // Deferred, because this runs while the mesh notifies its dispose observers
+        this._ownMaterialDisposeObservers.get(mesh.uniqueId)?.remove(true);
+        this._ownMaterialDisposeObservers.delete(mesh.uniqueId);
         mesh.resetDrawCache(renderPassId);
     }
 
@@ -596,5 +607,18 @@ export class ThinGlowLayer extends ThinEffectLayer {
     public _disposeMesh(mesh: Mesh): void {
         this.removeIncludedOnlyMesh(mesh);
         this.removeExcludedMesh(mesh);
+        if (this._ownMaterialDisposeObservers.has(mesh.uniqueId)) {
+            this.unReferenceMeshFromUsingItsOwnMaterial(mesh, this._renderPassId);
+        }
+    }
+
+    /**
+     * Dispose the glow layer and free resources.
+     */
+    public override dispose(): void {
+        this._ownMaterialDisposeObservers.forEach((observer) => observer.remove());
+        this._ownMaterialDisposeObservers.clear();
+
+        super.dispose();
     }
 }
