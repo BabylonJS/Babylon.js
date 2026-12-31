@@ -156,7 +156,11 @@ export class ArcRotateCameraPointersInput extends OrbitCameraPointersInput {
     public override onTouch(point: Nullable<PointerTouch>, offsetX: number, offsetY: number): void {
         // In pointer-lock mode, mouse movement rotates the camera even without a button held.
         // This matches legacy behavior where pointer-lock mouse deltas always drove rotation.
-        const entry = this._activeEntry ?? (this.camera.getEngine().isPointerLock ? this.camera.movement.input.resolveInteraction("pointer", this._pointerLockConditions) : null);
+        let entry = this._activeEntry ?? (this.camera.getEngine().isPointerLock ? this.camera.movement.input.resolveInteraction("pointer", this._pointerLockConditions) : null);
+        if (entry?.interaction === "pan" && entry.sensitivity === undefined && this.panningSensibility === 0) {
+            // Panning is disabled, so the drag rotates instead (matches legacy ArcRotateCameraPointersInput behavior)
+            entry = this.camera.movement.input.getEntry("pointer", "rotate") ?? null;
+        }
         if (entry) {
             // Per-pixel scale. The inputMap entry's `sensitivity` takes precedence so consumers can
             // tune feel declaratively (and so we can phase out the legacy sensibility properties).

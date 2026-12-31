@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";
+import { type ArcRotateCameraPointersInput } from "core/Cameras/Inputs/arcRotateCameraPointersInput";
+import { type IPointerEvent } from "core/Events/deviceInputEvents";
 import { KeyboardEventTypes } from "core/Events/keyboardEvents";
 import { Vector3 } from "core/Maths/math.vector";
 import { NullEngine } from "core/Engines/nullEngine";
@@ -209,6 +211,47 @@ describe("ArcRotateCameraMovement", () => {
             camera._panningMouseButton = 1;
             expect(camera.movement.input.resolveInteraction("pointer", { button: 1 })?.interaction).toBe("pan");
             expect(camera.movement.input.resolveInteraction("pointer", { button: 2 })?.interaction).not.toBe("pan");
+        });
+    });
+
+    describe("panningSensibility = 0", () => {
+        const drag = (button: number, ctrlKey = false) => {
+            const pointers = camera.inputs.attached.pointers as ArcRotateCameraPointersInput;
+            pointers.onButtonDown({ button, ctrlKey } as IPointerEvent);
+            pointers.onTouch(null, 10, 5);
+            pointers.onButtonUp({ button, ctrlKey } as IPointerEvent);
+        };
+
+        beforeEach(() => {
+            camera.attachControl();
+            camera.panningSensibility = 0;
+        });
+
+        it("rotates with the panning button and with ctrl like with the left button", () => {
+            camera.movement.input.getEntry("pointer", "rotate")!.sensitivityX = 1 / 500;
+
+            drag(0);
+            const left = camera.movement.rotationAccumulatedPixels.clone();
+            camera.movement.rotationAccumulatedPixels.setAll(0);
+            drag(2);
+            expect(left.x).not.toBe(0);
+            expect(camera.movement.rotationAccumulatedPixels).toEqual(left);
+
+            camera.movement.rotationAccumulatedPixels.setAll(0);
+            drag(0, true);
+            expect(camera.movement.rotationAccumulatedPixels).toEqual(left);
+        });
+
+        it("still pans once panning is enabled on the camera or on the pan entry", () => {
+            camera.panningSensibility = 50;
+            drag(2);
+            expect(camera.movement.panAccumulatedPixels.x).toBeCloseTo(-10 / 50);
+
+            camera.panningSensibility = 0;
+            camera.movement.input.getEntry("pointer", "pan", { button: 2 })!.sensitivity = 1 / 20;
+            drag(2);
+            expect(camera.movement.panAccumulatedPixels.x).toBeCloseTo(-10 / 50 - 10 / 20);
+            expect(camera.movement.rotationAccumulatedPixels.x).toBe(0);
         });
     });
 
