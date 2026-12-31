@@ -133,6 +133,17 @@ describe("SPLAT loader PLY header", () => {
         expect(mesh.safeOrbitCameraLimits).toEqual({ radiusMin: 0.75, elevationMinMax: [-0.5, 1.25] });
     });
 
+    it("ignores a camera elevation that has only one value", async () => {
+        const mesh = (await loadAsync({
+            elements: [
+                { name: "safe_orbit_camera_elevation_min_max_radians", type: "float", values: [-0.5] },
+                { name: "safe_orbit_camera_radius_min", type: "float", values: [0.75] },
+            ],
+        })) as GaussianSplattingMesh;
+
+        expect(mesh.safeOrbitCameraLimits).toEqual({ radiusMin: 0.75 });
+    });
+
     it("skips other elements, including those with lists", async () => {
         const mesh = (await loadAsync({
             elements: [
@@ -191,10 +202,23 @@ describe("SPLAT loader PLY header", () => {
     it.each<[string, NonNullable<IPlyOptions["elements"]>[number], string]>([
         ["more rows than data", { name: "edge", type: "int", values: [0, 1], count: 3 }, "PLY edge count is 3, but only 2 fit in the data."],
         ["more lists than data", { name: "strip", type: "int", countType: "int", values: [0], count: 3 }, "PLY strip count is 3, but only 2 fit in the data."],
+        ["a negative element count", { name: "edge", type: "int", values: [0, 1], count: -1 }, "Invalid count in the PLY header: element edge -1"],
+        ["an element count that is not a number", { name: "edge", type: "int", values: [0, 1], count: NaN }, "Invalid count in the PLY header: element edge NaN"],
+        ["an unknown type", { name: "edge", type: "half", values: [], count: 1 }, "Unsupported type in the PLY header: property half edge"],
+        ["a list length without a size", { name: "strip", type: "list list int", values: [], count: 1 }, "Unsupported type in the PLY header: property list list int strip"],
+        ["list values without a size", { name: "strip", type: "list int list", values: [], count: 1 }, "Unsupported type in the PLY header: property list int list strip"],
         // A length of 255 reads as -1
         ["a negative list length", { name: "strip", type: "int", countType: "char", values: new Array(255).fill(0) }, "PLY strip 0 has a list of -1 values"],
     ])("does not load a PLY with %s", async (_name, element, message) => {
         await expect(loadAsync({ elements: [element] })).rejects.toThrow(message);
+    });
+
+    it.each([
+        ["a triangle that uses a missing vertex", [0, 1, 4], 4],
+        ["a triangle that uses a negative vertex", [0, -1, 2], -1],
+        ["a polygon that uses a missing vertex", [0, 1, 2, 4], 4],
+    ])("does not load a PLY with %s", async (_name, face, vertex) => {
+        await expect(loadAsync({ faces: [[0, 1, 2], face] })).rejects.toThrow(`PLY face 1 uses vertex ${vertex}, but there are only 4 vertices.`);
     });
 
     it("does not load a PLY that ends inside a face", async () => {
