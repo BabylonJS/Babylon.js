@@ -292,4 +292,40 @@ export function registerBuiltInGLTFExtensions() {
         const { KHR_materials_scatter } = await import("./KHR_materials_scatter.pure");
         return new KHR_materials_scatter(loader);
     });
+
+    for (const name of [
+        "KHR_character",
+        "KHR_character_reference_pose",
+        "KHR_character_skeleton_mapping",
+        "KHR_node_visibility_hint",
+        "KHR_mesh_primitive_visibility_hint",
+        "KHR_node_camera_hint",
+        "KHR_node_lookat_target",
+    ]) {
+        unregisterGLTFExtension(name);
+        registerGLTFExtension(name, true, async (loader) => {
+            const { KHR_character_data } = await import("./KHR_character.pure");
+            return new KHR_character_data(loader, name);
+        });
+    }
+
+    unregisterGLTFExtension("KHR_character_expression");
+    registerGLTFExtension("KHR_character_expression", true, async (loader) => {
+        const { KHR_character_expression } = await import("./KHR_character.pure");
+        return new KHR_character_expression(loader);
+    });
+
+    for (const name of [
+        "KHR_character_expression_morphtarget",
+        "KHR_character_expression_joint",
+        "KHR_character_expression_texture_transform",
+        "KHR_character_expression_suppression",
+        "KHR_character_expression_mapping",
+    ]) {
+        unregisterGLTFExtension(name);
+        registerGLTFExtension(name, true, async (loader) => {
+            const { KHR_character_expression_derived } = await import("./KHR_character.pure");
+            return new KHR_character_expression_derived(loader, name);
+        });
+    }
 }
