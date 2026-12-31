@@ -256,9 +256,10 @@ export class SliderGroup extends SelectorGroup {
     ): void {
         const button = new Slider();
         button.name = unit;
-        button.value = value;
         button.minimum = min;
         button.maximum = max;
+        // After the range, or it is clamped to the default one (0 to 100)
+        button.value = value;
         button.width = 0.9;
         button.height = "20px";
         button.color = "#364249";
