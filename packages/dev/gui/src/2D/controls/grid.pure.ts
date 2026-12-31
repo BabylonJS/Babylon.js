@@ -386,6 +386,24 @@ export class Grid extends Container {
     }
 
     /**
+     * @internal
+     */
+    public override _reOrderControl(control: Control): void {
+        const cell = this._cells[control._tag];
+
+        if (!cell || !cell.containsControl(control)) {
+            super._reOrderControl(control);
+            return;
+        }
+
+        // The grid is the parent of the control, but the control is stored in the container of its cell
+        cell._reOrderControl(control);
+        control.parent = this;
+
+        this._markAsDirty();
+    }
+
+    /**
      * Creates a new Grid
      * @param name defines control name
      */
