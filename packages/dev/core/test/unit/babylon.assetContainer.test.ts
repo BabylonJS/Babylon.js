@@ -3,7 +3,13 @@ import { Scene } from "core/scene";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Mesh } from "core/Meshes/mesh";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
-import { AssetContainer } from "core/assetContainer";
+import { AssetContainer, type InstantiatedEntries } from "core/assetContainer";
+import { Animation } from "core/Animations/animation";
+import { AnimationGroup } from "core/Animations/animationGroup";
+import "core/Animations/animatable";
+import { Bone } from "core/Bones/bone";
+import { Skeleton } from "core/Bones/skeleton";
+import { Matrix } from "core/Maths/math.vector";
 import { NullEngine } from "core/Engines/nullEngine";
 import { LoadAssetContainerFromSerializedScene } from "core/Loading/Plugins/babylonFileLoader";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -358,6 +364,122 @@ describe("Babylon AssetContainer", () => {
             for (const spy of disposeSpies) {
                 expect(spy).not.toHaveBeenCalled();
             }
+        });
+
+        describe("animation groups", () => {
+            const play = (entries: InstantiatedEntries) => {
+                entries.animationGroups[0].start();
+                entries.animationGroups[0].goToFrame(60);
+            };
+
+            it("move the bones of the clones of a .babylon file", () => {
+                const matrix = (y: number) => Matrix.Translation(0, y, 0).asArray();
+                const mesh = { type: 0, skeletonId: 1, position: [0, 0, 0], rotation: [0, 0, 0], scaling: [1, 1, 1] };
+                // The 3ds Max exporter writes the bones as the targets of the animation groups
+                const container = LoadAssetContainerFromSerializedScene(
+                    scene,
+                    {
+                        meshes: [
+                            { ...mesh, name: "body", id: "body", uniqueId: 1 },
+                            { ...mesh, name: "clothes", id: "clothes", uniqueId: 2 },
+                        ],
+                        skeletons: [
+                            {
+                                id: 1,
+                                name: "skeleton",
+                                bones: [
+                                    { id: "hips-bone", index: 0, name: "hips", parentBoneIndex: -1, matrix: matrix(0) },
+                                    { id: "arm-bone", index: 1, name: "arm", parentBoneIndex: 0, matrix: matrix(1) },
+                                ],
+                            },
+                        ],
+                        animationGroups: [
+                            {
+                                name: "walk",
+                                from: 0,
+                                to: 60,
+                                targetedAnimations: ["hips-bone", "arm-bone"].map((targetId, index) => ({
+                                    targetId,
+                                    animation: {
+                                        name: "_matrix",
+                                        property: "_matrix",
+                                        dataType: Animation.ANIMATIONTYPE_MATRIX,
+                                        framePerSecond: 60,
+                                        loopBehavior: Animation.ANIMATIONLOOPMODE_CYCLE,
+                                        keys: [
+                                            { frame: 0, values: matrix(index) },
+                                            { frame: 60, values: matrix(index + 3) },
+                                        ],
+                                    },
+                                })),
+                            },
+                        ],
+                    },
+                    ""
+                );
+                const [skeleton] = container.skeletons;
+                const [walk] = container.animationGroups;
+                expect(walk.targetedAnimations.map(({ target }) => target)).toEqual(skeleton.bones);
+
+                const first = container.instantiateModelsToScene();
+                const second = container.instantiateModelsToScene();
+                play(first);
+
+                const heights = (skeleton: Skeleton) => skeleton.bones.map((bone) => bone.getLocalMatrix().getTranslation().y);
+                expect(first.skeletons).toHaveLength(1);
+                expect(first.rootNodes.map((node) => (node as Mesh).skeleton)).toEqual([first.skeletons[0], first.skeletons[0]]);
+                expect(heights(first.skeletons[0])).toEqual([3, 4]);
+                expect(heights(second.skeletons[0])).toEqual([0, 1]);
+                expect(heights(skeleton)).toEqual([0, 1]);
+                expect(walk.targetedAnimations.map(({ target }) => target)).toEqual(skeleton.bones);
+            });
+
+            it("move the shared skeleton when the predicate keeps it from being cloned", () => {
+                const mesh = CreateBox("body", {}, scene);
+                const skeleton = new Skeleton("skeleton", "skeleton", scene);
+                const bone = new Bone("hips", skeleton, null, Matrix.Identity());
+                mesh.skeleton = skeleton;
+                const group = new AnimationGroup("walk", scene);
+                const animation = new Animation("walk", "position.x", 60, Animation.ANIMATIONTYPE_FLOAT);
+                animation.setKeys([
+                    { frame: 0, value: 0 },
+                    { frame: 60, value: 1 },
+                ]);
+                group.addTargetedAnimation(animation, bone);
+                const container = new AssetContainer(scene);
+                container.moveAllFromScene();
+
+                const entries = container.instantiateModelsToScene(undefined, false, { predicate: (entity) => entity !== skeleton });
+                expect((entries.rootNodes[0] as Mesh).skeleton).toBe(skeleton);
+                expect(entries.animationGroups[0].targetedAnimations[0].target).toBe(bone);
+            });
+
+            it("reach every clone of the meshes that share a morph target manager", () => {
+                const face = CreateBox("face", {}, scene);
+                face.morphTargetManager = new MorphTargetManager(scene);
+                const smile = new MorphTarget("smile", 0, scene);
+                face.morphTargetManager.addTarget(smile);
+                face.clone("outline");
+                const group = new AnimationGroup("smile", scene);
+                const animation = new Animation("smile", "influence", 60, Animation.ANIMATIONTYPE_FLOAT);
+                animation.setKeys([
+                    { frame: 0, value: 0 },
+                    { frame: 60, value: 1 },
+                ]);
+                group.addTargetedAnimation(animation, smile);
+                const container = new AssetContainer(scene);
+                container.moveAllFromScene();
+
+                const entries = container.instantiateModelsToScene();
+                play(entries);
+                const managers = entries.rootNodes.map((node) => (node as Mesh).morphTargetManager!);
+                expect(managers.map((manager) => manager.getTarget(0).influence)).toEqual([1, 1]);
+                expect(smile.influence).toBe(0);
+                expect(scene.morphTargetManagers).toEqual([managers[0]]);
+
+                entries.dispose();
+                expect(scene.morphTargetManagers).toEqual([]);
+            });
         });
     });
 });
