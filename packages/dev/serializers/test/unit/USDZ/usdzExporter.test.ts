@@ -236,6 +236,27 @@ describe("USDZ Exporter - NullEngine / Node.js environment", () => {
         expect(usda).toContain("float4 inputs:scale = (1, 1, 1, 0.8)");
     });
 
+    it.each([null, Material.MATERIAL_ALPHATEST])("connects inputs:opacity only to the opacity texture when a diffuse texture is set too (transparencyMode = %s)", async (mode) => {
+        const box = CreateBox("box", { size: 1 }, scene);
+        const material = new StandardMaterial("mat", scene);
+        const diffuseTexture = new Texture("diffuse.png", scene);
+        const opacityTexture = new Texture("opacity.png", scene);
+        for (const texture of [diffuseTexture, opacityTexture]) {
+            const internal = texture.getInternalTexture()!;
+            internal.invertY = false;
+            internal._buffer = OnePixelRedPng;
+        }
+        material.diffuseTexture = diffuseTexture;
+        material.opacityTexture = opacityTexture;
+        material.transparencyMode = mode;
+        box.material = material;
+
+        await USDZExportAsync(scene, {});
+        const usda = new TextDecoder().decode(unwrapFileBytes(captured.value!["model.usda"]));
+        expect(usda.match(/inputs:opacity\b.*/g)).toEqual([expect.stringContaining(`Texture_${opacityTexture.uniqueId}_opacity.outputs:r`)]);
+        expect(usda.match(/inputs:opacityThreshold\b/g)).toHaveLength(1);
+    });
+
     it("emits scalar inputs:opacity when material is semi-transparent without texture alpha", async () => {
         const box = CreateBox("box", { size: 1 }, scene);
         const material = new PBRMaterial("mat", scene);

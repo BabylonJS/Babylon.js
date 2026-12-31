@@ -492,16 +492,17 @@ function BuildMaterial(material: Material, textureToExports: { [key: string]: Te
         clearCoatRoughnessMap,
     } = ExtractTextureInformations(material);
 
-    const hasDiffuseOpacity = diffuseMap !== null && (material.needAlphaBlending() || material.needAlphaTesting());
+    // The opacity can only be connected once: an opacity texture is used instead of the alpha of the diffuse texture
+    const hasDiffuseOpacity = diffuseMap !== null && alphaMap === null && (material.needAlphaBlending() || material.needAlphaTesting());
 
     if (diffuseMap !== null) {
         inputs.push(`${pad}color3f inputs:diffuseColor.connect = </Root/Materials/Material_${material.uniqueId}/Texture_${diffuseMap.uniqueId}_diffuse.outputs:rgb>`);
 
-        if (material.needAlphaBlending()) {
+        if (hasDiffuseOpacity) {
             inputs.push(`${pad}float inputs:opacity.connect = </Root/Materials/Material_${material.uniqueId}/Texture_${diffuseMap.uniqueId}_diffuse.outputs:a>`);
-        } else if (material.needAlphaTesting()) {
-            inputs.push(`${pad}float inputs:opacity.connect = </Root/Materials/Material_${material.uniqueId}/Texture_${diffuseMap.uniqueId}_diffuse.outputs:a>`);
-            inputs.push(`${pad}float inputs:opacityThreshold = ${alphaCutOff}`);
+            if (!material.needAlphaBlending()) {
+                inputs.push(`${pad}float inputs:opacityThreshold = ${alphaCutOff}`);
+            }
         }
 
         samplers.push(BuildTexture(diffuseMap as Texture, material, "diffuse", diffuse, textureToExports, options));
