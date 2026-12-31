@@ -1225,7 +1225,7 @@ export class AssetContainer extends AbstractAssetContainer {
         }
 
         // Nodes of different types can have the same name, for example a camera and the transform node that moves it
-        let node: Nullable<Node> = null;
+        let node: Nullable<Node>;
         if (target instanceof Camera) {
             node = scene.getCameraByName(name);
         } else if (target instanceof Light) {
