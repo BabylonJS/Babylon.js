@@ -324,7 +324,8 @@ export class OBJFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlugi
                                         const mesh = babylonMeshesArray[index];
                                         mesh.material = material;
 
-                                        if (!mesh.getTotalIndices()) {
+                                        // A group without faces has no vertices either, and other meshes can use the same material
+                                        if (mesh.getTotalVertices() && !mesh.getTotalIndices()) {
                                             // No indices, we need to turn on point cloud
                                             material.pointsCloud = true;
                                         }
