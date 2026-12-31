@@ -531,6 +531,8 @@ export class AssetContainer extends AbstractAssetContainer {
         result._scene = this.scene;
         const alreadySwappedSkeletons: Skeleton[] = [];
         const alreadySwappedMaterials: Material[] = [];
+        // The meshes that share a morph target manager share its clone too, otherwise the animation groups would only reach the last clone
+        const morphTargetManagerMap = new Map<MorphTargetManager, MorphTargetManager>();
 
         const localOptions = {
             doNotInstantiate: true,
@@ -550,16 +552,21 @@ export class AssetContainer extends AbstractAssetContainer {
 
                 if (clonedMesh.morphTargetManager) {
                     const oldMorphTargetManager = (source as Mesh).morphTargetManager!;
-                    clonedMesh.morphTargetManager = oldMorphTargetManager.clone();
-                    result._clonedMorphTargetManagers.push(clonedMesh.morphTargetManager);
+                    let newMorphTargetManager = morphTargetManagerMap.get(oldMorphTargetManager);
+                    if (!newMorphTargetManager) {
+                        newMorphTargetManager = oldMorphTargetManager.clone();
+                        morphTargetManagerMap.set(oldMorphTargetManager, newMorphTargetManager);
+                        result._clonedMorphTargetManagers.push(newMorphTargetManager);
 
-                    for (let index = 0; index < oldMorphTargetManager.numTargets; index++) {
-                        const oldTarget = oldMorphTargetManager.getTarget(index);
-                        const newTarget = clonedMesh.morphTargetManager.getTarget(index);
+                        for (let index = 0; index < oldMorphTargetManager.numTargets; index++) {
+                            const oldTarget = oldMorphTargetManager.getTarget(index);
+                            const newTarget = newMorphTargetManager.getTarget(index);
 
-                        conversionMap[oldTarget.uniqueId] = newTarget.uniqueId;
-                        storeMap[newTarget.uniqueId] = newTarget;
+                            conversionMap[oldTarget.uniqueId] = newTarget.uniqueId;
+                            storeMap[newTarget.uniqueId] = newTarget;
+                        }
                     }
+                    clonedMesh.morphTargetManager = newMorphTargetManager;
                 }
             }
         };
@@ -701,6 +708,12 @@ export class AssetContainer extends AbstractAssetContainer {
             }
 
             const clone = s.clone(nameFunction ? nameFunction(s.name) : "Clone of " + s.name);
+
+            // The animation groups can target the bones
+            for (let index = 0; index < s.bones.length; index++) {
+                conversionMap[s.bones[index].uniqueId] = clone.bones[index].uniqueId;
+                storeMap[clone.bones[index].uniqueId] = clone.bones[index];
+            }
 
             for (const m of this.meshes) {
                 if (m.skeleton === s && !m.isAnInstance) {
