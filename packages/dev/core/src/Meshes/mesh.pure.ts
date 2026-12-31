@@ -5817,7 +5817,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Outline
         serializationObject.outlineWidth = this.outlineWidth;
         serializationObject.outlineColor = this.outlineColor.asArray();
-        serializationObject.renderOutline = this.renderOutline;
+        // Without the outline renderer, a loaded value is only in the internal data (see Parse)
+        serializationObject.renderOutline = this.renderOutline ?? this._internalAbstractMeshDataInfo._renderOutline;
 
         // Fog
         serializationObject.applyFog = this.applyFog;
@@ -6152,7 +6153,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         if (parsedMesh.renderOutline !== undefined) {
-            mesh.renderOutline = parsedMesh.renderOutline;
+            // The outline renderer is optional. Setting the property without it would hide the accessor that it defines later
+            mesh._internalAbstractMeshDataInfo._renderOutline = parsedMesh.renderOutline;
+            if (parsedMesh.renderOutline && _IsSideEffectImplemented(scene.getOutlineRenderer)) {
+                scene.getOutlineRenderer();
+            }
         }
 
         // Rendering group

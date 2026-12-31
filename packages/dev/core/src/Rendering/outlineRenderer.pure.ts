@@ -7,6 +7,7 @@ import { AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type _InstancesBatch } from "../Meshes/mesh";
 import { Scene } from "../scene.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
+import { EngineStore } from "../Engines/engineStore";
 import { Constants } from "../Engines/constants";
 import { SceneComponentConstants, type ISceneComponent } from "../sceneComponent";
 
@@ -527,4 +528,13 @@ export function RegisterOutlineRenderer(): void {
         enumerable: true,
         configurable: true,
     });
+
+    // Scenes loaded before this registration can have meshes with a saved outline: they need the renderer now
+    for (const engine of EngineStore.Instances) {
+        for (const scene of [...engine.scenes, ...engine._virtualScenes]) {
+            if (scene.meshes.some((mesh) => mesh._internalAbstractMeshDataInfo._renderOutline)) {
+                scene.getOutlineRenderer();
+            }
+        }
+    }
 }
