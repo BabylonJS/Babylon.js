@@ -1,3 +1,4 @@
+import { type Animation } from "core/Animations/animation";
 import { type SpotLight } from "core/Lights/spotLight";
 import { type Nullable } from "core/types";
 import { Vector3, Quaternion, TmpVectors } from "core/Maths/math.vector.pure";
@@ -8,7 +9,7 @@ import { type INode, type IKHRLightsPunctual_LightReference, type IKHRLightsPunc
 import { type IGLTFExporterExtensionV2 } from "../glTFExporterExtension";
 import { GLTFExporter } from "../glTFExporter";
 import { Logger } from "core/Misc/logger";
-import { ConvertToRightHandedPosition, OmitDefaultValues, CollapseChildIntoParent, IsChildCollapsible } from "../glTFUtilities";
+import { ConvertToRightHandedPosition, OmitDefaultValues, IsChildCollapsible } from "../glTFUtilities";
 
 const NAME = "KHR_lights_punctual";
 const DEFAULTS: Omit<IKHRLightsPunctual_Light, "type"> = {
@@ -41,6 +42,9 @@ export class KHR_lights_punctual implements IGLTFExporterExtensionV2 {
     private _exporter: GLTFExporter;
 
     private _lights: IKHRLightsPunctual;
+
+    // The targets of the animation groups that animate a position, once collected
+    private _positionAnimationTargets?: Set<unknown>;
 
     /**
      * @internal
@@ -152,12 +156,10 @@ export class KHR_lights_punctual implements IGLTFExporterExtensionV2 {
             // Why and when: the glTF loader generates a new parent TransformNode for each light node, which we should undo on export
             const parentBabylonNode = babylonNode.parent;
 
-            if (parentBabylonNode && IsChildCollapsible(babylonNode, parentBabylonNode)) {
+            if (parentBabylonNode && this._isFixedToParentOrigin(babylonNode, node) && IsChildCollapsible(babylonNode, parentBabylonNode)) {
                 const parentNodeIndex = nodeMap.get(parentBabylonNode);
                 if (parentNodeIndex) {
-                    // Combine the light's transformation with the parent's
                     const parentNode = this._exporter._nodes[parentNodeIndex];
-                    CollapseChildIntoParent(node, parentNode);
                     parentNode.extensions ||= {};
                     parentNode.extensions[NAME] = lightReference;
 
@@ -171,6 +173,34 @@ export class KHR_lights_punctual implements IGLTFExporterExtensionV2 {
             node.extensions[NAME] = lightReference;
             resolve(node);
         });
+    }
+
+    /**
+     * Gets whether a light always has the transformation of its parent. Only such a light can be merged into the parent
+     * node: any other transformation would be lost, or would have to move the parent.
+     * @param light The light
+     * @param node The glTF node of the light, with its translation and rotation if it has any
+     * @returns Whether the light never moves or turns away from its parent
+     */
+    private _isFixedToParentOrigin(light: ShadowLight, node: INode): boolean {
+        // No tolerance is needed, as the loader creates lights with exactly the default position and direction.
+        if (node.translation || node.rotation) {
+            return false;
+        }
+        // The position is the only animated property of a light that is exported to its node.
+        // An animation without keys, which can be undefined or empty, does not move the light.
+        const animatesPosition = (animation: Animation) => !!animation.getKeys()?.length && animation.targetProperty.split(".")[0] === "position";
+        if (!this._positionAnimationTargets) {
+            this._positionAnimationTargets = new Set();
+            for (const { targetedAnimations } of this._exporter._babylonScene.animationGroups) {
+                for (const { target, animation } of targetedAnimations) {
+                    if (animatesPosition(animation)) {
+                        this._positionAnimationTargets.add(target?.length === 1 ? target[0] : target);
+                    }
+                }
+            }
+        }
+        return !this._positionAnimationTargets.has(light) && !light.animations.some(animatesPosition);
     }
 }
 

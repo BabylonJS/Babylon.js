@@ -139,6 +139,10 @@ export class _GLTFAnimation {
             const inputs: number[] = [];
             const outputs: number[][] = [];
             const keyFrames = animation.getKeys();
+            // The keys are undefined until they are set.
+            if (!keyFrames?.length) {
+                return null;
+            }
             const isTransformTrack = animationChannelTargetPath !== AnimationChannelTargetPath.WEIGHTS;
             const easingFunction = animation.getEasingFunction();
             const bakeEasing =
