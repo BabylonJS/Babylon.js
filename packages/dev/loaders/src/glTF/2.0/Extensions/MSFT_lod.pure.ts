@@ -189,9 +189,14 @@ export class MSFT_lod implements IGLTFLoaderExtension {
                             this._disposeTransformNode(previousNodeLOD._babylonTransformNode);
                             delete previousNodeLOD._babylonTransformNode;
                         }
+                        if (previousNodeLOD._babylonSkinnedMeshNode && !previousNodeLOD._babylonSkinnedMeshNode.isDisposed()) {
+                            this._disposeTransformNode(previousNodeLOD._babylonSkinnedMeshNode);
+                        }
+                        delete previousNodeLOD._babylonSkinnedMeshNode;
                     }
 
                     babylonMesh.setEnabled(true);
+                    nodeLOD._babylonSkinnedMeshNode?.setEnabled(true);
                     return babylonMesh;
                 });
 
