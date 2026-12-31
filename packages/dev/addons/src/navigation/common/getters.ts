@@ -24,7 +24,7 @@ export function GetPositionsAndIndices(
         if (meshes[index]) {
             const mesh = meshes[index];
 
-            const meshIndices = options?.doNotReverseIndices ? mesh.getIndices(false, true) : GetReversedIndices(mesh);
+            const meshIndices = options?.doNotReverseIndices ? mesh._getTriangleIndices().slice() : GetReversedIndices(mesh);
             if (!meshIndices) {
                 continue;
             }
@@ -81,7 +81,7 @@ export function GetPositionsAndIndices(
 export function GetReversedIndices(
     meshOrIndices: Mesh | Uint32Array | number[]
 ): Uint32Array<ArrayBufferLike> | number[] | Int32Array<ArrayBufferLike> | Uint16Array<ArrayBufferLike> | null {
-    const indices = meshOrIndices instanceof Mesh ? meshOrIndices.getIndices(false, true) : meshOrIndices;
+    const indices = meshOrIndices instanceof Mesh ? meshOrIndices._getTriangleIndices().slice() : meshOrIndices;
 
     if (indices) {
         for (let i = 0; i < indices.length; i += 3) {

@@ -47,7 +47,7 @@ export class MeshParticleEmitter implements IParticleEmitterType {
         this._mesh = value;
 
         if (value) {
-            this._indices = value.getIndices();
+            this._indices = value._getTriangleIndices();
             this._positions = value.getVerticesData(VertexBuffer.PositionKind);
             this._normals = value.getVerticesData(VertexBuffer.NormalKind);
         } else {

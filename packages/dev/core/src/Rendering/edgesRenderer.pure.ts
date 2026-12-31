@@ -484,9 +484,9 @@ export class EdgesRenderer implements IEdgesRenderer {
 
     private _generateEdgesLinesAlternate(): void {
         const positions = this._source.getVerticesData(VertexBuffer.PositionKind);
-        let indices = this._source.getIndices();
+        let indices = this._source._getTriangleIndices();
 
-        if (!indices || !positions) {
+        if (!positions) {
             return;
         }
 
@@ -721,9 +721,9 @@ export class EdgesRenderer implements IEdgesRenderer {
      */
     _generateEdgesLines(): void {
         const positions = this._source.getVerticesData(VertexBuffer.PositionKind);
-        const indices = this._source.getIndices();
+        const indices = this._source._getTriangleIndices();
 
-        if (!indices || !positions) {
+        if (!positions) {
             return;
         }
 

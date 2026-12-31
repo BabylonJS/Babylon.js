@@ -154,10 +154,7 @@ export class RecastJSPlugin implements INavigationEnginePlugin {
             if (meshes[index]) {
                 const mesh = meshes[index];
 
-                const meshIndices = mesh.getIndices();
-                if (!meshIndices) {
-                    continue;
-                }
+                const meshIndices = mesh._getTriangleIndices();
                 const meshPositions = mesh.getVerticesData(VertexBuffer.PositionKind, false, false);
                 if (!meshPositions) {
                     continue;

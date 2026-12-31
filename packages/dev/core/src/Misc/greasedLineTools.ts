@@ -157,8 +157,8 @@ export class GreasedLineTools {
         for (let meshIndex = 0; meshIndex < meshes.length; meshIndex++) {
             const mesh = meshes[meshIndex];
             const vertices = mesh.getVerticesData(VertexBuffer.PositionKind);
-            const indices = mesh.getIndices();
-            if (vertices && indices) {
+            const indices = mesh._getTriangleIndices();
+            if (vertices) {
                 for (let i = 0, ii = 0; i < indices.length; i++) {
                     const vi1 = indices[ii++] * 3;
                     const vi2 = indices[ii++] * 3;

@@ -826,7 +826,7 @@ export class SolidParticleSystem implements IDisposable {
     }
 
     private _getModelIndices(mesh: AbstractMesh, targetOrientation: number): number[] {
-        const indices = Array.from(mesh.getIndices()!);
+        const indices = Array.from(mesh._getTriangleIndices());
         const model = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : mesh;
         const sourceScene = mesh.getScene();
         const meshOrientation = sourceScene.useRightHandedSystem ? Constants.MATERIAL_ClockWiseSideOrientation : Constants.MATERIAL_CounterClockWiseSideOrientation;
