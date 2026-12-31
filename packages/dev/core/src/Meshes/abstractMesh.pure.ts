@@ -1619,7 +1619,17 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             if (!isIn) {
                 return;
             }
-            this._lightSources.push(light);
+            // Keep the order of the lights of the scene, as a material only uses the first maxSimultaneousLights of the list
+            let position = 0;
+            for (const sceneLight of this.getScene().lights) {
+                if (sceneLight === light) {
+                    break;
+                }
+                if (sceneLight === this._lightSources[position]) {
+                    position++;
+                }
+            }
+            this._lightSources.splice(position, 0, light);
         } else {
             if (isIn) {
                 return;

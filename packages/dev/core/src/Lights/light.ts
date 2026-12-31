@@ -997,6 +997,11 @@ export abstract class Light extends Node implements ISortableLight {
             scene.requireLightSorting = true;
         }
         this.getScene().sortLightsByPriority();
+
+        // The meshes list the lights in the same order
+        for (const mesh of scene.meshes) {
+            mesh._resyncLightSources();
+        }
     }
 
     /**
