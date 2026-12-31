@@ -73,7 +73,8 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
         }
         this._hasAlpha = value;
         if (this._scene) {
-            this._scene.markAllMaterialsAsDirty(Constants.MATERIAL_TextureDirtyFlag, (mat) => {
+            // The alpha test is a misc define of the materials
+            this._scene.markAllMaterialsAsDirty(Constants.MATERIAL_TextureDirtyFlag | Constants.MATERIAL_MiscDirtyFlag, (mat) => {
                 return mat.hasTexture(this);
             });
         }
