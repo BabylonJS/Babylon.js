@@ -177,6 +177,19 @@ describe("Disposed effect layers", () => {
         }
     });
 
+    it.each([
+        { name: "GlowLayer", observe: () => new GlowLayer("glow", scene).referenceMeshToUseItsOwnMaterial(box) },
+        { name: "HighlightLayer", observe: () => new HighlightLayer("highlight", scene).addMesh(box, Color3.Red()) },
+    ])("$name doesn't keep the other observers from the disposal of a mesh", ({ observe }) => {
+        const onDispose = vi.fn();
+        observe();
+        box.onDisposeObservable.add(onDispose);
+
+        box.dispose();
+
+        expect(onDispose).toHaveBeenCalledOnce();
+    });
+
     it("GlowLayer forgets the disposed meshes that use their own material", () => {
         const layer = new GlowLayer("glow", scene);
         layer.referenceMeshToUseItsOwnMaterial(box);

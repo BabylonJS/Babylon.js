@@ -597,7 +597,8 @@ export class ThinGlowLayer extends ThinEffectLayer {
             this._meshesUsingTheirOwnMaterials.splice(index, 1);
             index = this._meshesUsingTheirOwnMaterials.indexOf(mesh.uniqueId);
         }
-        this._ownMaterialDisposeObservers.get(mesh.uniqueId)?.remove();
+        // Deferred, because this runs while the mesh notifies its dispose observers
+        this._ownMaterialDisposeObservers.get(mesh.uniqueId)?.remove(true);
         this._ownMaterialDisposeObservers.delete(mesh.uniqueId);
         mesh.resetDrawCache(renderPassId);
     }
