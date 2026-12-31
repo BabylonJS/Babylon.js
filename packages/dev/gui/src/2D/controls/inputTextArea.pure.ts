@@ -745,6 +745,11 @@ export class InputTextArea extends InputText {
         this._prevText = this._textWrapper.text;
         this._textWrapper.removePart(this._cursorInfo.globalStartIndex, this._cursorInfo.globalEndIndex);
 
+        // The selected text is gone: keep a cursor where it was
+        this._cursorInfo.globalEndIndex = this._cursorInfo.globalStartIndex;
+        this._isTextHighlightOn = false;
+        this._blinkIsEven = false;
+
         this._textHasChanged();
     }
 
