@@ -10,9 +10,16 @@ import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { type PushMaterial } from "core/Materials/pushMaterial";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { type Material } from "core/Materials/material";
+import { MaterialPluginBase } from "core/Materials/materialPluginBase";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { serializeAsTexture } from "core/Misc/decorators";
+import { RegisterClass } from "core/Misc/typeStore";
 import { Scene } from "core/scene";
+import { type Nullable } from "core/types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -133,6 +140,63 @@ describe("Babylon Material", function () {
 
             const noRepeatCloneMaterial = baseMaterial.clone("noRepeatClonedMaterial", true);
             expect(Object.is(noRepeatCloneMaterial.diffuseTexture, noRepeatCloneMaterial.opacityTexture)).toBe(true);
+        });
+
+        describe("cloning the plugins", () => {
+            it("creates only the textures that the clone uses", () => {
+                const scene = new Scene(subject);
+                const material = new PBRMaterial("material", scene);
+                material.clearCoat.texture = new Texture("clearCoat.png", scene);
+                material.clearCoat.texture.level = 0.5;
+                material.sheen.texture = new Texture("sheen.png", scene);
+                material.detailMap.texture = new Texture("detail.png", scene);
+                material.subSurface.refractionTexture = new RenderTargetTexture("opaqueSceneTexture", 16, scene);
+                const textures = scene.textures.slice();
+
+                const clone = material.clone("clone");
+                expect(scene.textures.slice(textures.length)).toEqual([clone.clearCoat.texture, clone.sheen.texture, clone.detailMap.texture]);
+                expect(clone.clearCoat.texture!.name).toBe("clearCoat.png");
+                expect(clone.clearCoat.texture!.level).toBe(0.5);
+                expect(clone.subSurface.refractionTexture).toBe(material.subSurface.refractionTexture);
+
+                clone.subSurface.refractionTexture = null;
+                clone.dispose(false, true);
+                expect(scene.textures).toEqual(textures);
+            });
+
+            it("creates the plugins the clone doesn't have, with the settings only their parse function restores", () => {
+                class DirtPlugin extends MaterialPluginBase {
+                    @serializeAsTexture()
+                    public texture: Nullable<BaseTexture> = null;
+                    public amount = 0;
+                    constructor(material: Material) {
+                        super(material, "Dirt", 200);
+                    }
+                    public override getClassName() {
+                        return "DirtPlugin";
+                    }
+                    public override serialize() {
+                        return { ...super.serialize(), amount: this.amount };
+                    }
+                    public override parse(source: any, scene: Scene, rootUrl: string) {
+                        super.parse(source, scene, rootUrl);
+                        this.amount = source.amount;
+                    }
+                }
+                RegisterClass("BABYLON.DirtPlugin", DirtPlugin);
+
+                const scene = new Scene(subject);
+                const material = new StandardMaterial("material", scene);
+                const plugin = new DirtPlugin(material);
+                plugin.texture = new Texture("dirt.png", scene);
+                plugin.amount = 0.7;
+
+                const clone = material.clone("clone");
+                const clonedPlugin = clone.pluginManager!.getPlugin<DirtPlugin>("Dirt")!;
+                expect(clonedPlugin.amount).toBe(0.7);
+                expect(clonedPlugin.texture!.name).toBe("dirt.png");
+                expect(scene.textures).toEqual([plugin.texture, clonedPlugin.texture]);
+            });
         });
 
         it("updates primary colors when changing background material highlight level", () => {

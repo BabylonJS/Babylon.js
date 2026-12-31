@@ -222,6 +222,25 @@ export class SerializationHelper {
     }
 
     /**
+     * Deletes the textures from the serialized data of an entity
+     * @param serializationObject the serialized data, which can be undefined
+     * @param entity the entity the data was serialized from
+     * @internal
+     */
+    public static _DeleteTextures(serializationObject: any, entity: any): void {
+        if (!serializationObject) {
+            return;
+        }
+
+        const classStore = GetMergedStore(entity);
+        for (const property in classStore) {
+            if (classStore[property].type === SerializedFieldType.TEXTURE) {
+                delete serializationObject[classStore[property].sourceName || property];
+            }
+        }
+    }
+
+    /**
      * Given a source json and a destination object in a scene, this function will parse the source and will try to apply its content to the destination object
      * @param source the source json data
      * @param destination the destination object
