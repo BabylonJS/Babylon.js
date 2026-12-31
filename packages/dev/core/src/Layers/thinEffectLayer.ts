@@ -415,7 +415,11 @@ export class ThinEffectLayer {
             ...options,
         };
 
-        this._createObjectRenderer();
+        // EffectLayer initializes its thin layer a second time, with its own options: a second renderer would leave the first one in the scene
+        if (!this._objectRenderer) {
+            this._createObjectRenderer();
+        }
+        this._objectRenderer.activeCamera = this._options.camera;
     }
 
     private _generateIndexBuffer(): void {
@@ -448,7 +452,6 @@ export class ThinEffectLayer {
         this._objectRenderer = new ObjectRenderer(`ObjectRenderer for thin effect layer ${this.name}`, this._scene, {
             doNotChangeAspectRatio: true,
         });
-        this._objectRenderer.activeCamera = this._options.camera;
         this._objectRenderer.renderParticles = false;
         this._objectRenderer.renderList = null;
 
