@@ -577,12 +577,11 @@ export class AnimationGroup implements IDisposable {
             const startKey = keys[0];
             const endKey = keys[keys.length - 1];
 
+            // The new keys have no tangents, they would move the value that has to be held
             if (startKey.frame > beginFrame) {
                 const newKey: IAnimationKey = {
                     frame: beginFrame,
                     value: startKey.value,
-                    inTangent: startKey.inTangent,
-                    outTangent: startKey.outTangent,
                     interpolation: startKey.interpolation,
                 };
                 keys.splice(0, 0, newKey);
@@ -592,8 +591,6 @@ export class AnimationGroup implements IDisposable {
                 const newKey: IAnimationKey = {
                     frame: endFrame,
                     value: endKey.value,
-                    inTangent: endKey.inTangent,
-                    outTangent: endKey.outTangent,
                     interpolation: endKey.interpolation,
                 };
                 keys.push(newKey);

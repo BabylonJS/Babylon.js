@@ -1,6 +1,6 @@
 import { AnimationGroup } from "core/Animations";
 import { Engine, NullEngine } from "core/Engines";
-import { Vector3 } from "core/Maths";
+import { Quaternion, Vector3 } from "core/Maths";
 import { TransformNode } from "core/Meshes";
 import { Scene } from "core/scene";
 import { Animation } from "core/Animations/animation";
@@ -499,6 +499,37 @@ describe("Babylon Animation Group", function () {
 
             expect(animationGroup.isStarted).toBe(false);
             expect(scene._activeAnimatables.length).toBe(1);
+        });
+
+        describe("normalize", () => {
+            it.each([
+                { type: "float", dataType: Animation.ANIMATIONTYPE_FLOAT, from: 0, to: 1, tangent: 0.05 },
+                { type: "vector", dataType: Animation.ANIMATIONTYPE_VECTOR3, from: Vector3.Zero(), to: Vector3.One(), tangent: new Vector3(0.05, 0.05, 0.05) },
+                {
+                    type: "quaternion",
+                    dataType: Animation.ANIMATIONTYPE_QUATERNION,
+                    from: Quaternion.Identity(),
+                    to: new Quaternion(0, 1, 0, 0),
+                    tangent: new Quaternion(0, 0.05, 0, 0),
+                },
+            ])("holds the first and the last value of a shorter $type animation with tangents", ({ dataType, from, to, tangent }) => {
+                const scene = new Scene(subject);
+                const node = new TransformNode("node", scene);
+                const short = new Animation("short", "metadata", 60, dataType);
+                short.setKeys([
+                    { frame: 60, value: from, inTangent: tangent, outTangent: tangent },
+                    { frame: 120, value: to, inTangent: tangent, outTangent: tangent },
+                ]);
+                const animationGroup = new AnimationGroup("group", scene);
+                animationGroup.addTargetedAnimation(short, node);
+                const halfway = short.evaluate(90);
+
+                animationGroup.normalize(0, 240);
+
+                expect([0, 20, 40, 60].map((frame) => short.evaluate(frame))).toEqual([from, from, from, from]);
+                expect(short.evaluate(90)).toEqual(halfway);
+                expect([120, 160, 200, 240].map((frame) => short.evaluate(frame))).toEqual([to, to, to, to]);
+            });
         });
 
         it("preserves out-of-range frames for the public legacy start contract", () => {
