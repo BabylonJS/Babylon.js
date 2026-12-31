@@ -181,12 +181,7 @@ export class ArcRotateCameraMouseWheelInput implements ICameraInput<ArcRotateCam
         // surface (so user code that still writes to it continues to animate). Legacy also
         // included alpha/beta offsets in the motion check — keep that for compatibility so
         // the hit plane stays updated while the camera rotates.
-        const motion =
-            Math.abs(this._zoomToMouseRadiusOffset) +
-            this._inertialPanning.lengthSquared() +
-            Math.abs(camera.inertialAlphaOffset) +
-            Math.abs(camera.inertialBetaOffset) +
-            Math.abs(camera.inertialRadiusOffset);
+        const motion = this._zoomToMouseMotion + Math.abs(camera.inertialAlphaOffset) + Math.abs(camera.inertialBetaOffset) + Math.abs(camera.inertialRadiusOffset);
         if (motion) {
             // if zooming is still happening as a result of inertia, then we also need to update
             // the hit plane.
@@ -314,6 +309,14 @@ export class ArcRotateCameraMouseWheelInput implements ICameraInput<ArcRotateCam
         this._inertialPanning.addInPlace(directionToZoomLocation);
 
         this._zoomToMouseRadiusOffset += delta * inputScale;
+    }
+
+    /**
+     * How much zooming to the mouse location still moves the camera, 0 if it doesn't
+     * @internal
+     */
+    public get _zoomToMouseMotion(): number {
+        return this.zoomToMouseLocation ? Math.abs(this._zoomToMouseRadiusOffset) + this._inertialPanning.lengthSquared() : 0;
     }
 
     // Sets x y or z of passed in vector to zero if less than Epsilon.
