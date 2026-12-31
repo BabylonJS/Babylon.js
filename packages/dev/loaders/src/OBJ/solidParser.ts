@@ -82,9 +82,9 @@ export class SolidParser {
     private _handledMesh: MeshObject; //The current mesh of meshes array
     private _indicesForBabylon: Array<number> = []; //The list of indices for VertexData
     private _wrappedPositionForBabylon: Array<Vector3> = []; //The list of position in vectors
-    private _wrappedUvsForBabylon: Array<Vector2> = []; //Array with all value of uvs to match with the indices
+    private _wrappedUvsForBabylon: Array<Vector2 | undefined> = []; //Array with all value of uvs to match with the indices (undefined for a vertex without uvs)
     private _wrappedColorsForBabylon: Array<Color4> = []; // Array with all color values to match with the indices
-    private _wrappedNormalsForBabylon: Array<Vector3> = []; //Array with all value of normals to match with the indices
+    private _wrappedNormalsForBabylon: Array<Vector3 | undefined> = []; //Array with all value of normals to match with the indices (undefined for a vertex without normal)
     private _tuplePosNorm: Array<{ normals: Array<number>; idx: Array<number>; uv: Array<number> }> = []; //Create a tuple with indice of Position, Normal, UV  [pos, norm, uvs]
     private _curPositionInIndices = 0;
     private _hasMeshes: boolean = false; //Meshes are defined in the file
@@ -192,16 +192,12 @@ export class SolidParser {
             //Each element is a Vector3(x,y,z)
             this._wrappedPositionForBabylon.push(data.positionVectorFromOBJ);
 
-            if (data.textureVectorFromOBJ !== undefined) {
-                //Push the uvs for Babylon
-                //Each element is a Vector2(u,v)
-                this._wrappedUvsForBabylon.push(data.textureVectorFromOBJ);
-            }
-            if (data.normalsVectorFromOBJ !== undefined) {
-                //Push the normals for Babylon
-                //Each element is a Vector3(x,y,z)
-                this._wrappedNormalsForBabylon.push(data.normalsVectorFromOBJ);
-            }
+            //Push the uvs for Babylon
+            //Each element is a Vector2(u,v), or undefined: only some of the faces may have uvs
+            this._wrappedUvsForBabylon.push(data.textureVectorFromOBJ);
+            //Push the normals for Babylon
+            //Each element is a Vector3(x,y,z), or undefined: only some of the faces may have normals
+            this._wrappedNormalsForBabylon.push(data.normalsVectorFromOBJ);
             if (data.positionColorsFromOBJ !== undefined) {
                 //Push the colors for Babylon
                 //Each element is a BABYLON.Color4(r,g,b,a)
@@ -237,6 +233,9 @@ export class SolidParser {
                 }
             }
 
+            const hasUvs = this._wrappedUvsForBabylon.some((uv) => uv !== undefined);
+            const hasNormals = this._wrappedNormalsForBabylon.some((normal) => normal !== undefined);
+
             //Every array has the same length
             for (let l = 0; l < this._wrappedPositionForBabylon.length; l++) {
                 //Push the x, y, z values of each element in the unwrapped array
@@ -245,15 +244,14 @@ export class SolidParser {
                     this._wrappedPositionForBabylon[l].y,
                     this._wrappedPositionForBabylon[l].z
                 );
-                if (this._wrappedNormalsForBabylon.length) {
-                    this._unwrappedNormalsForBabylon.push(
-                        this._wrappedNormalsForBabylon[l].x * this._handednessSign,
-                        this._wrappedNormalsForBabylon[l].y,
-                        this._wrappedNormalsForBabylon[l].z
-                    );
+                if (hasNormals) {
+                    // The missing normals are computed once the triangles of the mesh are known
+                    const normal = this._wrappedNormalsForBabylon[l] ?? Vector3.ZeroReadOnly;
+                    this._unwrappedNormalsForBabylon.push(normal.x * this._handednessSign, normal.y, normal.z);
                 }
-                if (this._wrappedUvsForBabylon.length) {
-                    this._unwrappedUVForBabylon.push(this._wrappedUvsForBabylon[l].x, this._wrappedUvsForBabylon[l].y); //z is an optional value not supported by BABYLON
+                if (hasUvs) {
+                    const uv = this._wrappedUvsForBabylon[l];
+                    this._unwrappedUVForBabylon.push(uv?.x ?? 0, uv?.y ?? 0); //z is an optional value not supported by BABYLON
                 }
                 if (hasSourceColors) {
                     //Push the r, g, b, a values of each element in the unwrapped array
@@ -492,6 +490,32 @@ export class SolidParser {
             this._unwrappedNormalsForBabylon.length = 0;
             this._unwrappedUVForBabylon.length = 0;
             this._hasLineData = false;
+        }
+    }
+
+    /**
+     * Compute the normals of the vertices that have none in the file, from the triangles around them
+     * @param positions The positions of the mesh
+     * @param indices The indices of the mesh
+     * @param normals The normals of the mesh, where the missing ones are 0, 0, 0
+     */
+    private static _ComputeMissingNormals(positions: number[], indices: Nullable<number[]>, normals: number[]): void {
+        if (!indices?.length) {
+            return;
+        }
+
+        let computedNormals: Nullable<number[]> = null;
+        for (let i = 0; i < normals.length; i += 3) {
+            if (normals[i] !== 0 || normals[i + 1] !== 0 || normals[i + 2] !== 0) {
+                continue;
+            }
+            if (!computedNormals) {
+                computedNormals = [];
+                VertexData.ComputeNormals(positions, indices, computedNormals);
+            }
+            normals[i] = computedNormals[i];
+            normals[i + 1] = computedNormals[i + 1];
+            normals[i + 2] = computedNormals[i + 2];
         }
     }
 
@@ -1012,6 +1036,7 @@ export class SolidParser {
                 VertexData.ComputeNormals(this._handledMesh.positions, this._handledMesh.indices, normals);
                 vertexData.normals = normals;
             } else {
+                SolidParser._ComputeMissingNormals(this._handledMesh.positions!, this._handledMesh.indices, this._handledMesh.normals);
                 vertexData.normals = this._handledMesh.normals;
             }
             if (this._handledMesh.uvs?.length) {
