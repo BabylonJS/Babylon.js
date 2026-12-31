@@ -1204,6 +1204,42 @@ export class AssetContainer extends AbstractAssetContainer {
     }
 
     /**
+     * Finds the object of a scene that has the name and the type of an animated object of this container
+     * @param scene defines the scene to search
+     * @param target defines the animated object of this container
+     * @param name defines the name to search for
+     * @returns the object of the scene or null if not found
+     */
+    private _getAnimationTargetByName(scene: Scene, target: any, name: string): any {
+        const targetProperty = target.animations?.[0]?.targetProperty;
+
+        if (targetProperty === "influence") {
+            // The meshes of a character often use the same names for their morph targets, for example "blink" for the face and for the eyelashes
+            const mesh = this.meshes.find((m) => m.morphTargetManager?.getTargetByName(target.name) === target);
+            const meshInScene = mesh && scene.meshes.find((m) => m.name === mesh.name && m.morphTargetManager?.getTargetByName(name));
+            return meshInScene?.morphTargetManager!.getTargetByName(name) ?? scene.getMorphTargetByName(name);
+        }
+
+        if (this.materials.indexOf(target) !== -1) {
+            return scene.getMaterialByName(name);
+        }
+
+        // Nodes of different types can have the same name, for example a camera and the transform node that moves it
+        let node: Nullable<Node> = null;
+        if (target instanceof Camera) {
+            node = scene.getCameraByName(name);
+        } else if (target instanceof Light) {
+            node = scene.getLightByName(name);
+        } else if (targetProperty === "_matrix") {
+            node = scene.getBoneByName(name);
+        } else if (targetProperty === "position" || targetProperty === "rotationQuaternion" || targetProperty === "scaling" || !(target instanceof AbstractMesh)) {
+            node = scene.getTransformNodeByName(name);
+        }
+
+        return node ?? scene.getNodeByName(name);
+    }
+
+    /**
      * Merge animations (direct and animation groups) from this asset container into a scene
      * @param scene is the instance of BABYLON.Scene to append to (default: last created scene)
      * @param animatables set of animatables to retarget to a node from the scene
@@ -1223,9 +1259,6 @@ export class AssetContainer extends AbstractAssetContainer {
         const _targetConverter = targetConverter
             ? targetConverter
             : (target: any) => {
-                  let node: any;
-
-                  const targetProperty = target.animations.length ? target.animations[0].targetProperty : "";
                   /*
               BabylonJS adds special naming to targets that are children of nodes.
               This name attempts to remove that special naming to get the parent nodes name in case the target
@@ -1236,26 +1269,14 @@ export class AssetContainer extends AbstractAssetContainer {
           */
                   const name = target.name.split(".").join("").split("_primitive")[0];
 
-                  switch (targetProperty) {
-                      case "position":
-                      case "rotationQuaternion":
-                          node = scene.getTransformNodeByName(target.name) || scene.getTransformNodeByName(name);
-                          break;
-                      case "influence":
-                          node = scene.getMorphTargetByName(target.name) || scene.getMorphTargetByName(name);
-                          break;
-                      default:
-                          node = scene.getNodeByName(target.name) || scene.getNodeByName(name);
-                  }
-
-                  return node;
+                  return this._getAnimationTargetByName(scene, target, target.name) || this._getAnimationTargetByName(scene, target, name);
               };
 
         // Copy new node animations
         const nodesInAC = this.getNodes();
         for (const nodeInAC of nodesInAC) {
             const nodeInScene = _targetConverter(nodeInAC);
-            if (nodeInScene !== null) {
+            if (nodeInScene) {
                 // Remove old animations with same target property as a new one
                 for (const animationInAC of nodeInAC.animations) {
                     // Doing treatment on an array for safety measure
@@ -1281,7 +1302,22 @@ export class AssetContainer extends AbstractAssetContainer {
         const animationGroups = this.animationGroups.slice();
         for (const animationGroupInAC of animationGroups) {
             // Clone the animation group and all its animatables
-            newAnimationGroups.push(animationGroupInAC.clone(animationGroupInAC.name, _targetConverter));
+            const newAnimationGroup = animationGroupInAC.clone(animationGroupInAC.name, _targetConverter);
+            newAnimationGroups.push(newAnimationGroup);
+
+            // An animation without a target would prevent the whole group from starting
+            const targetedAnimations = newAnimationGroup.targetedAnimations;
+            const missingTargets = animationGroupInAC.targetedAnimations
+                .filter((_, index) => !targetedAnimations[index].target)
+                .map((targetedAnimation) => targetedAnimation.target.name);
+            for (let index = targetedAnimations.length - 1; index >= 0; index--) {
+                if (!targetedAnimations[index].target) {
+                    targetedAnimations.splice(index, 1);
+                }
+            }
+            if (missingTargets.length && !targetConverter) {
+                Logger.Warn(`The scene has no targets for these animations of the group "${animationGroupInAC.name}": ${Array.from(new Set(missingTargets)).join(", ")}`);
+            }
 
             // Remove animatables related to the asset container
             for (const animatable of animationGroupInAC.animatables) {
