@@ -1,4 +1,6 @@
 import { NullEngine } from "core/Engines/nullEngine";
+import { Material } from "core/Materials/material";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
 import { Mesh } from "core/Meshes/mesh";
@@ -487,6 +489,57 @@ describe("HavokPlugin setShape", () => {
     it("does nothing for a body that holds no Havok body", () => {
         expect(setShape(createBody(0, undefined, []))).toEqual([]);
         expect(setShape(createBody(2, null, []))).toEqual([]);
+    });
+});
+
+describe("HavokPlugin mesh shapes", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    function createTriangles(mesh: Mesh): number[] {
+        let triangles: number[] = [];
+        const hknp = {
+            HEAPU8: new Uint8Array(1024),
+            _malloc: vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(512),
+            _free: vi.fn(),
+            HP_Shape_CreateMesh: vi.fn((_vertices: number, _numVertices: number, offset: number, numTriangles: number) => {
+                triangles = Array.from(new Int32Array(hknp.HEAPU8.buffer, offset, numTriangles * 3));
+                return [0, [1n]];
+            }),
+        };
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), { _hknp: hknp, _shapes: new Map() }) as HavokPlugin;
+        plugin.initShape({} as any, PhysicsShapeType.MESH, { mesh });
+        return triangles;
+    }
+
+    // Two triangles like the glTF loader creates them for a primitive without indices
+    function createUnindexedMesh(): Mesh {
+        const mesh = new Mesh("floor", scene);
+        mesh.isUnIndexed = true;
+        mesh.setVerticesData("position", [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0]);
+        return mesh;
+    }
+
+    it("has the triangles of a mesh without an index buffer", () => {
+        expect(createTriangles(createUnindexedMesh())).toEqual([2, 1, 0, 5, 4, 3]);
+    });
+
+    it("has no triangles for a point cloud", () => {
+        const mesh = createUnindexedMesh();
+        mesh.material = new StandardMaterial("points", scene);
+        mesh.material.fillMode = Material.PointListDrawMode;
+
+        expect(createTriangles(mesh)).toEqual([]);
     });
 });
 

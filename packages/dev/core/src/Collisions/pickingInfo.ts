@@ -224,9 +224,11 @@ export class PickingInfo {
             return null;
         }
 
-        let uv0 = Vector2.FromArray(uvs, indices[this.faceId * 3] * 2);
-        let uv1 = Vector2.FromArray(uvs, indices[this.faceId * 3 + 1] * 2);
-        let uv2 = Vector2.FromArray(uvs, indices[this.faceId * 3 + 2] * 2);
+        // An unindexed mesh has no indices, its faces are made of consecutive vertices
+        const firstIndex = this.faceId * 3;
+        let uv0 = Vector2.FromArray(uvs, (indices.length ? indices[firstIndex] : firstIndex) * 2);
+        let uv1 = Vector2.FromArray(uvs, (indices.length ? indices[firstIndex + 1] : firstIndex + 1) * 2);
+        let uv2 = Vector2.FromArray(uvs, (indices.length ? indices[firstIndex + 2] : firstIndex + 2) * 2);
 
         uv0 = uv0.scale(this.bu);
         uv1 = uv1.scale(this.bv);

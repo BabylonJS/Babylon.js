@@ -1760,6 +1760,20 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     }
 
     /**
+     * Gets the indices of the triangles of the mesh, also if it is drawn without an index buffer (a glTF primitive without indices, for example)
+     * @internal
+     */
+    public _getTriangleIndices(): IndicesArray {
+        const indices = this.getIndices() ?? [];
+        // The fill modes above draw points, lines, strips and fans
+        const isTriangleList = (this.material?.fillMode ?? Constants.MATERIAL_TriangleFillMode) <= Constants.MATERIAL_PointFillMode;
+        if (indices.length === 0 && this._unIndexed && isTriangleList) {
+            return Array.from({ length: this.getTotalVertices() }, (_, index) => index);
+        }
+        return indices;
+    }
+
+    /**
      * Returns the array of the requested vertex data kind. Implemented by child classes
      * @param kind defines the vertex data kind to use
      * @returns null
@@ -2938,7 +2952,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         if (!data.facetPartitioning) {
             data.facetPartitioning = new Array<number[]>();
         }
-        data.facetNb = ((<IndicesArray>this.getIndices()).length / 3) | 0;
+        data.facetNb = (this._getTriangleIndices().length / 3) | 0;
         data.partitioningSubdivisions = data.partitioningSubdivisions ? data.partitioningSubdivisions : 10; // default nb of partitioning subdivisions = 10
         data.partitioningBBoxRatio = data.partitioningBBoxRatio ? data.partitioningBBoxRatio : 1.01; // default ratio 1.01 = the partitioning is 1% bigger than the bounding box
         for (let f = 0; f < data.facetNb; f++) {
@@ -2962,7 +2976,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             this._initFacetData();
         }
         const positions = this.getVerticesData(VertexBuffer.PositionKind);
-        const indices = this.getIndices();
+        const indices = this._getTriangleIndices();
         const normals = this.getVerticesData(VertexBuffer.NormalKind)?.slice();
         const bInfo = this.getBoundingInfo();
 
@@ -2975,16 +2989,16 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
                 data.depthSortedIndices = new Uint32Array(indices);
             } else {
                 let needs32bits = false;
-                for (let i = 0; i < indices!.length; i++) {
-                    if (indices![i] > 65535) {
+                for (let i = 0; i < indices.length; i++) {
+                    if (indices[i] > 65535) {
                         needs32bits = true;
                         break;
                     }
                 }
                 if (needs32bits) {
-                    data.depthSortedIndices = new Uint32Array(indices!);
+                    data.depthSortedIndices = new Uint32Array(indices);
                 } else {
-                    data.depthSortedIndices = new Uint16Array(indices!);
+                    data.depthSortedIndices = new Uint16Array(indices);
                 }
             }
             data.facetDepthSortFunction = function (f1, f2) {
@@ -3040,9 +3054,9 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             const l = (data.depthSortedIndices.length / 3) | 0;
             for (let f = 0; f < l; f++) {
                 const sind = data.depthSortedFacets[f].ind;
-                data.depthSortedIndices[f * 3] = indices![sind];
-                data.depthSortedIndices[f * 3 + 1] = indices![sind + 1];
-                data.depthSortedIndices[f * 3 + 2] = indices![sind + 2];
+                data.depthSortedIndices[f * 3] = indices[sind];
+                data.depthSortedIndices[f * 3 + 1] = indices[sind + 1];
+                data.depthSortedIndices[f * 3 + 2] = indices[sind + 2];
             }
             this.updateIndices(data.depthSortedIndices, undefined, true);
         }
@@ -3305,7 +3319,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      */
     public createNormals(updatable: boolean): AbstractMesh {
         const positions = this.getVerticesData(VertexBuffer.PositionKind);
-        const indices = this.getIndices();
+        const indices = this._getTriangleIndices();
         let normals: FloatArray;
 
         if (this.isVerticesDataPresent(VertexBuffer.NormalKind)) {

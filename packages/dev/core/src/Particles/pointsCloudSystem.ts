@@ -236,7 +236,7 @@ export class PointsCloudSystem implements IDisposable {
         const diameter = 2 * boundInfo.boundingSphere.radius;
 
         let meshPos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
-        const meshInd = <IndicesArray>mesh.getIndices();
+        const meshInd = mesh._getTriangleIndices();
         const meshUV = <FloatArray>mesh.getVerticesData(VertexBuffer.UVKind + (uvSetIndex ? uvSetIndex + 1 : ""));
         const meshCol = <FloatArray>mesh.getVerticesData(VertexBuffer.ColorKind);
 
@@ -656,7 +656,7 @@ export class PointsCloudSystem implements IDisposable {
         }
 
         const meshPos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
-        const meshInd = <IndicesArray>mesh.getIndices();
+        const meshInd = mesh._getTriangleIndices();
 
         this._groups.push(this._groupCounter);
         const pointsGroup = new PointsGroup(this._groupCounter, null);
@@ -702,7 +702,7 @@ export class PointsCloudSystem implements IDisposable {
         }
 
         const meshPos = <FloatArray>mesh.getVerticesData(VertexBuffer.PositionKind);
-        const meshInd = <IndicesArray>mesh.getIndices();
+        const meshInd = mesh._getTriangleIndices();
 
         this._groups.push(this._groupCounter);
         const pointsGroup = new PointsGroup(this._groupCounter, null);

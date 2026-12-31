@@ -2220,9 +2220,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
         const positions = mesh.getVerticesData(VertexBuffer.PositionKind);
         const normals = mesh.getVerticesData(VertexBuffer.NormalKind);
-        const indices = mesh.getIndices();
+        const indices = mesh._getTriangleIndices();
 
-        if (!positions || !indices) {
+        if (!positions) {
             return;
         }
 

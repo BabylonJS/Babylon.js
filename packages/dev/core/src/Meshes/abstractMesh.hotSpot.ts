@@ -29,7 +29,7 @@ export function CreateHotSpotQueryForPickingInfo(pickingInfo: PickingInfo): HotS
     const base = pickingInfo.faceId * 3;
 
     return {
-        pointIndex: indices ? [indices[base], indices[base + 1], indices[base + 2]] : [base, base + 1, base + 2],
+        pointIndex: indices?.length ? [indices[base], indices[base + 1], indices[base + 2]] : [base, base + 1, base + 2],
         barycentric: [pickingInfo.bu, pickingInfo.bv, 1 - pickingInfo.bu - pickingInfo.bv],
     };
 }

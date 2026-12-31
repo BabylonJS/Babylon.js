@@ -1,6 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
-import { type Nullable, type IndicesArray, type FloatArray } from "../../types";
+import { type Nullable, type FloatArray } from "../../types";
 import { Vector3, Matrix, Vector2, TmpVectors } from "../../Maths/math.vector.pure";
 import { Lerp } from "../../Maths/math.scalar.functions";
 import { Mesh } from "../mesh.pure";
@@ -74,7 +74,7 @@ export function CreateDecal(
     const hasMorphTargets = !!sourceMesh.morphTargetManager?.numTargets;
     const useLocalComputation = options.localMode || hasSkeleton;
 
-    const indices = <IndicesArray>sourceMesh.getIndices();
+    const indices = sourceMesh._getTriangleIndices();
     const positions = hasSkeleton || hasMorphTargets ? sourceMesh.getPositionData(true, true) : sourceMesh.getVerticesData(VertexBuffer.PositionKind);
     const normals = hasSkeleton || hasMorphTargets ? sourceMesh.getNormalsData(true, true) : sourceMesh.getVerticesData(VertexBuffer.NormalKind);
     const localPositions = useLocalComputation ? (hasSkeleton ? sourceMesh.getVerticesData(VertexBuffer.PositionKind) : positions) : null;

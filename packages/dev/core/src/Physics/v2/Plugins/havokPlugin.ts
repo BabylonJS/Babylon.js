@@ -131,19 +131,17 @@ class MeshAccumulator {
         }
 
         if (this._collectIndices) {
-            const meshIndices = mesh.getIndices();
-            if (meshIndices) {
-                for (let i = 0; i < meshIndices.length; i += 3) {
-                    // Havok wants the correct triangle winding to enable the interior triangle optimization
-                    if (this._isRightHanded) {
-                        this._indices.push(meshIndices[i + 0] + indexOffset);
-                        this._indices.push(meshIndices[i + 1] + indexOffset);
-                        this._indices.push(meshIndices[i + 2] + indexOffset);
-                    } else {
-                        this._indices.push(meshIndices[i + 2] + indexOffset);
-                        this._indices.push(meshIndices[i + 1] + indexOffset);
-                        this._indices.push(meshIndices[i + 0] + indexOffset);
-                    }
+            const meshIndices = mesh._getTriangleIndices();
+            for (let i = 0; i < meshIndices.length; i += 3) {
+                // Havok wants the correct triangle winding to enable the interior triangle optimization
+                if (this._isRightHanded) {
+                    this._indices.push(meshIndices[i + 0] + indexOffset);
+                    this._indices.push(meshIndices[i + 1] + indexOffset);
+                    this._indices.push(meshIndices[i + 2] + indexOffset);
+                } else {
+                    this._indices.push(meshIndices[i + 2] + indexOffset);
+                    this._indices.push(meshIndices[i + 1] + indexOffset);
+                    this._indices.push(meshIndices[i + 0] + indexOffset);
                 }
             }
         }
