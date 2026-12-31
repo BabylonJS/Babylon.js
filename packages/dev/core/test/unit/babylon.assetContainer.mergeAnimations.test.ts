@@ -155,6 +155,17 @@ describe("AssetContainer.mergeAnimationsTo", () => {
         expect(group.targetedAnimations.map((targetedAnimation) => targets.indexOf(targetedAnimation.target))).toEqual([0, 1, 2, 3, 4]);
     });
 
+    it.each(["position", "scaling"])("animates the %s of the mesh when a transform node has the same name", (property) => {
+        // For example a pivot that the application adds to the model
+        const pivot = new TransformNode("door", scene);
+        const door = new Mesh("door", scene);
+        door.parent = pivot;
+
+        const group = mergeClip([[new Mesh("door", clipScene), vector3(property, 3)]]);
+
+        expect(group.targetedAnimations[0].target).toBe(door);
+    });
+
     it("plays the animations that have a target when others have none", () => {
         const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
         const arm = new TransformNode("arm", scene);

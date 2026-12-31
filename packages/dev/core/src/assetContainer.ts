@@ -1232,7 +1232,9 @@ export class AssetContainer extends AbstractAssetContainer {
             node = scene.getLightByName(name);
         } else if (targetProperty === "_matrix") {
             node = scene.getBoneByName(name);
-        } else if (targetProperty === "position" || targetProperty === "rotationQuaternion" || targetProperty === "scaling" || !(target instanceof AbstractMesh)) {
+        } else if (target instanceof AbstractMesh) {
+            node = scene.getMeshByName(name);
+        } else {
             node = scene.getTransformNodeByName(name);
         }
 
