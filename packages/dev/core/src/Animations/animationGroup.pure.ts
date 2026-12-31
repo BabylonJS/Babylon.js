@@ -1139,8 +1139,6 @@ export class AnimationGroup implements IDisposable {
     public clone(newName: string, targetConverter?: (oldTarget: any) => any, cloneAnimations = false, cloneAnimationKeys = false): AnimationGroup {
         const newGroup = new AnimationGroup(newName || this.name, this._scene, this._weight, this._playOrder);
 
-        newGroup._from = this.from;
-        newGroup._to = this.to;
         newGroup._speedRatio = this.speedRatio;
         newGroup._loopAnimation = this.loopAnimation;
         newGroup._isAdditive = this.isAdditive;
@@ -1155,6 +1153,10 @@ export class AnimationGroup implements IDisposable {
                 targetConverter ? targetConverter(targetAnimation.target) : targetAnimation.target
             );
         }
+
+        // Set after adding the animations, which extends the range to all their keys
+        newGroup._from = this.from;
+        newGroup._to = this.to;
 
         return newGroup;
     }

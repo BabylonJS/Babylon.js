@@ -91,6 +91,40 @@ describe("Animation.clone", () => {
             expect(clone.getEasingFunction()).toBe(easingFunction);
         });
 
+        it("keeps the range of the group in AnimationGroup.clone when it is shorter than the animations", () => {
+            const group = CreateGroup();
+            group.from = 2;
+            group.to = 4;
+            const target = new TransformNode("target", scene);
+
+            const clone = group.clone("clone", () => target);
+
+            expect([clone.from, clone.to]).toEqual([2, 4]);
+            clone.start();
+            scene._animate(0);
+            scene._animate(1000);
+            // It stops at frame 4, where the value is 10 * 0.4^3, not at the last key
+            expect(target.position.x).toBeCloseTo(0.64);
+        });
+
+        it("keeps the range of the group in AnimationGroup.clone when it is longer than the animations", () => {
+            const group = CreateGroup();
+            group.from = -5;
+            group.to = 20;
+
+            const clone = group.clone("clone");
+
+            expect([clone.from, clone.to]).toEqual([-5, 20]);
+        });
+
+        it("takes the range of the animations added to the clone of an empty group", () => {
+            const clone = new AnimationGroup("empty", scene).clone("clone");
+
+            clone.addTargetedAnimation(animation, new TransformNode("node", scene));
+
+            expect([clone.from, clone.to]).toEqual([0, 10]);
+        });
+
         it("keeps the easing function in AnimationGroup.ClipKeys", () => {
             const clipped = AnimationGroup.ClipKeys(CreateGroup(), 0, 1, "clipped").targetedAnimations[0].animation;
 
