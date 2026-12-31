@@ -1977,6 +1977,13 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         // Create plugins in targetMaterial in case they don't exist
         this._serializePlugins(serializationObject);
 
+        // copyTo clones the textures. If they were parsed too, it would replace textures that nothing can dispose afterwards
+        if (this.pluginManager) {
+            for (const plugin of this.pluginManager._plugins) {
+                SerializationHelper._DeleteTextures(serializationObject.plugins[plugin.getClassName()], plugin);
+            }
+        }
+
         Material._ParsePlugins(serializationObject, targetMaterial, this._scene, rootUrl);
 
         // Copy the properties of the current plugins to the cloned material's plugins
