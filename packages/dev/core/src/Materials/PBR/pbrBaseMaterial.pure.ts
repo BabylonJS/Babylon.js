@@ -1,7 +1,7 @@
 /** This file must only contain pure code and pure imports */
 
 /* eslint-disable @typescript-eslint/naming-convention */
-import { expandToProperty } from "../../Misc/decorators";
+import { expandToProperty, serialize } from "../../Misc/decorators";
 import { Logger } from "../../Misc/logger";
 import { SmartArray } from "../../Misc/smartArray";
 import { GetEnvironmentBRDFTexture } from "../../Misc/brdfTextureTools";
@@ -778,24 +778,30 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     /**
      * Enables realtime filtering on the texture.
      */
+    @serialize()
     public get realTimeFiltering() {
         return this._realTimeFiltering;
     }
     public set realTimeFiltering(b: boolean) {
-        this._realTimeFiltering = b;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._realTimeFiltering !== b) {
+            this._realTimeFiltering = b;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     private _realTimeFilteringQuality: number = Constants.TEXTURE_FILTERING_QUALITY_LOW;
     /**
      * Quality switch for realtime filtering
      */
+    @serialize()
     public get realTimeFilteringQuality(): number {
         return this._realTimeFilteringQuality;
     }
     public set realTimeFilteringQuality(n: number) {
-        this._realTimeFilteringQuality = n;
-        this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        if (this._realTimeFilteringQuality !== n) {
+            this._realTimeFilteringQuality = n;
+            this.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
     }
 
     /**
