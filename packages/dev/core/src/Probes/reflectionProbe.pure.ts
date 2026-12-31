@@ -1,6 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
-import { serializeAsMeshReference, serializeAsVector3 } from "../Misc/decorators";
+import { serialize, serializeAsMeshReference, serializeAsVector3 } from "../Misc/decorators";
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { Matrix, Vector3 } from "../Maths/math.vector.pure";
@@ -174,6 +174,7 @@ export class ReflectionProbe {
     }
 
     /** Gets or sets the number of samples to use for multi-sampling (0 by default). Required WebGL2 */
+    @serialize()
     public get samples(): number {
         return this._renderTargetTexture.samples;
     }
@@ -183,6 +184,7 @@ export class ReflectionProbe {
     }
 
     /** Gets or sets the refresh rate to use (on every frame by default) */
+    @serialize()
     public get refreshRate(): number {
         return this._renderTargetTexture.refreshRate;
     }
