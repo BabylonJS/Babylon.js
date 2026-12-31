@@ -571,18 +571,23 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
      * @returns the elements with their properties
      */
     private static _ParsePlyElements(header: string): IPlyElement[] {
+        const sizes = GaussianSplattingMesh._PlyTypeSizes;
         const elements: IPlyElement[] = [];
         for (const line of header.split("\n")) {
             const words = line.split(" ");
             if (words[0] === "element") {
-                elements.push({ name: words[1], count: parseInt(words[2]), properties: [] });
+                const count = parseInt(words[2]);
+                if (!(count >= 0)) {
+                    throw new Error(`Invalid count in the PLY header: ${line}`);
+                }
+                elements.push({ name: words[1], count, properties: [] });
             } else if (words[0] === "property") {
                 // "property <type> <name>" or "property list <count type> <type> <name>"
                 const [name, type, countType] = words[1] === "list" ? [words[4], words[3], words[2]] : [words[2], words[1]];
-                elements[elements.length - 1]?.properties.push({ name, type, countType });
-                if (!GaussianSplattingMesh._PlyTypeSizes[type]) {
-                    Logger.Warn(`Unsupported property type: ${type}.`);
+                if (!sizes[type] || !sizes[countType ?? type]) {
+                    throw new Error(`Unsupported type in the PLY header: ${line}`);
                 }
+                elements[elements.length - 1]?.properties.push({ name, type, countType });
             }
         }
         return elements;
@@ -652,6 +657,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
      */
     private static _ReadPlyFacesAndMetadata(view: DataView, elements: IPlyElement[], positions: Float32Array): { faces: number[]; metaData: Partial<IParsedSplat> } {
         const sizes = GaussianSplattingMesh._PlyTypeSizes;
+        const vertexCount = positions.length / 8;
         const faces: number[] = [];
         const metaData: Partial<IParsedSplat> = {};
         let offset = 0;
@@ -682,7 +688,13 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                             }
                         }
                         if (property === corners) {
-                            const readCorner = (corner: number) => SPLATFileLoader._ReadPlyValue(view, type, offset + corner * sizes[type]);
+                            const readCorner = (corner: number) => {
+                                const vertex = SPLATFileLoader._ReadPlyValue(view, type, offset + corner * sizes[type]);
+                                if (!(vertex >= 0 && vertex < vertexCount)) {
+                                    throw new Error(`PLY face ${row} uses vertex ${vertex}, but there are only ${vertexCount} vertices.`);
+                                }
+                                return vertex;
+                            };
                             if (valueCount === 3) {
                                 faces.push(readCorner(2), readCorner(1), readCorner(0)); // change face winding
                             } else {
@@ -702,7 +714,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
             if (properties.length) {
                 const { type } = properties[0];
                 const readValue = (index = 0) => SPLATFileLoader._ReadPlyValue(view, type, offset + index * sizes[type]);
-                if (name === "safe_orbit_camera_elevation_min_max_radians") {
+                if (name === "safe_orbit_camera_elevation_min_max_radians" && count * rowLength >= 2 * sizes[type]) {
                     metaData.safeOrbitCameraElevationMinMax = [readValue(0), readValue(1)];
                 } else if (name === "safe_orbit_camera_radius_min") {
                     metaData.safeOrbitCameraRadiusMin = readValue();
