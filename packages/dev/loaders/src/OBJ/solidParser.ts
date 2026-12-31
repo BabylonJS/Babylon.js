@@ -103,6 +103,7 @@ export class SolidParser {
     private _pushTriangle: (faces: Array<string>, faceIndex: number) => void;
     private _handednessSign: number;
     private _hasLineData: boolean = false; //If this mesh has line segment(l) data
+    private _lineElements: Array<string> = []; //The line elements of the current mesh, with two vertices each
 
     /**
      * Creates a new SolidParser
@@ -455,9 +456,49 @@ export class SolidParser {
             .join(" ");
     }
 
+    private _addObjMesh(name: string, materialName: string, isObject: boolean) {
+        this._meshesFromObj.push({ name, indices: null, positions: null, normals: null, uvs: null, colors: null, materialName, isObject });
+        this._hasMeshes = true;
+    }
+
+    /**
+     * Set the data for the line elements of the last mesh.
+     * Lines are drawn with a wireframe material, so they get a mesh of their own when the last mesh has faces.
+     */
+    private _addLineElements() {
+        const lineElements = this._lineElements;
+        if (lineElements.length === 0) {
+            return;
+        }
+        this._lineElements = [];
+
+        if (this._indicesForBabylon.length > 0) {
+            this._addPreviousObjMesh();
+            this._addObjMesh(this._handledMesh.name + "_lines", this._handledMesh.materialName, false);
+        }
+
+        for (const lineElement of lineElements) {
+            const points = lineElement.split(" ").slice(1); // ["1", "2"], ["1/1", "2/2"] or ["1/1/1", "2/2/2"]
+            switch (points[0].split("/").length) {
+                case 1:
+                    this._setDataForCurrentFaceWithPattern1(points, 0);
+                    break;
+                case 2:
+                    this._setDataForCurrentFaceWithPattern2(points, 0);
+                    break;
+                default:
+                    this._setDataForCurrentFaceWithPattern3(points, 0);
+                    break;
+            }
+        }
+        this._hasLineData = true;
+    }
+
     private _addPreviousObjMesh() {
         //Check if it is not the first mesh. Otherwise we don't have data.
         if (this._meshesFromObj.length > 0) {
+            this._addLineElements();
+
             //Get the previous mesh for applying the data about the faces
             //=> in obj file, faces definition append after the name of the mesh
             this._handledMesh = this._meshesFromObj[this._meshesFromObj.length - 1];
@@ -731,49 +772,13 @@ export class SolidParser {
 
                 // Define a mesh or an object
                 // Each time this keyword is analyzed, create a new Object with all data for creating a babylonMesh
-            } else if ((result = SolidParser.LinePattern1.exec(line)) !== null) {
-                //Value of result
-                //["l 1 2"]
-
-                //Set the data for this face
-                this._setDataForCurrentFaceWithPattern1(
-                    result[1].trim().split(" "), // ["1", "2"]
-                    0
-                );
-                this._hasLineData = true;
-
-                // Define a mesh or an object
-                // Each time this keyword is analyzed, create a new Object with all data for creating a babylonMesh
-            } else if ((result = SolidParser.LinePattern2.exec(line)) !== null) {
-                //Value of result
-                //["l 1/1 2/2"]
-
-                //Set the data for this face
-                this._setDataForCurrentFaceWithPattern2(
-                    result[1].trim().split(" "), // ["1/1", "2/2"]
-                    0
-                );
-                this._hasLineData = true;
-
-                // Define a mesh or an object
-                // Each time this keyword is analyzed, create a new Object with all data for creating a babylonMesh
+            } else if (SolidParser.LinePattern1.test(line) || SolidParser.LinePattern2.test(line) || SolidParser.LinePattern3.test(line)) {
+                //The data for the lines is set once all the faces of the mesh are read
+                this._lineElements.push(line);
             } else if ((result = SolidParser._GetZbrushMRGB(line, !this._loadingOptions.importVertexColors))) {
                 for (const element of result) {
                     this._extColors.push(element);
                 }
-            } else if ((result = SolidParser.LinePattern3.exec(line)) !== null) {
-                //Value of result
-                //["l 1/1/1 2/2/2"]
-
-                //Set the data for this face
-                this._setDataForCurrentFaceWithPattern3(
-                    result[1].trim().split(" "), // ["1/1/1", "2/2/2"]
-                    0
-                );
-                this._hasLineData = true;
-
-                // Define a mesh or an object
-                // Each time this keyword is analyzed, create a new Object with all data for creating a babylonMesh
             } else if (SolidParser.GroupDescriptor.test(line) || SolidParser.ObjectDescriptor.test(line)) {
                 // Create a new mesh corresponding to the name of the group.
                 // Definition of the mesh
@@ -846,8 +851,15 @@ export class SolidParser {
                 Logger.Log("Unhandled expression at line : " + line);
             }
         }
+        if (!this._hasMeshes && this._lineElements.length > 0) {
+            // Without any o or g keyword, the lines need a mesh as well
+            this._addObjMesh(Geometry.RandomId(), this._materialNameFromObj, true);
+        }
+
         // At the end of the file, add the last mesh into the meshesFromObj array
         if (this._hasMeshes) {
+            this._addLineElements();
+
             // Set the data for the last mesh
             this._handledMesh = this._meshesFromObj[this._meshesFromObj.length - 1];
 
