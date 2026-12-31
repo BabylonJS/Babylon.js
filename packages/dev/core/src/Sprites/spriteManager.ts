@@ -316,6 +316,7 @@ export class SpriteManager implements ISpriteManager {
     private _onDisposeObserver: Nullable<Observer<SpriteManager>>;
     private _fromPacked: boolean;
     private _scene: InternalSpriteAugmentedScene;
+    private readonly _sceneReadyCheck = { isReady: () => !this._scene.spritesEnabled || this.sprites.length === 0 || this._isPackedDataReady() };
 
     /**
      * Creates a new sprite manager
@@ -379,6 +380,7 @@ export class SpriteManager implements ISpriteManager {
 
         if (this._fromPacked) {
             this._makePacked(imgUrl, spriteJSON);
+            this._scene.addIsReadyCheck(this._sceneReadyCheck);
         }
 
         this._scene._onNewSpriteManagerAddedObservable?.notifyObservers(this);
@@ -661,10 +663,14 @@ export class SpriteManager implements ISpriteManager {
         if (this.sprites.length === 0) {
             return true;
         }
-        if (this._fromPacked && (!this._packedAndReady || !this._spriteMap || !this._cellData)) {
+        if (!this._isPackedDataReady()) {
             return false;
         }
         return this._spriteRenderer.isReady();
+    }
+
+    private _isPackedDataReady(): boolean {
+        return !this._fromPacked || (this._packedAndReady && !!this._spriteMap && !!this._cellData);
     }
 
     /**
@@ -672,7 +678,7 @@ export class SpriteManager implements ISpriteManager {
      */
     public render(): void {
         // Check
-        if (this._fromPacked && (!this._packedAndReady || !this._spriteMap || !this._cellData)) {
+        if (!this._isPackedDataReady()) {
             return;
         }
 
@@ -716,6 +722,7 @@ export class SpriteManager implements ISpriteManager {
         }
 
         this._textureContent = null;
+        this._scene.removeIsReadyCheck(this._sceneReadyCheck);
 
         // Remove from scene
         if (this._scene.spriteManagers) {
