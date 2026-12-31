@@ -5833,6 +5833,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Layer mask
         serializationObject.layerMask = this.layerMask;
 
+        // Rendering group
+        serializationObject.renderingGroupId = this.renderingGroupId;
+
         // Alpha
         serializationObject.alphaIndex = this.alphaIndex;
         serializationObject.hasVertexAlpha = this.hasVertexAlpha;
@@ -5841,6 +5844,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         serializationObject.overlayAlpha = this.overlayAlpha;
         serializationObject.overlayColor = this.overlayColor.asArray();
         serializationObject.renderOverlay = this.renderOverlay;
+
+        // Outline
+        serializationObject.outlineWidth = this.outlineWidth;
+        serializationObject.outlineColor = this.outlineColor.asArray();
+        // Without the outline renderer, a loaded value is only in the internal data (see Parse)
+        serializationObject.renderOutline = this.renderOutline ?? this._internalAbstractMeshDataInfo._renderOutline;
 
         // Fog
         serializationObject.applyFog = this.applyFog;
@@ -6164,6 +6173,28 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (parsedMesh.renderOverlay !== undefined) {
             mesh.renderOverlay = parsedMesh.renderOverlay;
+        }
+
+        // Outline
+        if (parsedMesh.outlineWidth !== undefined) {
+            mesh.outlineWidth = parsedMesh.outlineWidth;
+        }
+
+        if (parsedMesh.outlineColor !== undefined) {
+            mesh.outlineColor = Color3.FromArray(parsedMesh.outlineColor);
+        }
+
+        if (parsedMesh.renderOutline !== undefined) {
+            // The outline renderer is optional. Setting the property without it would hide the accessor that it defines later
+            mesh._internalAbstractMeshDataInfo._renderOutline = parsedMesh.renderOutline;
+            if (parsedMesh.renderOutline && _IsSideEffectImplemented(scene.getOutlineRenderer)) {
+                scene.getOutlineRenderer();
+            }
+        }
+
+        // Rendering group
+        if (parsedMesh.renderingGroupId !== undefined) {
+            mesh.renderingGroupId = parsedMesh.renderingGroupId;
         }
 
         // Geometry
