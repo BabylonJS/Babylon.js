@@ -708,7 +708,9 @@ function ProcessLateAnimationBindings(scene: Scene): void {
             } else {
                 const quaternionMode = originalValue.w !== undefined;
                 if (quaternionMode) {
-                    finalValue = ProcessLateAnimationBindingsForQuaternions(holder, finalValue || Quaternion.Identity());
+                    // The rotation of the target can be the current value of one of these animations, so it must not change before all of them are read
+                    finalValue ||= Quaternion.Identity();
+                    finalValue.copyFrom(ProcessLateAnimationBindingsForQuaternions(holder, TmpVectors.Quaternion[1].copyFrom(finalValue)));
                 } else {
                     let startIndex = 0;
                     let normalizer = 1.0;
