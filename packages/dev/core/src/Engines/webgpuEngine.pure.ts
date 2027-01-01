@@ -1851,7 +1851,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
             this._initializeContextAndSwapChain();
             this._initializeMainAttachments();
-            this.resize();
+            if (!this._contextWasLost) {
+                // The canvas keeps its size when the device is lost: the application may have set it with setSize
+                this.resize();
+            }
 
             const hasUnpremultipliedBug = await awaitCancellableAsync(this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive));
             if (!isCurrentInitActive()) {
