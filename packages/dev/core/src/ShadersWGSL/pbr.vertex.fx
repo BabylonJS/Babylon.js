@@ -125,7 +125,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #ifdef MULTIVIEW
     // the eye rendered, for the fragment stage, and its position (see multiviewEyeDeclaration)
     vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
-    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u).xyz;
+    multiviewEyePosition = select(scene.vEyePositionL, scene.vEyePositionR, vertexInputs.viewIndex != 0u).xyz;
 #endif
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN

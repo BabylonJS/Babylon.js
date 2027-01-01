@@ -823,12 +823,12 @@ function MatchOptionalSwizzle(code: string, pos: number): { swizzle: string; nex
 
 /**
  * Replaces standalone multiview eye-selection expressions outside comments:
- *   - `select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)`
- *   - `select(scene.vEyePosition, scene.vEyePositionR, 0u != fragmentInputs.vEyeLayer)`
- *   - `select(scene.vEyePositionR, scene.vEyePosition, fragmentInputs.vEyeLayer == 0u)`
- *   - `select(scene.vEyePositionR, scene.vEyePosition, 0u == fragmentInputs.vEyeLayer)`
+ *   - `select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)`
+ *   - `select(scene.vEyePositionL, scene.vEyePositionR, 0u != fragmentInputs.vEyeLayer)`
+ *   - `select(scene.vEyePositionR, scene.vEyePositionL, fragmentInputs.vEyeLayer == 0u)`
+ *   - `select(scene.vEyePositionR, scene.vEyePositionL, 0u == fragmentInputs.vEyeLayer)`
  * (also supporting `0` in place of `0u`, optional parens around the condition, and identical
- * component swizzles on both eye arguments such as `select(scene.vEyePosition.xyz, scene.vEyePositionR.xyz, ...)`).
+ * component swizzles on both eye arguments such as `select(scene.vEyePositionL.xyz, scene.vEyePositionR.xyz, ...)`).
  * @param code WGSL fragment shader source
  * @param replacement replacement expression (e.g. `fragmentInputs.vEyePositionVertex_`)
  * @returns updated WGSL source, whether any multiview select was replaced, and whether every replaced
@@ -864,7 +864,7 @@ function ReplaceMultiviewEyeSelectOutsideComments(code: string, replacement: str
                 const openParen = SkipWGSLSpaceAndComments(code, i);
                 if (openParen < code.length && code[openParen] === "(") {
                     const arg0Start = SkipWGSLSpaceAndComments(code, openParen + 1);
-                    let arg0End = MatchStandaloneMemberChain(code, arg0Start, "scene", "vEyePosition");
+                    let arg0End = MatchStandaloneMemberChain(code, arg0Start, "scene", "vEyePositionL");
                     let leftFirst = true;
                     if (arg0End === -1) {
                         arg0End = MatchStandaloneMemberChain(code, arg0Start, "scene", "vEyePositionR");
@@ -875,7 +875,7 @@ function ReplaceMultiviewEyeSelectOutsideComments(code: string, replacement: str
                         const comma1 = SkipWGSLSpaceAndComments(code, swizzle0.next);
                         if (comma1 < code.length && code[comma1] === ",") {
                             const arg1Start = SkipWGSLSpaceAndComments(code, comma1 + 1);
-                            const arg1End = MatchStandaloneMemberChain(code, arg1Start, "scene", leftFirst ? "vEyePositionR" : "vEyePosition");
+                            const arg1End = MatchStandaloneMemberChain(code, arg1Start, "scene", leftFirst ? "vEyePositionR" : "vEyePositionL");
                             if (arg1End !== -1) {
                                 const swizzle1 = MatchOptionalSwizzle(code, arg1End);
                                 const comma2 = SkipWGSLSpaceAndComments(code, swizzle1.next);
@@ -1653,7 +1653,7 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             return { fragmentCode, vertexInit: "", vertexEnd: "" };
         }
         if (
-            !HasMatchingUniformVec4Layout(vertexScan, fragmentScan, "scene", ["vEyePosition", "vEyePositionR"]) ||
+            !HasMatchingUniformVec4Layout(vertexScan, fragmentScan, "scene", ["vEyePosition", "vEyePositionL", "vEyePositionR"]) ||
             HasLocalOrParamShadow(vertexScan, "scene") ||
             HasLocalOrParamShadow(vertexScan, "vertexOutputs") ||
             HasLocalOrParamShadow(fragmentScan, "scene") ||
@@ -1680,8 +1680,11 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         if (!selectRewritten.replaced) {
             return { fragmentCode, vertexInit: "", vertexEnd: "" };
         }
-        // If any standalone `scene.vEyePositionR` remains (e.g. a custom non-select branch), leave the shader untouched.
-        if (HasStandaloneMemberReadOutsideComments(selectRewritten.code, "scene", "vEyePositionR")) {
+        // If any standalone `scene.vEyePositionL` or `scene.vEyePositionR` remains (e.g. a custom non-select branch), leave the shader untouched.
+        if (
+            HasStandaloneMemberReadOutsideComments(selectRewritten.code, "scene", "vEyePositionL") ||
+            HasStandaloneMemberReadOutsideComments(selectRewritten.code, "scene", "vEyePositionR")
+        ) {
             return { fragmentCode, vertexInit: "", vertexEnd: "" };
         }
 
@@ -1698,14 +1701,14 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
             `  if (vertexOutputs.vEyeLayer != 0u) {\n` +
             `    vertexOutputs.${varyingName} = scene.vEyePositionR;\n` +
             `  } else {\n` +
-            `    vertexOutputs.${varyingName} = scene.vEyePosition;\n` +
+            `    vertexOutputs.${varyingName} = scene.vEyePositionL;\n` +
             `  }\n`;
 
-        // Preserve explicit standalone `scene.vEyePosition.w` reads (which always request the left-eye `.w`,
-        // even when `scene.vEyePositionR.w` differs):
+        // Preserve explicit standalone `scene.vEyePosition.w` reads (the `.w` of the head's position, which a shader may read
+        // apart from the eye's `.w`):
         // - If every replaced `select(...)` only accesses `.x`/`.y`/`.z` (e.g. Babylon PBR/Standard shaders),
-        //   pack per-eye `.xyz` with left-eye `.w` in the same `vec4<f32>` varying (0 extra varying slots).
-        // - Otherwise, forward left-eye `scene.vEyePosition.w` in a separate `flat` `f32` varying when an
+        //   pack per-eye `.xyz` with the head's `.w` in the same `vec4<f32>` varying (0 extra varying slots).
+        // - Otherwise, forward the head's `scene.vEyePosition.w` in a separate `flat` `f32` varying when an
         //   inter-stage slot is available, or leave standalone `scene.vEyePosition.w` reads untouched.
         const packedWCheck = ReplaceStandaloneMemberReadOutsideComments(selectRewritten.code, "scene", "vEyePosition", `fragmentInputs.${varyingName}.w`, "w");
         if (packedWCheck.replaced) {
@@ -1714,10 +1717,10 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
                 vertexEnd =
                     `  if (vertexOutputs.vEyeLayer != 0u) {\n` +
                     `    vertexOutputs.${varyingName} = scene.vEyePositionR;\n` +
-                    `    vertexOutputs.${varyingName}.w = scene.vEyePosition.w;\n` +
                     `  } else {\n` +
-                    `    vertexOutputs.${varyingName} = scene.vEyePosition;\n` +
-                    `  }\n`;
+                    `    vertexOutputs.${varyingName} = scene.vEyePositionL;\n` +
+                    `  }\n` +
+                    `  vertexOutputs.${varyingName}.w = scene.vEyePosition.w;\n`;
             } else {
                 const leftWVaryingName = "vEyePositionWVertex_";
                 if (
@@ -1749,10 +1752,10 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         let vertexInit = "";
         let vertexEnd = "";
 
-        // 1. Scene UBO: multiview (`select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)`)
-        //    or single-view (`scene.vEyePosition`). If the fragment references `scene.vEyePositionR`, NEVER fall back
+        // 1. Scene UBO: multiview (`select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)`)
+        //    or single-view (`scene.vEyePosition`). If the fragment references an eye's position, NEVER fall back
         //    to the single-view path — preserve eye selection untouched if the vertex multiview check fails.
-        if (HasStandaloneMemberReadOutsideComments(fragmentCode, "scene", "vEyePositionR")) {
+        if (HasStandaloneMemberReadOutsideComments(fragmentCode, "scene", "vEyePositionL") || HasStandaloneMemberReadOutsideComments(fragmentCode, "scene", "vEyePositionR")) {
             const multiviewForward = this._tryForwardMultiviewSceneEyePosition(vertexScan, fragmentScan, fragmentCode, "vEyePositionVertex_");
             fragmentCode = multiviewForward.fragmentCode;
             vertexInit += multiviewForward.vertexInit;

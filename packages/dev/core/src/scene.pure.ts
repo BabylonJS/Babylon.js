@@ -1360,14 +1360,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const eyePosition = this.bindEyePosition(null);
         const offset = this.floatingOriginOffset;
         const camera = this._activeCamera;
-        // With multiview, both eyes render in one draw and the views are those of the camera's rig: each eye sees from its own position
-        // (view direction, reflections, refraction). A forced view position applies to both.
+        // vEyePosition is the camera's position (with multiview, the head's), for the shaders that read a single position. With multiview,
+        // both eyes render in one draw and the views are those of the camera's rig: each eye sees from its own position (view direction,
+        // reflections, refraction), in vEyePositionL and vEyePositionR, which the materials select by the view they render. A single view
+        // rendered into a multiview UBO, or a forced view position, gives both eyes the same position.
+        ubo.updateFloat4("vEyePosition", eyePosition.x - offset.x, eyePosition.y - offset.y, eyePosition.z - offset.z, eyePosition.w);
         const stereo = this._transformIsStereo;
         const eyes = stereo && camera && camera._rigCameras.length >= 2 ? camera._rigCameras : null;
-        const left = eyes && !this._forcedViewPosition ? eyes[0].globalPosition : eyePosition;
-        ubo.updateFloat4("vEyePosition", left.x - offset.x, left.y - offset.y, left.z - offset.z, eyePosition.w);
-        if (stereo) {
+        if (ubo.has("vEyePositionL")) {
+            const left = eyes && !this._forcedViewPosition ? eyes[0].globalPosition : eyePosition;
             const right = eyes && !this._forcedViewPosition ? eyes[1].globalPosition : eyePosition;
+            ubo.updateFloat4("vEyePositionL", left.x - offset.x, left.y - offset.y, left.z - offset.z, eyePosition.w);
             ubo.updateFloat4("vEyePositionR", right.x - offset.x, right.y - offset.y, right.z - offset.z, eyePosition.w);
         }
 
