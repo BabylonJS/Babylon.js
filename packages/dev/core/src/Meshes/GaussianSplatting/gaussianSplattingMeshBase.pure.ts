@@ -149,6 +149,7 @@ interface ITextureDataUpdateCapableEngine {
     ): void;
     _gl?: unknown;
     isWebGPU?: boolean;
+    doNotHandleContextLost: boolean;
 }
 
 interface ITextureDataRect {
@@ -4534,6 +4535,9 @@ export class GaussianSplattingMeshBase extends Mesh {
             for (const update of updates) {
                 engine.updateTextureData(internalTexture, update.data, update.xOffset, update.yOffset, update.width, update.height, 0, 0, false);
             }
+            if (internalTexture.source === InternalTextureSource.Raw && !engine.doNotHandleContextLost) {
+                this._keepTextureData(internalTexture, updates);
+            }
             return;
         }
 
@@ -4550,18 +4554,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             textureData = new Uint8Array(requiredByteLength);
             this._nativeTextureData.set(internalTexture, textureData);
         }
-        for (const update of updates) {
-            const source = new Uint8Array(update.data.buffer, update.data.byteOffset, update.data.byteLength);
-            const rowByteLength = update.width * bytesPerTexel;
-            if (source.byteLength !== rowByteLength * update.height) {
-                throw new Error("Gaussian splatting texture update rectangles must use the same texel size.");
-            }
-            for (let row = 0; row < update.height; row++) {
-                const sourceOffset = row * rowByteLength;
-                const destinationOffset = ((update.yOffset + row) * internalTexture.width + update.xOffset) * bytesPerTexel;
-                textureData.set(source.subarray(sourceOffset, sourceOffset + rowByteLength), destinationOffset);
-            }
-        }
+        this._patchTextureData(textureData, internalTexture.width, bytesPerTexel, updates);
         engine.updateRawTexture(
             internalTexture,
             textureData,
@@ -4571,6 +4564,52 @@ export class GaussianSplattingMeshBase extends Mesh {
             internalTexture.type,
             internalTexture._useSRGBBuffer
         );
+    }
+
+    private _patchTextureData(textureData: Uint8Array, textureWidth: number, bytesPerTexel: number, updates: readonly ITextureDataRect[]): void {
+        for (const update of updates) {
+            const source = new Uint8Array(update.data.buffer, update.data.byteOffset, update.data.byteLength);
+            const rowByteLength = update.width * bytesPerTexel;
+            if (source.byteLength !== rowByteLength * update.height) {
+                throw new Error("Gaussian splatting texture update rectangles must use the same texel size.");
+            }
+            for (let row = 0; row < update.height; row++) {
+                const sourceOffset = row * rowByteLength;
+                const destinationOffset = ((update.yOffset + row) * textureWidth + update.xOffset) * bytesPerTexel;
+                textureData.set(source.subarray(sourceOffset, sourceOffset + rowByteLength), destinationOffset);
+            }
+        }
+    }
+
+    // The arrays created by _keepTextureData. The other ones may belong to the user, so they are never written to.
+    private readonly _keptTextureData = new WeakSet<ArrayBufferView>();
+
+    /**
+     * Keeps the data of a texture up to date after an update of its content, because the texture is created from it again when the context is restored.
+     * @param internalTexture texture that was updated
+     * @param updates updates of the texture
+     */
+    private _keepTextureData(internalTexture: InternalTexture, updates: readonly ITextureDataRect[]): void {
+        const { data, width, height } = updates[0];
+        if (width === internalTexture.width && height === internalTexture.height) {
+            // The whole texture was updated: keep a reference, like the creation of a texture from its data does.
+            internalTexture._bufferView = data;
+            return;
+        }
+
+        const bytesPerTexel = data.byteLength / (width * height);
+        let textureData = internalTexture._bufferView;
+        if (!textureData || !this._keptTextureData.has(textureData)) {
+            const copy = new Uint8Array(internalTexture.width * internalTexture.height * bytesPerTexel);
+            if (textureData) {
+                copy.set(new Uint8Array(textureData.buffer, textureData.byteOffset, Math.min(textureData.byteLength, copy.byteLength)));
+            }
+            // WebGL needs an array of the type of the texture, which the array of the update has.
+            textureData = new (data.constructor as new (buffer: ArrayBuffer) => ArrayBufferView)(copy.buffer);
+            this._keptTextureData.add(textureData);
+            internalTexture._bufferView = textureData;
+        }
+        this._patchTextureData(new Uint8Array(textureData.buffer), internalTexture.width, bytesPerTexel, updates);
     }
 
     protected _updateTextureFromData = (texture: BaseTexture, data: ArrayBufferView, width: number, lineStart: number, lineCount: number) => {
