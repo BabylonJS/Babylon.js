@@ -1161,15 +1161,19 @@ export class ThinEngine extends AbstractEngine {
         this._gl.clearBufferfv(this._gl.COLOR, attachmentIndex, ThinEngine._TempClearColorFloat32);
     }
 
+    // The caches were wiped: the viewport is set again even if it is _viewportCached, which still is the one of the draws until then
+    private _viewportCacheWiped = false;
+
     /**
      * @internal
      */
     public _viewport(x: number, y: number, width: number, height: number): void {
-        if (x !== this._viewportCached.x || y !== this._viewportCached.y || width !== this._viewportCached.z || height !== this._viewportCached.w) {
+        if (this._viewportCacheWiped || x !== this._viewportCached.x || y !== this._viewportCached.y || width !== this._viewportCached.z || height !== this._viewportCached.w) {
             this._viewportCached.x = x;
             this._viewportCached.y = y;
             this._viewportCached.z = width;
             this._viewportCached.w = height;
+            this._viewportCacheWiped = false;
 
             this._gl.viewport(x, y, width, height);
         }
@@ -1377,7 +1381,7 @@ export class ThinEngine extends AbstractEngine {
     protected override _isRenderTargetFramebufferBound(rtWrapper: RenderTargetWrapper, isMultiview: boolean): boolean {
         const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
         const expectedFramebuffer = isMultiview ? webglRtWrapper._framebuffer : webglRtWrapper._MSAAFramebuffer || webglRtWrapper._framebuffer;
-        if (this._currentFramebuffer !== expectedFramebuffer) {
+        if (this._viewportCacheWiped || this._currentFramebuffer !== expectedFramebuffer) {
             return false;
         }
         if (isMultiview && webglRtWrapper._colorTextureArray && webglRtWrapper._depthStencilTextureArray) {
@@ -3033,10 +3037,7 @@ export class ThinEngine extends AbstractEngine {
             return;
         }
         this._currentEffect = null;
-        this._viewportCached.x = 0;
-        this._viewportCached.y = 0;
-        this._viewportCached.z = 0;
-        this._viewportCached.w = 0;
+        this._viewportCacheWiped = true;
 
         // Done before in case we clean the attributes
         this._unbindVertexArrayObject();
