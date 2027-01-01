@@ -11,6 +11,8 @@ import { RegisterEnginesWebGPUExtensionsEngineQuery } from "core/Engines/WebGPU/
 import { EngineStore } from "core/Engines/engineStore";
 import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
+import { PerformanceMonitor } from "core/Misc/performanceMonitor";
+import { PrecisionDate } from "core/Misc/precisionDate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // A device, buffer manager, engine and command encoder that record what is asked of them; the mapped range holds two timestamps 2500 ns apart.
@@ -505,6 +507,111 @@ describe("WebGPU frame timestamps across the submissions of a frame", () => {
         await f.frame();
         expect(f.submits.flatMap((s) => s.stamps)).toEqual(["start", "end", "resolve"]);
         expect(f.counter.count).toBe(1);
+    });
+});
+
+describe("WebGPU frame time around a resize", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    // The engine with its real clock, and a time that only moves when the test says so
+    function clockedEngine() {
+        const engine = timedEngine().engine as any;
+        delete engine._measureFps;
+        engine._performanceMonitor = new PerformanceMonitor();
+        let now = 1000;
+        vi.spyOn(PrecisionDate, "Now", "get").mockImplementation(() => now);
+        const pass = (ms: number) => (now += ms);
+        const resize = () => engine._initializeMainAttachments();
+        const frame = (during?: () => void): number => {
+            engine.beginFrame();
+            during?.();
+            const deltaTime = engine.getDeltaTime();
+            engine.endFrame();
+            return deltaTime;
+        };
+        return { engine, pass, resize, frame };
+    }
+
+    it.each([1, 2])("gives the next frame the whole time since the last one, after %i resize(s) between them", (resizes) => {
+        const { engine, pass, resize, frame } = clockedEngine();
+        frame();
+        for (let i = 0; i < resizes; ++i) {
+            pass(4);
+            resize();
+        }
+        pass(16 - 4 * resizes);
+        expect(frame()).toBe(16);
+        expect(engine.getFps()).toBe(1000 / 16);
+    });
+
+    it("keeps the time of a frame that is resized while it is drawn, and the time of the frame after it", () => {
+        const { pass, resize, frame } = clockedEngine();
+        frame();
+        pass(16);
+        const resized = frame(() => {
+            pass(3);
+            resize();
+        });
+        expect(resized).toBe(16);
+        pass(13);
+        expect(frame()).toBe(16);
+    });
+
+    it("does not count the time between the start of the engine and its first frame", () => {
+        const { pass, resize, frame } = clockedEngine();
+        resize(); // initAsync creates the main attachments too
+        pass(500);
+        expect(frame()).toBe(0);
+        pass(16);
+        expect(frame()).toBe(16);
+    });
+});
+
+describe("WebGPU depth clear of a resize", () => {
+    const resize = (engine: WebGPUEngine) => (engine as any)._initializeMainAttachments();
+
+    it("is not announced as a frame, and does not change the frame id", () => {
+        const { engine } = timedEngine();
+        const events: string[] = [];
+        engine.onBeginFrameObservable.add(() => events.push("begin"));
+        engine.onEndFrameObservable.add(() => events.push("end"));
+        const frameId = engine.frameId;
+
+        resize(engine);
+        expect(events).toEqual([]);
+        expect(engine.frameId).toBe(frameId);
+
+        engine.beginFrame();
+        resize(engine);
+        expect(events).toEqual(["begin"]);
+        engine.endFrame();
+        expect(events).toEqual(["begin", "end"]);
+        expect(engine.frameId).toBe(frameId + 1);
+    });
+
+    it("leaves what waits for the end of a frame to the frame that the application draws", () => {
+        const { engine } = timedEngine();
+        const ended = vi.fn(); // a screenshot, for example
+        engine.onEndFrameObservable.addOnce(ended);
+        resize(engine);
+        expect(ended).not.toHaveBeenCalled();
+        engine.beginFrame();
+        engine.endFrame();
+        expect(ended).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not count for maxFramesInFlight", () => {
+        const { engine } = timedEngine();
+        engine.maxFramesInFlight = 2;
+        const count = vi.spyOn(engine as any, "_countFrameInFlight").mockImplementation(() => {});
+        engine.beginFrame();
+        resize(engine);
+        resize(engine);
+        expect(count).not.toHaveBeenCalled();
+        engine.endFrame();
+        expect(count).toHaveBeenCalledTimes(1);
     });
 });
 
