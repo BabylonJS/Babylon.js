@@ -410,10 +410,14 @@ export class InternalTexture extends TextureSampler {
     public _rebuild(): void {
         this.isReady = false;
         this._cachedCoordinatesMode = null;
-        this._cachedWrapU = null;
-        this._cachedWrapV = null;
-        this._cachedWrapR = null;
-        this._cachedAnisotropicFilteringLevel = null;
+        if (!this._engine.isWebGPU) {
+            // These are the parameters of a WebGL texture, which are lost with it.
+            // With WebGPU, they define the sampler to use with the texture: a post process does not set them again.
+            this._cachedWrapU = null;
+            this._cachedWrapV = null;
+            this._cachedWrapR = null;
+            this._cachedAnisotropicFilteringLevel = null;
+        }
         if (this.onRebuildCallback) {
             const data = this.onRebuildCallback(this);
             const swapAndSetIsReady = (proxyInternalTexture: InternalTexture) => {
