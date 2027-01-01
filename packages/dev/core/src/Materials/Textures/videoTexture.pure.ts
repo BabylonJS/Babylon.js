@@ -377,7 +377,9 @@ export class VideoTexture extends Texture {
      * @internal Internal method to initiate `update`.
      */
     public override _rebuild(): void {
-        this.update();
+        // The restored texture is empty and not ready, and only a ready texture is bound and updated by the materials: give it
+        // a picture now, also in a frame that already updated it, when the video is paused, and without automatic updates
+        this._updateStillImage();
     }
 
     /**
