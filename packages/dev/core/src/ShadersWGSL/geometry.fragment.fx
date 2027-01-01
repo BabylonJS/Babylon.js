@@ -96,12 +96,16 @@ uniform meshBlendTag: i32;
 #include<bumpFragmentFunctions>
 #include<helperFunctions>
 
+// The position of the eye, for the parallax and the irradiance: declared once when both use it
+#if defined(PARALLAX) || (defined(IRRADIANCE) && defined(REFLECTION) && defined(USEIRRADIANCEMAP))
+    #include<sceneUboDeclaration>
+#endif
+
 // IBL includes for irradiance calculation
 #ifdef IRRADIANCE
     #include<pbrFragmentReflectionDeclaration>
     #ifdef REFLECTION
         #ifdef USEIRRADIANCEMAP
-            #include<sceneUboDeclaration>
             uniform reflectionMatrix: mat4x4f;
             uniform vReflectionInfos: vec2f;
             uniform vReflectionDominantDirection: vec3f;
@@ -135,7 +139,9 @@ uniform meshBlendTag: i32;
 fn main(input: FragmentInputs) -> FragmentOutputs {
     #include<clipPlaneFragment>
 
-    #ifdef ALPHATEST
+    // Without parallax, the fragment is discarded before its normal is computed. With it, the material displaces the coordinates of
+    // its alpha too: the fragment is discarded once the bump fragment gives the offset (below).
+    #if defined(ALPHATEST) && !defined(PARALLAX)
         #ifdef ALPHAFROMRED
             var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r;
         #else
@@ -152,6 +158,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     var normalOutput: vec3f;
     #ifdef BUMP
         var normalW: vec3f = normalize(input.vNormalW);
+        #ifdef PARALLAX
+            // As the material: the direction to the eye of the view rendered, from the scene UBO (in stereo, the eye rendered)
+            var viewDirectionW: vec3f = normalize(scene.vEyePosition.xyz - input.vPositionW);
+        #endif
         #include<bumpFragment>
         #ifdef NORMAL_WORLDSPACE
             normalOutput = normalW;
@@ -163,6 +173,25 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #elif defined(POSITION)
         // Derive normal from position
 	    normalOutput = normalize(-cross(dpdx(input.vPositionW), dpdy(input.vPositionW)));
+    #endif
+
+    #ifndef BUMP
+        // The offset of the texture coordinates of the material's parallax, which the bump fragment declares
+        let uvOffset: vec2f = vec2f(0.0);
+    #endif
+
+    #if defined(ALPHATEST) && defined(PARALLAX)
+        #ifdef ALPHAFROMRED
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV + uvOffset).r;
+        #else
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV + uvOffset).a;
+        #endif
+        #ifdef ALPHATESTFACTOR
+            alphaTestValue *= uniforms.alphaTestFactor;
+        #endif
+        if (alphaTestValue < uniforms.alphaCutOff) {
+            discard;
+        }
     #endif
 
     #ifdef ENCODE_NORMAL
@@ -223,14 +252,14 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 // pbr.useRoughnessFromMetallicTextureAlpha = false;
                 // pbr.useRoughnessFromMetallicTextureGreen = true;
                 // pbr.useMetallnessFromMetallicTextureBlue = true;
-                metal *= textureSample(reflectivitySampler, reflectivitySamplerSampler, input.vReflectivityUV).b;
-                roughness *= textureSample(reflectivitySampler, reflectivitySamplerSampler, input.vReflectivityUV).g;
+                metal *= textureSample(reflectivitySampler, reflectivitySamplerSampler, input.vReflectivityUV + uvOffset).b;
+                roughness *= textureSample(reflectivitySampler, reflectivitySamplerSampler, input.vReflectivityUV + uvOffset).g;
             #else
                 #ifdef METALLIC_TEXTURE
-                    metal *= textureSample(metallicSampler, metallicSamplerSampler, input.vMetallicUV).r;
+                    metal *= textureSample(metallicSampler, metallicSamplerSampler, input.vMetallicUV + uvOffset).r;
                 #endif
                 #ifdef ROUGHNESS_TEXTURE
-                    roughness *= textureSample(roughnessSampler, roughnessSamplerSampler, input.vRoughnessUV).r;
+                    roughness *= textureSample(roughnessSampler, roughnessSamplerSampler, input.vRoughnessUV + uvOffset).r;
                 #endif
             #endif
 
@@ -246,7 +275,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
             var color: vec3f =  vec3f(1.0);
             #ifdef ALBEDOTEXTURE
-                color = textureSample(albedoSampler, albedoSamplerSampler, input.vAlbedoUV).rgb;
+                color = textureSample(albedoSampler, albedoSamplerSampler, input.vAlbedoUV + uvOffset).rgb;
                 #ifdef GAMMAALBEDO
                     color = toLinearSpaceVec3(color);
                 #endif
@@ -260,7 +289,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         #else
             // SpecularGlossiness Model + standard material
             #if defined(SPECULARGLOSSINESSTEXTURE) || defined(REFLECTIVITYTEXTURE)
-                reflectivity = textureSample(reflectivitySampler, reflectivitySamplerSampler, input.vReflectivityUV);
+                reflectivity = textureSample(reflectivitySampler, reflectivitySamplerSampler, input.vReflectivityUV + uvOffset);
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity = vec4f(toLinearSpaceVec3(reflectivity.rgb), reflectivity.a);
                 #endif
@@ -274,7 +303,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                     reflectivity = vec4f(reflectivity.rgb, sqrt(getLuminance(uniforms.autoMicroSurfaceColorFactor * reflectivity.rgb)) * 0.95);
                 #endif
                 #ifdef MICROSURFACEMAP
-                    reflectivity = vec4f(reflectivity.rgb, reflectivity.a * textureSample(microSurfaceSampler, microSurfaceSamplerSampler, input.vMicroSurfaceUV).r * uniforms.microSurfaceLevel);
+                    reflectivity = vec4f(reflectivity.rgb, reflectivity.a * textureSample(microSurfaceSampler, microSurfaceSamplerSampler, input.vMicroSurfaceUV + uvOffset).r * uniforms.microSurfaceLevel);
                 #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
@@ -295,11 +324,6 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
         var irradiance_alpha: f32 = 1.0;
         #ifdef REFLECTION
             #ifdef IRRADIANCE_SCATTER_MASK
-                #ifndef BUMP
-                    // Sampling layer data requires uvOffset to be defined. In the geometry shader, it's only
-                    // defined in the bump fragment, so we'll define it here, if not already defined by the bump fragment.
-                    let uvOffset: vec2f = vec2f(0.0);
-                #endif
                 var vSubsurfaceColor: vec3f = vec3f(1.0);
                 var vSubsurfaceRadius: f32 = 0.0;
                 var vSubsurfaceRadiusScale: vec3f = vec3f(1.0);

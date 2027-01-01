@@ -274,6 +274,15 @@ export class GeometryBufferRenderer {
      */
     public generateNormalsInWorldSpace = false;
 
+    /**
+     * Gets or sets whether the geometry pass reproduces the parallax of StandardMaterial and PBRMaterial (default: true): it displaces the
+     * coordinates of the bump, reflectivity, albedo and alpha test textures as the material does, so that the normals, reflectivity and
+     * cutouts of the G buffer match the color pass. With parallax occlusion, that runs the material's ray march (up to 15 bump texture
+     * fetches per fragment) a second time, in the geometry pass: set it to false to leave the parallax out of the G buffer, as before it
+     * was reproduced (its normals then ignore the displacement, and the micro-surface of PBRMaterial's textures is kept alone under parallax).
+     */
+    public reproduceMaterialParallax = true;
+
     private _normalsAreUnsigned = false;
 
     /**
@@ -843,10 +852,52 @@ export class GeometryBufferRenderer {
     }
 
     /**
+     * Tells how a material displaces the coordinates of its textures with its parallax: only StandardMaterial and PBRMaterial have
+     * a parallax, under the conditions of their PARALLAX define, with a scale that displaces the coordinates.
+     * @param material the material of the submesh
+     * @returns 0 without parallax, 1 for the parallax offset, 2 for the parallax occlusion
+     */
+    private _getMaterialParallaxMode(material: any): number {
+        if (
+            !material.useParallax ||
+            material.parallaxScaleBias === 0 ||
+            !material.bumpTexture ||
+            !MaterialFlags.BumpTextureEnabled ||
+            !this._scene.getEngine().getCaps().standardDerivatives
+        ) {
+            return 0;
+        }
+        const className = material.getClassName();
+        if (className === "PBRMaterial") {
+            if (material.disableBumpMap || !material.albedoTexture || !MaterialFlags.DiffuseTextureEnabled) {
+                return 0;
+            }
+        } else if (className !== "StandardMaterial") {
+            return 0;
+        }
+        return material.useParallaxOcclusion ? 2 : 1;
+    }
+
+    /**
+     * Tells how the geometry pass displaces the coordinates of the material's textures: as the material's parallax does (see
+     * _getMaterialParallaxMode), from the direction to the eye of the view it renders (the scene UBO's eye position), so that its
+     * normals and reflectivity are those of the color pass, for each eye in stereo. The geometry pass has no vertex tangents: on a
+     * mesh with tangents, the material displaces the coordinates in their frame, which the geometry pass can't reproduce (it derives
+     * its frame from the bump texture's coordinates), so it leaves the parallax out there, and wherever reproduceMaterialParallax is false.
+     * @param material the material of the submesh
+     * @param mesh the mesh rendered
+     * @returns 0 without parallax, 1 for the parallax offset, 2 for the parallax occlusion
+     */
+    private _getParallaxMode(material: any, mesh: AbstractMesh): number {
+        return !this.reproduceMaterialParallax || mesh.isVerticesDataPresent(VertexBuffer.TangentKind) ? 0 : this._getMaterialParallaxMode(material);
+    }
+
+    /**
      * Tells which of the glossiness sources of a PBRMaterial's reflectivity texture, other than its alpha, the G buffer reproduces:
      * those the material uses while specular textures are enabled, as far as the geometry pass can sample them where the material
-     * does. It doesn't displace texture coordinates as the material's parallax does, nor break their repetition as its texture
-     * repetition modes do, so it keeps the micro-surface alone under either, and it leaves out a source whose UV set the mesh
+     * does. It displaces texture coordinates as the material's parallax does, except on a mesh with vertex tangents (see
+     * _getParallaxMode), and doesn't break their repetition as its texture repetition modes do, so it keeps the micro-surface alone
+     * where it can't displace them as the material, and under texture repetition, and it leaves out a source whose UV set the mesh
      * doesn't have.
      * @param material the PBRMaterial, with a reflectivity texture
      * @param mesh the mesh rendered
@@ -858,19 +909,11 @@ export class GeometryBufferRenderer {
         if (material.useMicroSurfaceFromReflectivityMapAlpha || !scene.texturesEnabled || !MaterialFlags.SpecularTextureEnabled) {
             return NoMicroSurfaceSources;
         }
-        // The conditions of PBRMaterial's PARALLAX define, with a scale that displaces the coordinates
-        const parallax =
-            material.useParallax &&
-            material.parallaxScaleBias !== 0 &&
-            !!material.bumpTexture &&
-            MaterialFlags.BumpTextureEnabled &&
-            !material.disableBumpMap &&
-            !!material.albedoTexture &&
-            MaterialFlags.DiffuseTextureEnabled &&
-            engine.getCaps().standardDerivatives;
         // The conditions of PBRMaterial's TEXTURE_REPETITION_MODE define, under which it samples both textures with TEXRD
         const textureRepetition = material.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
-        if (parallax || textureRepetition) {
+        // The material's parallax, where the geometry pass can't reproduce it
+        const unreproducedParallax = this._getMaterialParallaxMode(material) !== 0 && this._getParallaxMode(material, mesh) === 0;
+        if (textureRepetition || unreproducedParallax) {
             return NoMicroSurfaceSources;
         }
         // The automatic micro-surface derives from the reflectivity texture's color as the geometry pass samples it, with the first
@@ -955,6 +998,18 @@ export class GeometryBufferRenderer {
                     defines.push("#define BUMP_TWOCHANNEL");
                 }
                 needUv = true;
+
+                // The material's parallax, which displaces the coordinates of the textures from the direction to the eye
+                const parallaxMode = this._getParallaxMode(material, mesh);
+                if (parallaxMode) {
+                    defines.push("#define PARALLAX");
+                    if (parallaxMode === 2) {
+                        defines.push("#define PARALLAXOCCLUSION");
+                    }
+                    if (this._scene.useRightHandedSystem) {
+                        defines.push("#define PARALLAX_RHS");
+                    }
+                }
             }
 
             if (this._enableReflectivity) {

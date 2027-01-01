@@ -381,8 +381,9 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                 },
                 0.6,
             ],
-            // The geometry pass doesn't displace texture coordinates as parallax does, so it keeps the micro-surface alone rather
-            // than sampling the textures elsewhere than the material, though the undisplaced texel would lower it.
+            // The geometry pass displaces the texture coordinates as the material's parallax does, from the direction to the eye, so
+            // it derives the glossiness from the textures as the material: at the center of the sphere, which faces the camera, the
+            // displacement is nil and both read the low texel.
             [
                 {
                     name: "PBRMaterial with the glossiness derived from textures, under parallax",
@@ -398,10 +399,10 @@ export function evaluateGeometryBufferReflectivityTests(engineName: "webgl2" | "
                         useParallax: true,
                     },
                 },
-                0.6,
+                automaticGlossiness(0.5) * (64 / 255) * 0.6,
             ],
-            // Parallax without a scale doesn't displace the coordinates, so the geometry pass samples the textures as the material,
-            // reading the low texel.
+            // Parallax without a scale doesn't displace the coordinates: the geometry pass leaves the parallax out, and samples the
+            // textures as the material, reading the low texel.
             [
                 {
                     name: "PBRMaterial with the glossiness derived from textures, under parallax without a scale",

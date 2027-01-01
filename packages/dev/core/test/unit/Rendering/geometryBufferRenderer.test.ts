@@ -1037,4 +1037,147 @@ describe("GeometryBufferRenderer micro-surface texture", () => {
             expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
         });
     });
+
+    it("derives the glossiness from the textures under parallax, which the geometry pass reproduces", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            engine.getCaps().standardDerivatives = true;
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            material.albedoTexture = new BaseTexture(subMesh.getMesh().getScene());
+            material.bumpTexture = new BaseTexture(subMesh.getMesh().getScene());
+            material.useParallax = true;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: true, map: "UV1" });
+            expect(subMesh.effect!.defines.split("\n")).toContain("#define PARALLAX");
+        });
+    });
+
+    it("keeps the micro-surface alone under parallax when reproduceMaterialParallax is false", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            engine.getCaps().standardDerivatives = true;
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            material.albedoTexture = new BaseTexture(subMesh.getMesh().getScene());
+            material.bumpTexture = new BaseTexture(subMesh.getMesh().getScene());
+            material.useParallax = true;
+            renderer.reproduceMaterialParallax = false;
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: false, map: null });
+            expect(subMesh.effect!.defines.split("\n")).not.toContain("#define PARALLAX");
+        });
+    });
+
+    it("keeps the micro-surface alone under parallax on a mesh with vertex tangents, where the geometry pass leaves the parallax out", async () => {
+        await withMicroSurfaceAsync(async ({ engine, renderer, material, subMesh }) => {
+            engine.getCaps().standardDerivatives = true;
+            material.microSurfaceTexture!.coordinatesIndex = 0;
+            material.albedoTexture = new BaseTexture(subMesh.getMesh().getScene());
+            material.bumpTexture = new BaseTexture(subMesh.getMesh().getScene());
+            material.useParallax = true;
+            const mesh = subMesh.getMesh() as any;
+            mesh.setVerticesData(VertexBuffer.TangentKind, new Array(mesh.getTotalVertices() * 4).fill(1));
+            expect(await getSourcesAsync(renderer, subMesh)).toMatchObject({ automatic: false, map: null });
+            expect(subMesh.effect!.defines.split("\n")).not.toContain("#define PARALLAX");
+        });
+    });
+});
+
+describe("GeometryBufferRenderer parallax", () => {
+    async function withRendererAsync(test: (context: { scene: Scene; renderer: GeometryBufferRenderer }) => Promise<void>) {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        engine.getCaps().standardDerivatives = true;
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            scene.setTransformMatrix(Matrix.Identity(), Matrix.Identity());
+            renderer.enableReflectivity = true;
+            await test({ scene, renderer });
+        } finally {
+            vi.restoreAllMocks();
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+
+    // The parallax defines of the effect isReady builds for a box with the material
+    async function parallaxDefinesAsync(renderer: GeometryBufferRenderer, scene: Scene, material: PBRMaterial | StandardMaterial, withTangents = false): Promise<string[]> {
+        const mesh = CreateBox("box", {}, scene);
+        if (withTangents) {
+            mesh.setVerticesData(VertexBuffer.TangentKind, new Array(mesh.getTotalVertices() * 4).fill(1));
+        }
+        mesh.material = material;
+        const subMesh = mesh.subMeshes[0];
+        await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+        const defines = subMesh.effect!.defines.split("\n").filter((define) => define.startsWith("#define PARALLAX"));
+        mesh.dispose();
+        return defines;
+    }
+
+    function pbrMaterial(scene: Scene): PBRMaterial {
+        const material = new PBRMaterial("pbr", scene);
+        material.albedoTexture = new BaseTexture(scene);
+        material.bumpTexture = new BaseTexture(scene);
+        material.useParallax = true;
+        return material;
+    }
+
+    it("displaces the texture coordinates as the parallax of PBRMaterial and StandardMaterial, with its occlusion", async () => {
+        await withRendererAsync(async ({ scene, renderer }) => {
+            const pbr = pbrMaterial(scene);
+            expect(await parallaxDefinesAsync(renderer, scene, pbr)).toEqual(["#define PARALLAX"]);
+            pbr.useParallaxOcclusion = true;
+            expect(await parallaxDefinesAsync(renderer, scene, pbr)).toEqual(["#define PARALLAX", "#define PARALLAXOCCLUSION"]);
+
+            const standard = new StandardMaterial("standard", scene);
+            standard.bumpTexture = new BaseTexture(scene);
+            standard.useParallax = true;
+            standard.useParallaxOcclusion = true;
+            expect(await parallaxDefinesAsync(renderer, scene, standard)).toEqual(["#define PARALLAX", "#define PARALLAXOCCLUSION"]);
+        });
+    });
+
+    it("displaces them the other way in a right-handed scene, as the materials", async () => {
+        await withRendererAsync(async ({ scene, renderer }) => {
+            scene.useRightHandedSystem = true;
+            expect(await parallaxDefinesAsync(renderer, scene, pbrMaterial(scene))).toEqual(["#define PARALLAX", "#define PARALLAX_RHS"]);
+        });
+    });
+
+    it("leaves the parallax out where the material doesn't displace the coordinates", async () => {
+        await withRendererAsync(async ({ scene, renderer }) => {
+            // PBRMaterial displaces its textures only with an albedo texture, and a bump map it doesn't disable
+            const withoutAlbedo = pbrMaterial(scene);
+            withoutAlbedo.albedoTexture = null;
+            expect(await parallaxDefinesAsync(renderer, scene, withoutAlbedo)).toEqual([]);
+            const bumpDisabled = pbrMaterial(scene);
+            bumpDisabled.disableBumpMap = true;
+            expect(await parallaxDefinesAsync(renderer, scene, bumpDisabled)).toEqual([]);
+            // a scale of 0 displaces nothing
+            const noScale = pbrMaterial(scene);
+            noScale.parallaxScaleBias = 0;
+            expect(await parallaxDefinesAsync(renderer, scene, noScale)).toEqual([]);
+            const noParallax = pbrMaterial(scene);
+            noParallax.useParallax = false;
+            expect(await parallaxDefinesAsync(renderer, scene, noParallax)).toEqual([]);
+        });
+    });
+
+    it("leaves the parallax out when reproduceMaterialParallax is false, and takes it back when it is true again", async () => {
+        await withRendererAsync(async ({ scene, renderer }) => {
+            const material = pbrMaterial(scene);
+            material.useParallaxOcclusion = true;
+            renderer.reproduceMaterialParallax = false;
+            expect(await parallaxDefinesAsync(renderer, scene, material)).toEqual([]);
+            renderer.reproduceMaterialParallax = true;
+            expect(await parallaxDefinesAsync(renderer, scene, material)).toEqual(["#define PARALLAX", "#define PARALLAXOCCLUSION"]);
+        });
+    });
+
+    it("leaves the parallax out on a mesh with vertex tangents, whose frame the materials displace the coordinates in", async () => {
+        await withRendererAsync(async ({ scene, renderer }) => {
+            expect(await parallaxDefinesAsync(renderer, scene, pbrMaterial(scene), true)).toEqual([]);
+            const standard = new StandardMaterial("standard", scene);
+            standard.bumpTexture = new BaseTexture(scene);
+            standard.useParallax = true;
+            expect(await parallaxDefinesAsync(renderer, scene, standard, true)).toEqual([]);
+        });
+    });
 });

@@ -73,8 +73,11 @@ describe("Geometry buffer reflectivity", () => {
         it(`in ${language}, derives the glossiness from the texture's color and the micro-surface texture as PBRMaterial does without the alpha`, () => {
             const uniform = (name: string) => (language === "WGSL" ? `uniforms.${name}` : name);
             const code = preprocess(source, [...SpecularGlossiness, "REFLECTIVITY_ALPHA_UNUSED", "MICROSURFACEAUTOMATIC", "MICROSURFACEMAP"], platformName);
+            // At the coordinates of the material, displaced by its parallax, if any
             const microSurfaceTexel =
-                language === "WGSL" ? "textureSample(microSurfaceSampler,microSurfaceSamplerSampler,input.vMicroSurfaceUV).r" : "texture2D(microSurfaceSampler,vMicroSurfaceUV).r";
+                language === "WGSL"
+                    ? "textureSample(microSurfaceSampler,microSurfaceSamplerSampler,input.vMicroSurfaceUV+uvOffset).r"
+                    : "texture2D(microSurfaceSampler,vMicroSurfaceUV+uvOffset).r";
             const automatic = `sqrt(getLuminance(${uniform("autoMicroSurfaceColorFactor")}*reflectivity.rgb))*0.95`;
             // The alpha is ignored, the luminance of the color replaces it, the micro-surface texture scales it, and the
             // micro-surface of the material scales the result, clamped.
@@ -93,6 +96,55 @@ describe("Geometry buffer reflectivity", () => {
                           `reflectivity.a=clamp(reflectivity.a*${uniform("glossiness")},0.0,1.0)`,
                       ]
             );
+        });
+    }
+
+    // Runs the preprocessor with the includes kept as markers (INCLUDE<name>;), to tell where and how often the shader includes them.
+    function preprocessWithIncludeMarkers(source: string, defines: string[], platformName: string): string {
+        return preprocess(source.replace(/^\s*#include<([^>]+)>.*$/gm, "INCLUDE<$1>;"), defines, platformName);
+    }
+
+    for (const [language, source, platformName] of Languages) {
+        const sceneInclude = language === "WGSL" ? "INCLUDE<sceneUboDeclaration>;" : "INCLUDE<__decl__sceneFragment>;";
+        const eye = language === "WGSL" ? "scene.vEyePosition.xyz" : "vEyePosition.xyz";
+        const positionW = language === "WGSL" ? "input.vPositionW" : "vPositionW";
+        const Irradiance = ["SCENE_MRT_COUNT 2", "IRRADIANCE", "IRRADIANCE_INDEX 1", "REFLECTION", "USEIRRADIANCEMAP"];
+        const Parallax = ["SCENE_MRT_COUNT 2", "BUMP", "PARALLAX"];
+
+        it(`in ${language}, declares the scene's eye position once for the parallax, the irradiance, or both`, () => {
+            const count = (defines: string[]) => preprocessWithIncludeMarkers(source, defines, platformName).split(sceneInclude).length - 1;
+            expect(count(["SCENE_MRT_COUNT 2", "BUMP"])).toBe(0);
+            expect(count(Parallax)).toBe(1);
+            expect(count(Irradiance)).toBe(1);
+            expect(count([...Parallax, ...Irradiance.slice(1)])).toBe(1);
+        });
+
+        it(`in ${language}, displaces the texture coordinates as the material's parallax, from the direction to the scene's eye`, () => {
+            const code = preprocessWithIncludeMarkers(
+                source,
+                [...Parallax, "PARALLAXOCCLUSION", "REFLECTIVITY", "REFLECTIVITY_INDEX 1", "SPECULARGLOSSINESSTEXTURE", "MICROSURFACEMAP"],
+                platformName
+            );
+            const viewDirection = `viewDirectionW${language === "WGSL" ? ":vec3f" : ""}=normalize(${eye}-${positionW});`;
+            expect(code).toContain(viewDirection);
+            // computed before the bump fragment, which displaces the coordinates with it
+            expect(code.indexOf(viewDirection)).toBeLessThan(code.indexOf("INCLUDE<bumpFragment>;"));
+            const samples = code.match(/(?:vReflectivityUV|vMicroSurfaceUV)\+uvOffset/g) ?? [];
+            expect(samples.length).toBe(2);
+            expect(code.indexOf("vReflectivityUV+uvOffset")).toBeGreaterThan(code.indexOf("INCLUDE<bumpFragment>;"));
+        });
+
+        it(`in ${language}, alpha tests where the material samples its alpha: displaced by the parallax, once the bump fragment gives the offset`, () => {
+            const alphaSample = (code: string) => code.search(/alphaTestValue(?::f32)?=texture(?:2D|Sample)\(diffuseSampler,/);
+            const withoutParallax = preprocessWithIncludeMarkers(source, ["SCENE_MRT_COUNT 2", "BUMP", "ALPHATEST", "NEED_UV"], platformName);
+            expect(alphaSample(withoutParallax)).toBeGreaterThan(-1);
+            expect(alphaSample(withoutParallax)).toBeLessThan(withoutParallax.indexOf("INCLUDE<bumpFragment>;"));
+            expect(withoutParallax).not.toMatch(/vUV\+uvOffset/);
+
+            const withParallax = preprocessWithIncludeMarkers(source, [...Parallax, "ALPHATEST", "NEED_UV"], platformName);
+            expect(withParallax.split("alphaTestValue<").length - 1).toBe(1);
+            expect(alphaSample(withParallax)).toBeGreaterThan(withParallax.indexOf("INCLUDE<bumpFragment>;"));
+            expect(withParallax).toMatch(/diffuseSampler(?:,diffuseSamplerSampler)?,(?:input\.)?vUV\+uvOffset\)/);
         });
     }
 
