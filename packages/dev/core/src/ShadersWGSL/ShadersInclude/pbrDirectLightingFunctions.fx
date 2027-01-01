@@ -156,30 +156,21 @@ fn computeProjectionTextureDiffuseLighting(projectionLightTexture: texture_2d<f3
 #endif
 
 #ifdef FUZZ
-fn evalFuzz(L: vec3f, NdotL: f32, NdotV: f32, T: vec3f, B: vec3f, ltcLut: vec3f) -> f32
+// The fuzz lobe's response to a light from L, the BRDF times N.L: the density of Zeltner's sheen LTC (getFuzzLTCInverse) in
+// the frame of the normal N, the direction X of the view projected on the surface, and Y = cross(N, X). The lobe's
+// directional albedo weights the result separately.
+fn evalFuzz(L: vec3f, N: vec3f, X: vec3f, Y: vec3f, ltcInverse: vec2f) -> f32
 {
-    // Cosine terms
-    if (NdotL <= 0.0f || NdotV <= 0.0f) {
+    let NdotL: f32 = dot(N, L);
+    if (NdotL <= 0.0f) {
         return 0.0f;
     }
 
-    // === 3. Build LTC transform ===
-    // This matrix warps the hemisphere to match the BRDF shape
-    let M = mat3x3f(
-        vec3f(ltcLut.r, 0.0f, 0.0f),
-        vec3f(ltcLut.g, 1.0f, 0.0f),
-        vec3f(0.0f, 0.0f, 1.0f)
-    );
-
-    // === 4. Transform light direction to local tangent space ===
-    let Llocal: vec3f = vec3f(dot(L, T), dot(L, B), NdotL);
-
-    // Apply the LTC transform
-    let Lwarp: vec3f = normalize(M * Llocal);
-
-    // === 5. Compute projected cosine term ===
-    let cosThetaWarp: f32 = max(Lwarp.z, 0.0f);
-    return cosThetaWarp * NdotL;
+    // Map L back to the clamped cosine: wo = M^-1 L, with M^-1 = |aInv 0 bInv; 0 aInv 0; 0 0 1|.
+    let wo: vec3f = vec3f(ltcInverse.x * dot(L, X) + ltcInverse.y * NdotL, ltcInverse.x * dot(L, Y), NdotL);
+    // D(L) = Do(wo) |M^-1| / |wo|^4 = (wo.z / PI) (aInv / dot(wo, wo))^2.
+    let jacobian: f32 = ltcInverse.x / dot(wo, wo);
+    return NdotL / PI * jacobian * jacobian;
 }
 #endif
 

@@ -43,11 +43,6 @@
     var environmentBrdfSampler: texture_2d<f32>;
 #endif
 
-#ifdef FUZZENVIRONMENTBRDF
-    var environmentFuzzBrdfSamplerSampler: sampler;
-    var environmentFuzzBrdfSampler: texture_2d<f32>;
-#endif
-
 #ifdef REFRACTED_BACKGROUND
     var backgroundRefractionSamplerSampler: sampler;
     #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
@@ -63,7 +58,7 @@
     var sceneDepthSampler: texture_2d<f32>;
 #endif
 
-#if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
+#if defined(ANISOTROPIC) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)
     var blueNoiseSamplerSampler: sampler;
     var blueNoiseSampler: texture_2d<f32>;
 #endif

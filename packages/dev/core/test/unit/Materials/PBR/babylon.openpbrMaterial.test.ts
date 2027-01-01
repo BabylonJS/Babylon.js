@@ -101,7 +101,7 @@ describe("OpenPBRMaterial", () => {
         scene = new Scene(engine);
     });
 
-    it("reserves the fuzz BRDF and blue noise samplers when fuzz is enabled", () => {
+    it("reserves no extra samplers for fuzz, which needs neither a lookup table nor blue noise", () => {
         const textureReadiness = vi.spyOn(Texture.prototype, "isReady").mockReturnValue(true);
         try {
             engine.getCaps().maxTexturesImageUnits = 4;
@@ -124,9 +124,11 @@ describe("OpenPBRMaterial", () => {
             scene.incrementRenderId();
             material.isReadyForSubMesh(mesh, subMesh);
 
+            expect(defines.FUZZ).toBe(true);
             expect(defines.ENVIRONMENTBRDF).toBe(true);
-            expect(defines.FUZZENVIRONMENTBRDF).toBe(true);
-            expect(defines.LIGHTCOUNT).toBe(0);
+            expect(defines.FUZZENVIRONMENTBRDF).toBe(false);
+            // The light keeps its sampler slot.
+            expect(defines.LIGHTCOUNT).toBe(1);
         } finally {
             textureReadiness.mockRestore();
             scene.dispose();
@@ -343,6 +345,39 @@ describe("OpenPBRMaterial", () => {
             // alphaG is already the squared roughness, so the anisotropic alphas scale it linearly, as the IBL path does.
             expect(shader).toMatch(/alphaT(?:: f32)?=max\(alphaG\*sqrt\(2\.0\/\(1\.0\+\(1\.0-anisotropy\)\*\(1\.0-anisotropy\)\)\),MINIMUMVARIANCE\)/);
             expect(shader).not.toContain("alphaG*alphaG*sqrt");
+        });
+    });
+
+    describe("Fuzz", () => {
+        it.each([
+            ["GLSL", openpbrPixelShaderGLSL.shader, openpbrDirectLightingGLSL.shader, openpbrEnvironmentLightingGLSL.shader],
+            ["WGSL", openpbrPixelShaderWGSL.shader, openpbrDirectLightingWGSL.shader, openpbrEnvironmentLightingWGSL.shader],
+        ])("weights the sheen lobe by its directional albedo at the view in both lighting paths in %s", (_language, fragment, direct, environment) => {
+            // The fuzz normal faces the viewer before either lighting path sees it.
+            expect(fragment).toMatch(
+                /fuzzNormalW=dot\(fuzzNormalW,viewDirectionW\)<0\.0 \? -fuzzNormalW : fuzzNormalW;|fuzzNormalW: vec3f=select\(fuzzBlendedNormalW,-fuzzBlendedNormalW,dot\(fuzzBlendedNormalW,viewDirectionW\)<0\.0\);/
+            );
+            // Head-on, the LTC frame comes from the normal alone, not from a tangent frame the mesh may lack.
+            expect(fragment).toMatch(
+                /fuzzLtcX(?:: vec3f)?=(?:select\(fuzzAcrossNormal,|fuzzLtcXLengthSquared>1e-8 \? fuzzLtcX\*inversesqrt\(fuzzLtcXLengthSquared\) : fuzzAcrossNormal;)/
+            );
+            expect(fragment).not.toContain("fuzzTangent");
+            // The albedo and the LTC are computed once, from N.V clamped to 1 and the roughness clamped to the fits' range.
+            expect(fragment).toMatch(/fuzzNdotV(?:: f32)?=min\(fuzzGeoInfo\.NdotV,1\.0\);/);
+            expect(fragment).toMatch(/fuzzLtcRoughness(?:: f32)?=clamp\(fuzz_roughness,0\.01,1\.0\);/);
+            expect(fragment).toMatch(/fuzzAlbedo(?:: f32)?=getFuzzDirectionalAlbedo\(fuzzNdotV,fuzzLtcRoughness\);/);
+            expect(fragment).toMatch(/fuzzLtcInverse(?:: vec2f)?=getFuzzLTCInverse\(fuzzNdotV,fuzzLtcRoughness\);/);
+            // Each light evaluates the lobe in the view's frame, without the fuzz lookup table.
+            expect(direct).toContain("fuzzFresnel=fuzzAlbedo;");
+            expect(direct).toContain("slab_fuzz=shadowedLightColor*preInfo{X}.attenuation*evalFuzz(preInfo{X}.L,fuzzNormalW,fuzzLtcX,fuzzLtcY,fuzzLtcInverse);");
+            expect(direct).not.toContain("getFuzzBRDFLookup");
+            expect(direct).toMatch(/material_surface_direct\+=layer\(material_coated_base,slab_fuzz,fuzzFresnel\*fuzz_weight,vec3f?\(1\.0f?\),fuzz_color\);/);
+            // The environment uses the same albedo, not twice the table's, and reflects the irradiance at the fuzz normal.
+            expect(environment).toMatch(/fuzzIblFresnel(?:: f32)?=fuzzAlbedo;/);
+            expect(environment).toMatch(/fuzzEnvironmentLight(?:: vec3f)?=sampleIrradiance\(\s*fuzzNormalW/);
+            expect(environment).not.toContain("getFuzzBRDFLookup");
+            expect(environment).not.toContain("FUZZ_IBL_SAMPLES");
+            expect(environment).toMatch(/material_surface_ibl=layer\(material_coated_base_ibl,slab_fuzz_ibl,fuzzIblFresnel\*fuzz_weight,vec3f?\(1\.0f?\),fuzz_color\);/);
         });
     });
 
@@ -1390,8 +1425,11 @@ describe("OpenPBRMaterial", () => {
             }
             expect(markDirty).not.toHaveBeenCalled();
 
-            // A change still marks them.
+            // fuzzSampleNumber no longer changes the shader, so it marks nothing.
             material.fuzzSampleNumber = 8;
+            expect(markDirty).not.toHaveBeenCalled();
+            // A change to a setting the shader uses still marks them.
+            material.sssQuality = OpenPBRMaterial.SSS_QUALITY_HIGH;
             expect(markDirty).toHaveBeenCalledTimes(1);
             markDirty.mockRestore();
         });
