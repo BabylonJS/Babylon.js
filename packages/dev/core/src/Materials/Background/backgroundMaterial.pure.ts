@@ -755,10 +755,6 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 fallbacks.addFallback(1, "POINTSIZE");
             }
 
-            if (defines.MULTIVIEW) {
-                fallbacks.addFallback(0, "MULTIVIEW");
-            }
-
             HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights);
 
             //Attributes

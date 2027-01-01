@@ -510,12 +510,14 @@ describe("PBRMaterial", () => {
             expect(withoutShadows(1)).toEqual(fallbacksFor([true], { shadows: false }).calls);
         });
 
-        it("falls back to dropping the shadows before multiview", () => {
-            const { rankOf, definesAt } = fallbacksFor([true], { multiview: true });
+        it("falls back to dropping the shadows, and never multiview", () => {
+            const { effect, rankOf, definesAt } = fallbacksFor([true], { multiview: true });
 
+            expect(effect.defines).toContain("#define MULTIVIEW");
             expect(definesAt(0)).toEqual(["SHADOW0"]);
-            expect(rankOf("MULTIVIEW")).toEqual([1]);
-            expect(fallbacksFor([true], { multiview: true, shadows: false }).rankOf("MULTIVIEW")).toEqual([0]);
+            // A single-view program cannot draw into the two views of a multiview target.
+            expect(rankOf("MULTIVIEW")).toEqual([]);
+            expect(fallbacksFor([true], { multiview: true, shadows: false }).rankOf("MULTIVIEW")).toEqual([]);
         });
 
         it.each([

@@ -3924,11 +3924,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             fallbacks.addFallback(fallbackRank++, "MORPHTARGETS");
         }
 
-        if (defines.MULTIVIEW) {
-            // After the shadows, which a retry drops on their own.
-            fallbacks.addFallback(shadowFallbackRank + 1, "MULTIVIEW");
-        }
-
         //Attributes
         const attribs = [VertexBuffer.PositionKind];
 

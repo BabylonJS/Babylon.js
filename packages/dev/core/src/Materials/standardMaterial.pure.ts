@@ -1171,10 +1171,6 @@ export class StandardMaterial extends StandardMaterialBase {
                 fallbacks.addFallback(4, "FRESNEL");
             }
 
-            if (defines.MULTIVIEW) {
-                fallbacks.addFallback(0, "MULTIVIEW");
-            }
-
             //Attributes
             const attribs = [VertexBuffer.PositionKind];
 
