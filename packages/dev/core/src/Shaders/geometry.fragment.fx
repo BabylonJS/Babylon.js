@@ -96,12 +96,16 @@ uniform int meshBlendTag;
 #include<bumpFragmentFunctions>
 #include<helperFunctions>
 
+// The position of the eye, for the parallax and the irradiance: declared once when both use it
+#if defined(PARALLAX) || (defined(IRRADIANCE) && defined(REFLECTION) && defined(USEIRRADIANCEMAP))
+    #include<__decl__sceneFragment>
+#endif
+
 // IBL includes for irradiance calculation
 #ifdef IRRADIANCE
     #include<pbrFragmentReflectionDeclaration>
     #ifdef REFLECTION
         #ifdef USEIRRADIANCEMAP
-            #include<__decl__sceneFragment>
             uniform mat4 reflectionMatrix;
             uniform vec2 vReflectionInfos;
             uniform vec3 vReflectionDominantDirection;
@@ -134,7 +138,9 @@ uniform int meshBlendTag;
 void main() {
     #include<clipPlaneFragment>
 
-    #ifdef ALPHATEST
+    // Without parallax, the fragment is discarded before its normal is computed. With it, the material displaces the coordinates of
+    // its alpha too: the fragment is discarded once the bump fragment gives the offset (below).
+    #if defined(ALPHATEST) && !defined(PARALLAX)
         #ifdef ALPHAFROMRED
             float alphaTestValue = texture2D(diffuseSampler, vUV).r;
         #else
@@ -150,6 +156,10 @@ void main() {
     vec3 normalOutput;
     #ifdef BUMP
         vec3 normalW = normalize(vNormalW);
+        #ifdef PARALLAX
+            // As the material: the direction to the eye of the view rendered, from the scene UBO (in stereo, the eye rendered)
+            vec3 viewDirectionW = normalize(vEyePosition.xyz - vPositionW);
+        #endif
         #include<bumpFragment>
         #ifdef NORMAL_WORLDSPACE
             normalOutput = normalW;
@@ -161,6 +171,24 @@ void main() {
     #elif defined(POSITION)
         // Derive normal from position
 	    normalOutput = normalize(-cross(dFdx(vPositionW), dFdy(vPositionW)));
+    #endif
+
+    #ifndef BUMP
+        // The offset of the texture coordinates of the material's parallax, which the bump fragment declares
+        vec2 uvOffset = vec2(0.0);
+    #endif
+
+    #if defined(ALPHATEST) && defined(PARALLAX)
+        #ifdef ALPHAFROMRED
+            float alphaTestValue = texture2D(diffuseSampler, vUV + uvOffset).r;
+        #else
+            float alphaTestValue = texture2D(diffuseSampler, vUV + uvOffset).a;
+        #endif
+        #ifdef ALPHATESTFACTOR
+            alphaTestValue *= alphaTestFactor;
+        #endif
+        if (alphaTestValue < alphaCutOff)
+            discard;
     #endif
 
     #ifdef ENCODE_NORMAL
@@ -221,14 +249,14 @@ void main() {
                 // pbr.useRoughnessFromMetallicTextureAlpha = false;
                 // pbr.useRoughnessFromMetallicTextureGreen = true;
                 // pbr.useMetallnessFromMetallicTextureBlue = true;
-                metal *= texture2D(reflectivitySampler, vReflectivityUV).b;
-                roughness *= texture2D(reflectivitySampler, vReflectivityUV).g;
+                metal *= texture2D(reflectivitySampler, vReflectivityUV + uvOffset).b;
+                roughness *= texture2D(reflectivitySampler, vReflectivityUV + uvOffset).g;
             #else
                 #ifdef METALLIC_TEXTURE
-                    metal *= texture2D(metallicSampler, vMetallicUV).r;
+                    metal *= texture2D(metallicSampler, vMetallicUV + uvOffset).r;
                 #endif
                 #ifdef ROUGHNESS_TEXTURE
-                    roughness *= texture2D(roughnessSampler, vRoughnessUV).r;
+                    roughness *= texture2D(roughnessSampler, vRoughnessUV + uvOffset).r;
                 #endif
             #endif
 
@@ -244,7 +272,7 @@ void main() {
 
             vec3 color = vec3(1.0);
             #ifdef ALBEDOTEXTURE
-                color = texture2D(albedoSampler, vAlbedoUV).rgb;
+                color = texture2D(albedoSampler, vAlbedoUV + uvOffset).rgb;
                 #ifdef GAMMAALBEDO
                     color = toLinearSpace(color);
                 #endif
@@ -258,7 +286,7 @@ void main() {
         #else
             // SpecularGlossiness Model + standard material
             #if defined(SPECULARGLOSSINESSTEXTURE) || defined(REFLECTIVITYTEXTURE)
-                reflectivity = texture2D(reflectivitySampler, vReflectivityUV);
+                reflectivity = texture2D(reflectivitySampler, vReflectivityUV + uvOffset);
                 #ifdef GAMMAREFLECTIVITYTEXTURE
                     reflectivity.rgb = toLinearSpace(reflectivity.rgb);
                 #endif
@@ -272,7 +300,7 @@ void main() {
                     reflectivity.a = sqrt(getLuminance(autoMicroSurfaceColorFactor * reflectivity.rgb)) * 0.95;
                 #endif
                 #ifdef MICROSURFACEMAP
-                    reflectivity.a *= texture2D(microSurfaceSampler, vMicroSurfaceUV).r * microSurfaceLevel;
+                    reflectivity.a *= texture2D(microSurfaceSampler, vMicroSurfaceUV + uvOffset).r * microSurfaceLevel;
                 #endif
             #else 
                 #ifdef REFLECTIVITYCOLOR
@@ -294,11 +322,6 @@ void main() {
         float irradiance_alpha = 1.0;
         #ifdef REFLECTION
             #ifdef IRRADIANCE_SCATTER_MASK
-                #ifndef BUMP
-                    // Sampling layer data requires uvOffset to be defined. In the geometry shader, it's only
-                    // defined in the bump fragment, so we'll define it here, if not already defined by the bump fragment.
-                    vec2 uvOffset = vec2(0.0);
-                #endif
                 vec3 vSubsurfaceColor = vec3(1.0);
                 float vSubsurfaceRadius = 0.0;
                 vec3 vSubsurfaceRadiusScale = vec3(1.0);
