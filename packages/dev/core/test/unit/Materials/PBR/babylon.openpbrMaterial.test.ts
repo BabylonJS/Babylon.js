@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type Engine } from "core/Engines/engine";
 import { Constants } from "core/Engines/constants";
@@ -1206,6 +1206,15 @@ describe("OpenPBRMaterial", () => {
 
         // Sets every property and sampler of the registry, the emission coat's included, and gives the emission its coat.
         function createMaterialWithEveryInput(): OpenPBRMaterial {
+            // NullEngine would otherwise start a real .env request after the serialization test finishes.
+            const createCube = vi.spyOn(engine, "createCubeTexture").mockImplementation((url) => {
+                const texture = new InternalTexture(engine, InternalTextureSource.Cube);
+                texture.isCube = true;
+                texture.url = url;
+                return texture;
+            });
+            onTestFinished(() => createCube.mockRestore());
+
             const material = new OpenPBRMaterial("mat", scene);
             const registry = registryOf(material);
             Object.values(registry._propertyList).forEach((property, index) => {
