@@ -345,30 +345,25 @@ export class FramingBehavior implements Behavior<ArcRotateCamera> {
             this._vectorTransition = Animation.CreateAnimation("target", Animation.ANIMATIONTYPE_VECTOR3, 60, FramingBehavior.EasingFunction);
         }
 
+        // The radius depends on whether something else already moves the camera, so it is calculated before the transitions start
+        const hasKnownMode = this._mode === FramingBehavior.FitFrustumSidesMode || this._mode === FramingBehavior.IgnoreBoundsSizeMode;
+        const radius = hasKnownMode ? this._calculateLowerRadiusFromModelBoundingSphere(minimumWorld, maximumWorld, zoomTarget) : 0;
+
         this._betaIsAnimating = true;
         let animatable = Animation.TransitionTo("target", zoomTarget, this._attachedCamera, this._attachedCamera.getScene(), 60, this._vectorTransition, this._framingTime);
         if (animatable) {
             this._animatables.push(animatable);
         }
 
-        // sets the radius and lower radius bounds
+        // Set lower radius bounds and sensibilities
         // Small delta ensures camera is not always at lower zoom limit.
-        let radius = 0;
-        if (this._mode === FramingBehavior.FitFrustumSidesMode) {
-            const position = this._calculateLowerRadiusFromModelBoundingSphere(minimumWorld, maximumWorld);
-            if (this.autoCorrectCameraLimitsAndSensibility) {
+        if (this.autoCorrectCameraLimitsAndSensibility) {
+            if (this._mode === FramingBehavior.FitFrustumSidesMode) {
                 this._attachedCamera.lowerRadiusLimit = radiusWorld.length() + this._attachedCamera.minZ;
-            }
-            radius = position;
-        } else if (this._mode === FramingBehavior.IgnoreBoundsSizeMode) {
-            radius = this._calculateLowerRadiusFromModelBoundingSphere(minimumWorld, maximumWorld);
-            if (this.autoCorrectCameraLimitsAndSensibility && this._attachedCamera.lowerRadiusLimit === null) {
+            } else if (this._mode === FramingBehavior.IgnoreBoundsSizeMode && this._attachedCamera.lowerRadiusLimit === null) {
                 this._attachedCamera.lowerRadiusLimit = this._attachedCamera.minZ;
             }
-        }
 
-        // Set sensibilities
-        if (this.autoCorrectCameraLimitsAndSensibility) {
             const extend = maximumWorld.subtract(minimumWorld).length();
             this._attachedCamera.panningSensibility = 5000 / extend;
             this._attachedCamera.wheelPrecision = 100 / radius;
@@ -401,17 +396,18 @@ export class FramingBehavior implements Behavior<ArcRotateCamera> {
      * Calculates the lowest radius for the camera based on the bounding box of the mesh.
      * @param minimumWorld
      * @param maximumWorld
+     * @param target position the camera is going to look at
      * @returns The minimum distance from the primary mesh's center point at which the camera must be kept in order
      *		 to fully enclose the mesh in the viewing frustum.
      */
-    protected _calculateLowerRadiusFromModelBoundingSphere(minimumWorld: Vector3, maximumWorld: Vector3): number {
+    protected _calculateLowerRadiusFromModelBoundingSphere(minimumWorld: Vector3, maximumWorld: Vector3, target?: Vector3): number {
         const camera = this._attachedCamera;
 
         if (!camera) {
             return 0;
         }
 
-        let distance = camera._calculateLowerRadiusFromModelBoundingSphere(minimumWorld, maximumWorld, this._radiusScale);
+        let distance = camera._calculateLowerRadiusFromModelBoundingSphere(minimumWorld, maximumWorld, this._radiusScale, target);
         if (camera.lowerRadiusLimit && this._mode === FramingBehavior.IgnoreBoundsSizeMode) {
             // Don't exceed the requested limit
             distance = distance < camera.lowerRadiusLimit ? camera.lowerRadiusLimit : distance;

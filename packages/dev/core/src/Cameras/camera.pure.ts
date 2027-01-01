@@ -477,7 +477,7 @@ export class Camera extends Node {
     public _viewHistories = new Map<number, { previous: Matrix; current: Matrix; frameId: number; seeded: boolean }>();
     /** @internal Incremented by resetViewHistory */
     public _viewHistoryResetId = 0;
-    private _doNotComputeProjectionMatrix = false;
+    protected _doNotComputeProjectionMatrix = false;
     private _transformMatrix = Matrix.Zero();
     /** @internal */
     public _frustumPlanes: Plane[];

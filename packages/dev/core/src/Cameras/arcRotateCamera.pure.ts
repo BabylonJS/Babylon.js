@@ -6,6 +6,7 @@ import { type Nullable } from "../types";
 import { type Scene } from "../scene.pure";
 import { Matrix, Vector3, Vector2, TmpVectors, Quaternion } from "../Maths/math.vector.pure";
 import { Clamp } from "../Maths/math.scalar.functions";
+import { Frustum } from "../Maths/math.frustum";
 import { Node } from "../node";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { Mesh } from "../Meshes/mesh.pure";
@@ -1653,7 +1654,12 @@ export class ArcRotateCamera extends TargetCamera {
         meshes = meshes || this.getScene().meshes;
 
         const minMaxVector = Mesh.MinMax(meshes);
-        let distance = this._calculateLowerRadiusFromModelBoundingSphere(minMaxVector.min, minMaxVector.max);
+        // focusOn sets the target below, but a target host replaces it when rendering
+        const target = Mesh.Center(minMaxVector);
+        if (this._targetHost) {
+            this._targetHost.getAbsolutePosition().addToRef(this._targetBoundingCenter ?? Vector3.ZeroReadOnly, target);
+        }
+        let distance = this._calculateLowerRadiusFromModelBoundingSphere(minMaxVector.min, minMaxVector.max, 1, target, this.zoomOnFactor, !doNotUpdateMaxZ);
 
         // If there are defined limits, we need to take them into account
         distance = Math.max(Math.min(distance, this.upperRadiusLimit || Number.MAX_VALUE), this.lowerRadiusLimit || 0);
@@ -1766,7 +1772,14 @@ export class ArcRotateCamera extends TargetCamera {
     /**
      * @internal
      */
-    public _calculateLowerRadiusFromModelBoundingSphere(minimumWorld: Vector3, maximumWorld: Vector3, radiusScale: number = 1): number {
+    public _calculateLowerRadiusFromModelBoundingSphere(
+        minimumWorld: Vector3,
+        maximumWorld: Vector3,
+        radiusScale: number = 1,
+        target: Vector3 = this._getTargetPosition(),
+        distanceScale: number = 1,
+        updatesMaxZ: boolean = false
+    ): number {
         const boxVectorGlobalDiagonal = Vector3.Distance(minimumWorld, maximumWorld);
 
         // Get aspect ratio in order to calculate frustum slope
@@ -1783,7 +1796,68 @@ export class ArcRotateCamera extends TargetCamera {
         const radius = radiusWithoutFraming * radiusScale;
         const distanceForHorizontalFrustum = radius * Math.sqrt(1.0 + 1.0 / (frustumSlopeX * frustumSlopeX));
         const distanceForVerticalFrustum = radius * Math.sqrt(1.0 + 1.0 / (frustumSlopeY * frustumSlopeY));
-        return Math.max(distanceForHorizontalFrustum, distanceForVerticalFrustum);
+        const distance = Math.max(distanceForHorizontalFrustum, distanceForVerticalFrustum);
+
+        // The camera only moves further away if it is known where it ends up. In all other cases, it keeps the previous distance.
+        // - Orthographic projections ignore fovMode, and stereo cameras don't pass it or a frozen projection on to the rig cameras they render with.
+        // - The far plane check below needs the radius to be the depth of the target. That isn't the case in the space of a parent, or if the far plane is tilted.
+        // - lowerTargetYLimit, collisions, the bouncing behavior and any movement in progress change the target or the camera again when rendering.
+        const isFrozen = this._doNotComputeProjectionMatrix;
+        const finalTarget = this._getLockedTargetPosition() ?? target;
+        const canMoveAway =
+            this.mode === Camera.PERSPECTIVE_CAMERA &&
+            this._rigCameras.length === 0 &&
+            (isFrozen || (this.fovMode !== Camera.FOVMODE_VERTICAL_FIXED && this.projectionPlaneTilt === 0)) &&
+            !this.parent &&
+            finalTarget.y >= this.lowerTargetYLimit &&
+            !(this.checkCollisions && this.getScene().collisionsEnabled) &&
+            !this.getBehaviorByName("Bouncing") &&
+            !this._isMoving() &&
+            distance > 0 &&
+            distanceScale > 0;
+        if (!canMoveAway) {
+            return distance;
+        }
+
+        // Move away until the bounding sphere fits between the side planes of the view, unless that moves it behind the far plane. zoomOn sets maxZ to twice the distance
+        const extent = radiusWithoutFraming + Vector3.Distance(finalTarget, Vector3.Center(minimumWorld, maximumWorld));
+        const slope = frustumSlopeY / aspectRatio;
+        let fittingDistance = isFrozen ? 0 : radius * Math.sqrt(1.0 + 1.0 / (slope * slope));
+        let farthestDistance = isFrozen ? Infinity : (updatesMaxZ ? fittingDistance * 2 : (!this.ignoreCameraMaxZ && this.maxZ) || Infinity) - extent;
+        if (isFrozen) {
+            Frustum.GetPlanes(this._projectionMatrix, engine.isNDCHalfZRange).forEach(({ normal, d }, index) => {
+                const planeSlope = this.getScene().useRightHandedSystem ? -normal.z : normal.z;
+                if (planeSlope < 0) {
+                    farthestDistance = Math.min(farthestDistance, (extent + this.targetScreenOffset.length() - d) / planeSlope);
+                } else if (index >= 2 && planeSlope > 0) {
+                    fittingDistance = Math.max(fittingDistance, (radius - d) / planeSlope);
+                }
+            });
+        }
+        // The tolerance is for the rounding of the frozen matrix
+        const fits =
+            fittingDistance > distance * (1 + 1e-6) &&
+            fittingDistance * distanceScale <= farthestDistance &&
+            fittingDistance * Math.max(distanceScale, 1) <= (this.upperRadiusLimit ?? Infinity);
+        return fits ? fittingDistance : distance;
+    }
+
+    /**
+     * Checks for inertia, an interpolation or an animation
+     * @returns true if something is going to move the camera or its target when rendering
+     */
+    private _isMoving(): boolean {
+        return (
+            !this.movement._isIdle ||
+            this._inertialAlphaOffset !== 0 ||
+            this._inertialBetaOffset !== 0 ||
+            this._inertialRadiusOffset !== 0 ||
+            this.inertialPanningX !== 0 ||
+            this.inertialPanningY !== 0 ||
+            !!(<ArcRotateCameraMouseWheelInput>this.inputs.attached["mousewheel"])?._zoomToMouseMotion ||
+            this._isInterpolating ||
+            this.getScene().animatables.some((animatable) => animatable.target === this)
+        );
     }
 
     /**

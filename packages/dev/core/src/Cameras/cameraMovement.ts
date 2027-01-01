@@ -188,17 +188,11 @@ export class CameraMovement {
     }
 
     /**
-     * When called, will take the accumulated pixel deltas set by input classes and convert them into current frame deltas, stored in currentFrameMovementDelta properties
-     * Takes speed, scaling, inertia, and framerate into account to ensure smooth movement
-     * Zeros out pixelDeltas before returning
+     * Whether nothing is moving (no accumulated input, all velocities zero)
+     * @internal
      */
-    public computeCurrentFrameDeltas(): void {
-        const deltaTimeMs = this._scene.getEngine().getDeltaTime();
-        // Use prevFrameTime as fallback when deltaTime is 0 (e.g. first render frame in tests or unusual conditions)
-        const effectiveDeltaMs = this._getEffectiveDeltaMs(deltaTimeMs);
-
-        // Fast-path: when nothing is moving (no accumulated input, all velocities zero), skip all work.
-        if (
+    public get _isIdle(): boolean {
+        return (
             this._zoomVelocity === 0 &&
             this.zoomAccumulatedPixels === 0 &&
             this._panVelocity.x === 0 &&
@@ -214,7 +208,21 @@ export class CameraMovement {
             this.rotationAccumulatedPixels.y === 0 &&
             this.rotationAccumulatedPixels.z === 0 &&
             !this.activeInput
-        ) {
+        );
+    }
+
+    /**
+     * When called, will take the accumulated pixel deltas set by input classes and convert them into current frame deltas, stored in currentFrameMovementDelta properties
+     * Takes speed, scaling, inertia, and framerate into account to ensure smooth movement
+     * Zeros out pixelDeltas before returning
+     */
+    public computeCurrentFrameDeltas(): void {
+        const deltaTimeMs = this._scene.getEngine().getDeltaTime();
+        // Use prevFrameTime as fallback when deltaTime is 0 (e.g. first render frame in tests or unusual conditions)
+        const effectiveDeltaMs = this._getEffectiveDeltaMs(deltaTimeMs);
+
+        // Fast-path: when nothing is moving, skip all work.
+        if (this._isIdle) {
             this.panDeltaCurrentFrame.setAll(0);
             this.rotationDeltaCurrentFrame.setAll(0);
             this.zoomDeltaCurrentFrame = 0;
