@@ -108,18 +108,25 @@ export class MirrorTexture extends RenderTargetTexture {
 
     public override resize(size: TextureSize | { ratio: number }): void {
         super.resize(size);
-        if (!this._adaptiveBlurKernel) {
-            this._preparePostProcesses();
-        } else {
+        if (this._adaptiveBlurKernel) {
             this._autoComputeBlurKernel();
         }
+        // Also when the kernel is the same as before, because the blur draws into the render target, which is a new one
+        this._preparePostProcesses();
     }
 
     protected override _onRatioRescale(): void {
         if (this._sizeRatio) {
-            this.resize(this._initialSizeParameter);
-            if (!this._adaptiveBlurKernel) {
-                this._preparePostProcesses();
+            const width = this.getRenderWidth();
+            const height = this.getRenderHeight();
+            const size = { ratio: this._sizeRatio };
+
+            this._processSizeParameter(size);
+            if (this.getRenderWidth() !== width || this.getRenderHeight() !== height) {
+                this.resize(size);
+                // The new texture is empty, so a mirror that is not rendered every frame has to be rendered again
+                this.resetRefreshCounter();
+                return;
             }
         }
 
