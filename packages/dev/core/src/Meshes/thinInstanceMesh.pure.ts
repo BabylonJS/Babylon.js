@@ -274,12 +274,16 @@ export function RegisterThinInstanceMesh(): void {
 
         matrix.copyToArray(matrixData, index * 16);
 
-        if (this._thinInstanceDataStorage.worldMatrices) {
-            this._thinInstanceDataStorage.worldMatrices[index] = matrix as Matrix;
+        const worldMatrices = this._thinInstanceDataStorage.worldMatrices;
+        if (worldMatrices && worldMatrices[index] !== matrix) {
+            // Copy the matrix, because the caller can reuse it for another instance
+            worldMatrices[index] = matrix.clone();
         }
 
         if (refresh) {
             this.thinInstanceBufferUpdated("matrix");
+            // The cached matrices already have the new matrix, no need to create them again
+            this._thinInstanceDataStorage.worldMatrices = worldMatrices;
 
             if (!this.doNotSyncBoundingInfo) {
                 this.thinInstanceRefreshBoundingInfo(false);
@@ -322,6 +326,9 @@ export function RegisterThinInstanceMesh(): void {
             const numMaxInstances = matrixData ? matrixData.length / 16 : 0;
 
             if (value <= numMaxInstances) {
+                if (value !== this._thinInstanceDataStorage.instancesCount) {
+                    this._thinInstanceDataStorage.worldMatrices = null;
+                }
                 this._thinInstanceDataStorage.instancesCount = value;
             }
         },
@@ -441,6 +448,7 @@ export function RegisterThinInstanceMesh(): void {
                 this._thinInstanceRecreateBuffer(kind);
             }
             this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData!, 0, instancesCount);
+            this._thinInstanceDataStorage.worldMatrices = null;
             this._thinInstanceDataStorage.pickingMutationVersion++;
             this._thinInstanceDataStorage.markPickingMatrixRangeDirty(0, 0x7fffffff);
         } else if (kind === "previousMatrix") {
@@ -471,6 +479,7 @@ export function RegisterThinInstanceMesh(): void {
 
     Mesh.prototype.thinInstancePartialBufferUpdate = function (kind: string, dataOrLength: Float32Array | number, offset: number): void {
         if (kind === "matrix") {
+            this._thinInstanceDataStorage.worldMatrices = null;
             this._thinInstanceDataStorage.pickingMutationVersion++;
             if (typeof dataOrLength === "number") {
                 this._thinInstanceDataStorage.markPickingMatrixRangeDirty(offset, offset + dataOrLength);
