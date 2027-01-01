@@ -25,7 +25,7 @@ import * as WebGPUConstants from "./webgpuConstants";
 import { type WebGPUBufferManager } from "./webgpuBufferManager";
 import { Constants } from "../constants";
 import { type Nullable } from "../../types";
-import { type InternalTexture, InternalTextureSource } from "../../Materials/Textures/internalTexture";
+import { InternalTexture, InternalTextureSource } from "../../Materials/Textures/internalTexture";
 import { type IHardwareTextureWrapper } from "../../Materials/Textures/hardwareTextureWrapper";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture";
 import { WebGPUHardwareTexture } from "./webgpuHardwareTexture";
@@ -2048,6 +2048,29 @@ export class WebGPUTextureManager {
             this._deferredReleaseTextures.push([hardwareTexture, irradianceTexture]);
         } else {
             this._deferredReleaseTextures.push([texture, null]);
+        }
+    }
+
+    /**
+     * Changes the sample count of a depth texture of a render target. Its MSAA textures are created again on demand.
+     * A depth texture that was created for MSAA has a color format, because the MSAA depth is resolved into it. Without MSAA it is drawn into,
+     * so its gpu texture is created again with the depth format.
+     * @param texture depth texture of the render target
+     * @param samples new sample count
+     */
+    public updateDepthTextureSampleCount(texture: InternalTexture, samples: number): void {
+        const hardwareTexture = texture._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+
+        hardwareTexture?.releaseMSAATextures();
+        texture.samples = samples;
+
+        if (hardwareTexture && samples === 1 && hardwareTexture.format !== hardwareTexture.originalFormat) {
+            // Commands of the current frame may still use the previous gpu texture
+            texture._hardwareTexture = null;
+            this.releaseHardwareTexture(hardwareTexture);
+            this.createGPUTextureForInternalTexture(texture, undefined, undefined, undefined, hardwareTexture.textureAdditionalUsages);
+            // The caches must not return bind groups that refer to the previous gpu texture
+            texture._setUniqueId(InternalTexture._Counter++);
         }
     }
 
