@@ -6,7 +6,7 @@
     #define MULTIVIEW_EYE_LAYER
 
     #define sceneEyeData(left, right) (vEyeLayer < 0.5 ? (left) : (right))
-    #define vEyePosition sceneEyeData(vEyePosition, vEyePositionR)
+    #define vEyePosition sceneEyeData(vEyePositionL, vEyePositionR)
     #define sceneEyeView sceneEyeData(view, viewR)
 
     // The coordinates of a world position in the view of the current eye, as given by the texture matrix of a render target texture

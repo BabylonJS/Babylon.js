@@ -14,6 +14,7 @@ uniform Scene {
 	mat4 projectionR;
 	mat4 inverseProjectionR;
 	vec4 vEyePositionR;
+	vec4 vEyePositionL;
 #endif
 	vec4 viewportInfo;
 };

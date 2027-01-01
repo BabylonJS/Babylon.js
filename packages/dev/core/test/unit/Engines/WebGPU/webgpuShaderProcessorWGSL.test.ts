@@ -571,11 +571,12 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(resLogicalAnd.fragmentCode).toContain("true && fragmentInputs.vEyePositionVertex_.x > 0.0");
         });
 
-        it("forwards multiview eye selection via vertexOutputs.vEyeLayer while preserving explicit left-eye scene.vEyePosition.w", () => {
+        it("forwards multiview eye selection via vertexOutputs.vEyeLayer while preserving the explicit head's scene.vEyePosition.w", () => {
             const mvSceneUbo =
                 "struct Scene {\n" +
                 "  viewProjection : mat4x4<f32>,\n" +
                 "  vEyePosition : vec4<f32>,\n" +
+                "  vEyePositionL : vec4<f32>,\n" +
                 "  vEyePositionR : vec4<f32>,\n" +
                 "};\n" +
                 "var<uniform> scene : Scene;\n";
@@ -586,11 +587,11 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
                 "}\n";
 
-            // 1. Swizzled `.xyz` select + standalone `scene.vEyePosition.w`: packs per-eye `.xyz` with left-eye `.w` in 1 varying.
+            // 1. Swizzled `.xyz` select + standalone `scene.vEyePosition.w`: packs per-eye `.xyz` with the head's `.w` in 1 varying.
             const xyzSelectFrag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eyePos = select(scene.vEyePositionR.xyz, scene.vEyePosition.xyz, fragmentInputs.vEyeLayer == 0u);\n" +
+                "  let eyePos = select(scene.vEyePositionR.xyz, scene.vEyePositionL.xyz, fragmentInputs.vEyeLayer == 0u);\n" +
                 "  fragmentOutputs.color = vec4<f32>(eyePos, scene.vEyePosition.w);\n" +
                 "}\n";
 
@@ -603,10 +604,10 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(packedRes.vertexCode).toContain(
                 "  if (vertexOutputs.vEyeLayer != 0u) {\n" +
                     "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionR;\n" +
-                    "    vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;\n" +
                     "  } else {\n" +
-                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;\n" +
-                    "  }"
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionL;\n" +
+                    "  }\n" +
+                    "  vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;"
             );
             const writeLayerIdx = packedRes.vertexCode.indexOf("vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;");
             const writeEyeIdx = packedRes.vertexCode.indexOf("if (vertexOutputs.vEyeLayer != 0u)");
@@ -617,7 +618,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(packedRes.fragmentCode).toContain("fragmentInputs.vEyePositionVertex_.w");
             expect(packedRes.fragmentCode).not.toMatch(/scene\.vEyePosition/);
 
-            // 2. Trailing `.xyz` swizzle (`select(scene.vEyePosition, scene.vEyePositionR, ...).xyz`) also packs into 1 varying.
+            // 2. Trailing `.xyz` swizzle (`select(scene.vEyePositionL, scene.vEyePositionR, ...).xyz`) also packs into 1 varying.
             const trailingProc = new WebGPUShaderProcessorWGSL();
             const trailingCtx = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
             trailingProc.pureMode = true;
@@ -627,7 +628,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             const trailingFrag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                "  let eyePos = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
                 "  fragmentOutputs.color = vec4<f32>(eyePos, scene.vEyePosition.w);\n" +
                 "}\n";
             const trailingRes = trailingProc.finalizeShaders(instancedVtx, trailingFrag);
@@ -635,15 +636,15 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(trailingRes.vertexCode).toContain(
                 "  if (vertexOutputs.vEyeLayer != 0u) {\n" +
                     "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionR;\n" +
-                    "    vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;\n" +
                     "  } else {\n" +
-                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;\n" +
-                    "  }"
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionL;\n" +
+                    "  }\n" +
+                    "  vertexOutputs.vEyePositionVertex_.w = scene.vEyePosition.w;"
             );
             expect(trailingRes.fragmentCode).not.toMatch(/scene\.vEyePosition/);
 
             // 3. Full-vec4 `select(...)` + standalone `scene.vEyePosition.w`: preserves right-eye `.w` on `select` and forwards
-            //    left-eye `.w` in a separate flat scalar varying `vEyePositionWVertex_` (never aliasing right-eye `.w`).
+            //    the head's `.w` in a separate flat scalar varying `vEyePositionWVertex_` (never aliasing an eye's `.w`).
             const fullProc = new WebGPUShaderProcessorWGSL();
             const fullCtx = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
             fullProc.pureMode = true;
@@ -653,7 +654,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             const fullVec4Frag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eye = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
+                "  let eye = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
                 "  fragmentOutputs.color = vec4<f32>(eye.xy, eye.w, scene.vEyePosition.w);\n" +
                 "}\n";
             const fullRes = fullProc.finalizeShaders(instancedVtx, fullVec4Frag);
@@ -662,7 +663,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "  if (vertexOutputs.vEyeLayer != 0u) {\n" +
                     "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionR;\n" +
                     "  } else {\n" +
-                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePosition;\n" +
+                    "    vertexOutputs.vEyePositionVertex_ = scene.vEyePositionL;\n" +
                     "  }"
             );
             expect(fullRes.vertexCode).toContain("@interpolate(flat) vEyePositionWVertex_ : f32,");
@@ -689,22 +690,51 @@ describe("WebGPUShaderProcessorWGSL", () => {
             expect(tightRes.fragmentCode).toContain("scene.vEyePosition.w");
         });
 
+        it("doesn't take the head's position for an eye's in a multiview select", () => {
+            const mvSceneUbo =
+                "struct Scene {\n" +
+                "  viewProjection : mat4x4<f32>,\n" +
+                "  vEyePosition : vec4<f32>,\n" +
+                "  vEyePositionL : vec4<f32>,\n" +
+                "  vEyePositionR : vec4<f32>,\n" +
+                "};\n" +
+                "var<uniform> scene : Scene;\n";
+            const vertex =
+                mvSceneUbo +
+                "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n" +
+                "  vertexOutputs.vEyeLayer = vertexInputs.instanceIndex;\n" +
+                "  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n" +
+                "}\n";
+            // the head and the right eye: not an eye selection, so it keeps both reads
+            const fragment =
+                mvSceneUbo +
+                "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
+                "  fragmentOutputs.color = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
+                "}\n";
+            processor.useVertexEyePosition = true;
+            processor.varyingProcessor("flat varying vEyeLayer: u32;", false, {});
+            const result = processor.finalizeShaders(vertex, fragment);
+            expect(result.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            expect(result.vertexCode).not.toContain("vEyePositionVertex_");
+        });
+
         it("preserves fragment multiview select untouched when vertex-side multiview checks fail or fragment has non-select vEyePositionR reads", () => {
             const mvSceneUbo =
                 "struct Scene {\n" +
                 "  viewProjection : mat4x4<f32>,\n" +
                 "  vEyePosition : vec4<f32>,\n" +
+                "  vEyePositionL : vec4<f32>,\n" +
                 "  vEyePositionR : vec4<f32>,\n" +
                 "};\n" +
                 "var<uniform> scene : Scene;\n";
             const mvFrag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                "  let eyePos = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
                 "  fragmentOutputs.color = vec4<f32>(eyePos, 1.0);\n" +
                 "}\n";
 
-            // 1. Vertex lacks vEyePositionR in its Scene struct -> must NOT rewrite select to left-eye-only.
+            // 1. Vertex lacks the eyes' positions in its Scene struct -> must NOT rewrite select to one eye only.
             const makeProcessor = () => {
                 const p = new WebGPUShaderProcessorWGSL();
                 const c = new WebGPUShaderProcessingContext(ShaderLanguage.WGSL, true);
@@ -717,13 +747,13 @@ describe("WebGPUShaderProcessorWGSL", () => {
 
             const resNoRight = makeProcessor().finalizeShaders(sceneVtx, mvFrag);
             expect(resNoRight.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resNoRight.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            expect(resNoRight.fragmentCode).toContain("select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
 
             // 2. Vertex has vEyePositionR but never writes vertexOutputs.vEyeLayer -> must NOT rewrite select.
             const vtxNoLayerWrite = mvSceneUbo + "@vertex\nfn main(input : VertexInputs) -> FragmentInputs {\n  vertexOutputs.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n";
             const resNoLayerWrite = makeProcessor().finalizeShaders(vtxNoLayerWrite, mvFrag);
             expect(resNoLayerWrite.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resNoLayerWrite.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            expect(resNoLayerWrite.fragmentCode).toContain("select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
 
             // 3. Vertex has an early return -> must NOT inject end-of-main select (for any eye-layer source).
             const vtxEarlyReturn =
@@ -735,7 +765,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 "}\n";
             const resEarlyReturn = makeProcessor().finalizeShaders(vtxEarlyReturn, mvFrag);
             expect(resEarlyReturn.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resEarlyReturn.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            expect(resEarlyReturn.fragmentCode).toContain("select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
 
             // 4. Fragment reads scene.vEyePositionR directly outside select(...) -> must leave shader untouched.
             const mvVtx =
@@ -747,16 +777,16 @@ describe("WebGPUShaderProcessorWGSL", () => {
             const customRightFrag =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let a = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
+                "  let a = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u);\n" +
                 "  let b = scene.vEyePositionR;\n" +
                 "  fragmentOutputs.color = a + b;\n" +
                 "}\n";
             const resCustomRight = makeProcessor().finalizeShaders(mvVtx, customRightFrag);
             expect(resCustomRight.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resCustomRight.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            expect(resCustomRight.fragmentCode).toContain("select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
             expect(resCustomRight.fragmentCode).toContain("let b = scene.vEyePositionR;");
 
-            // 5. Multiview vertex whose fragment reads ONLY scene.vEyePosition (same offset) keeps exact left-eye value.
+            // 5. Multiview vertex whose fragment reads ONLY scene.vEyePosition (same offset) keeps the exact head's value.
             const singleEyeFragMatchingMvUbo =
                 "struct Scene {\n  viewProjection : mat4x4<f32>,\n  vEyePosition : vec4<f32>,\n};\nvar<uniform> scene : Scene;\n" +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n  fragmentOutputs.color = scene.vEyePosition;\n}\n";
@@ -769,12 +799,12 @@ describe("WebGPUShaderProcessorWGSL", () => {
                 mvSceneUbo +
                 "fn select(a : vec4<f32>, b : vec4<f32>, c : bool) -> vec4<f32> { return a; }\n" +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                "  let eyePos = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
                 "  fragmentOutputs.color = vec4<f32>(eyePos, 1.0);\n" +
                 "}\n";
             const resFragShadowSelect = makeProcessor().finalizeShaders(mvVtx, fragShadowSelectFn);
             expect(resFragShadowSelect.vertexCode).not.toContain("vEyePositionVertex_");
-            expect(resFragShadowSelect.fragmentCode).toContain("select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
+            expect(resFragShadowSelect.fragmentCode).toContain("select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u)");
 
             // 7. Vertex-side `select` bindings (closed-block local, main-scope local, and module-level fn) cannot interfere
             //    with stereo forwarding because vertex selection emits `if/else` instead of calling `select`.
@@ -805,7 +835,7 @@ describe("WebGPUShaderProcessorWGSL", () => {
             const mvPackedFragWithW =
                 mvSceneUbo +
                 "@fragment\nfn main(input : FragmentInputs) -> FragmentOutputs {\n" +
-                "  let eyePos = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
+                "  let eyePos = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;\n" +
                 "  fragmentOutputs.color = vec4<f32>(eyePos, scene.vEyePosition.w);\n" +
                 "}\n";
             const resShadowSelectLocal = makeProcessor().finalizeShaders(vtxShadowSelectLocal, mvPackedFragWithW);

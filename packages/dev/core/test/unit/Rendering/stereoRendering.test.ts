@@ -293,9 +293,11 @@ describe("Stereo rendering", () => {
             expect(Rounded(UboValue(ubo, "inverseProjection", 16))).toEqual(Rounded(Matrix.Invert(left.getProjectionMatrix()).asArray()));
             expect(Rounded(UboValue(ubo, "inverseProjectionR", 16))).toEqual(Rounded(Matrix.Invert(right.getProjectionMatrix()).asArray()));
             // each eye's own position, not the head's
-            expect(Rounded(UboValue(ubo, "vEyePosition", 3))).toEqual(Rounded(left.globalPosition.asArray()));
+            expect(Rounded(UboValue(ubo, "vEyePositionL", 3))).toEqual(Rounded(left.globalPosition.asArray()));
             expect(Rounded(UboValue(ubo, "vEyePositionR", 3))).toEqual(Rounded(right.globalPosition.asArray()));
             expect(left.globalPosition.equals(parent.globalPosition)).toBe(false);
+            // and the head's, for the shaders that read a single position
+            expect(Rounded(UboValue(ubo, "vEyePosition", 3))).toEqual(Rounded(parent.globalPosition.asArray()));
         });
 
         it("writes a forced view position (a mirror's) for both eyes", () => {
@@ -307,6 +309,7 @@ describe("Stereo rendering", () => {
             scene._forcedViewPosition = null;
 
             expect(UboValue(ubo, "vEyePosition", 3)).toEqual([1, 2, 3]);
+            expect(UboValue(ubo, "vEyePositionL", 3)).toEqual([1, 2, 3]);
             expect(UboValue(ubo, "vEyePositionR", 3)).toEqual([1, 2, 3]);
         });
 

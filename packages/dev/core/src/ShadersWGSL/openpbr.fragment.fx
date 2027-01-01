@@ -89,7 +89,7 @@ fn layer(slab_bottom: vec3f, slab_top: vec3f, lerp_factor: f32, bottom_multiplie
 fn main(input: FragmentInputs) -> FragmentOutputs {
 #ifdef MULTIVIEW
     // the position of the eye rendered (see multiviewEyeDeclaration)
-    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
+    multiviewEyePosition = select(scene.vEyePositionL, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
 #endif
 
     #if defined(PREPASS_IRRADIANCE) || DEBUGMODE == 50

@@ -141,9 +141,9 @@ describe("Material WGSL shaders in multiview", () => {
                 [Code(processed.vertexCode), "vertexInputs.viewIndex"],
                 [Code(processed.fragmentCode), "fragmentInputs.vEyeLayer"],
             ]) {
-                expect(code).toContain(`multiviewEyePosition=select(scene.vEyePosition,scene.vEyePositionR,${eye} != 0u).xyz;`);
-                // the position read is the eye's: the head's (the left eye's) is read for the selection only
-                expect(code.match(/scene\.vEyePosition\b/g)).toHaveLength(code.match(/multiviewEyePosition=select/g)!.length);
+                expect(code).toContain(`multiviewEyePosition=select(scene.vEyePositionL,scene.vEyePositionR,${eye} != 0u).xyz;`);
+                // the position read is the eye's: the head's position (vEyePosition) is only read for its w, the same for both eyes
+                expect(code.match(/scene\.vEyePosition\b(?!\.w)/g)).toBeNull();
             }
             expect(Code(processed.fragmentCode)).toMatch(/[^=]multiviewEyePosition[^=]/);
         });
