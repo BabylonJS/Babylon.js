@@ -321,15 +321,57 @@ export class ArcRotateCamera extends TargetCamera {
 
     /**
      * Defines the current inertia value used during panning of the camera along the X axis.
+     * Reading this value also reflects the pan delta the movement system will apply this frame
+     * (decays toward 0 over the inertia tail), preserving legacy semantics for "is the camera still animating?" checks.
+     * Setting this to 0 also stops the movement system's pan velocity for backward compatibility.
      */
     @serialize()
-    public inertialPanningX: number = 0;
+    public get inertialPanningX(): number {
+        if (this._inertialPanningX !== 0) {
+            return this._inertialPanningX;
+        }
+        if (this.movement.panAccumulatedPixels.x !== 0) {
+            return this.movement.panAccumulatedPixels.x;
+        }
+        const delta = this.movement.panDeltaCurrentFrame.x;
+        return Math.abs(delta) < this._panningEpsilon ? 0 : delta;
+    }
+
+    public set inertialPanningX(value: number) {
+        this._inertialPanningX = value;
+        if (value === 0) {
+            this.movement.resetPanVelocity();
+        }
+    }
+
+    private _inertialPanningX: number = 0;
 
     /**
      * Defines the current inertia value used during panning of the camera along the Y axis.
+     * Reading this value also reflects the pan delta the movement system will apply this frame
+     * (decays toward 0 over the inertia tail), preserving legacy semantics for "is the camera still animating?" checks.
+     * Setting this to 0 also stops the movement system's pan velocity for backward compatibility.
      */
     @serialize()
-    public inertialPanningY: number = 0;
+    public get inertialPanningY(): number {
+        if (this._inertialPanningY !== 0) {
+            return this._inertialPanningY;
+        }
+        if (this.movement.panAccumulatedPixels.y !== 0) {
+            return this.movement.panAccumulatedPixels.y;
+        }
+        const delta = this.movement.panDeltaCurrentFrame.y;
+        return Math.abs(delta) < this._panningEpsilon ? 0 : delta;
+    }
+
+    public set inertialPanningY(value: number) {
+        this._inertialPanningY = value;
+        if (value === 0) {
+            this.movement.resetPanVelocity();
+        }
+    }
+
+    private _inertialPanningY: number = 0;
 
     /**
      * Defines the distance used to consider the camera in pan mode vs pinch/zoom.
@@ -1315,16 +1357,16 @@ export class ArcRotateCamera extends TargetCamera {
             hasUserInteractions = true;
         }
 
-        if (this.inertialPanningX !== 0 || this.inertialPanningY !== 0) {
-            this._applyPanDelta(this.inertialPanningX, this.inertialPanningY);
-            this.inertialPanningX *= this.panningInertia;
-            this.inertialPanningY *= this.panningInertia;
+        if (this._inertialPanningX !== 0 || this._inertialPanningY !== 0) {
+            this._applyPanDelta(this._inertialPanningX, this._inertialPanningY);
+            this._inertialPanningX *= this.panningInertia;
+            this._inertialPanningY *= this.panningInertia;
             const inertialPanningLimit = this._panningEpsilon;
-            if (Math.abs(this.inertialPanningX) < inertialPanningLimit) {
-                this.inertialPanningX = 0;
+            if (Math.abs(this._inertialPanningX) < inertialPanningLimit) {
+                this._inertialPanningX = 0;
             }
-            if (Math.abs(this.inertialPanningY) < inertialPanningLimit) {
-                this.inertialPanningY = 0;
+            if (Math.abs(this._inertialPanningY) < inertialPanningLimit) {
+                this._inertialPanningY = 0;
             }
             hasUserInteractions = true;
         }
