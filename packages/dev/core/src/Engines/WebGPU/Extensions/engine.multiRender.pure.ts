@@ -255,7 +255,7 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         }
 
         if (rtWrapper._depthStencilTexture) {
-            rtWrapper._depthStencilTexture.samples = samples;
+            this._textureHelper.updateDepthTextureSampleCount(rtWrapper._depthStencilTexture, samples);
         }
 
         const webgpuRtWrapper = rtWrapper as WebGPURenderTargetWrapper;
