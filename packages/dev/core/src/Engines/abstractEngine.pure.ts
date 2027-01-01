@@ -743,7 +743,12 @@ export abstract class AbstractEngine {
         const currentState = this._internalTexturesCache.slice(); // Do a copy because the rebuild will add proxies
 
         for (const internalTexture of currentState) {
-            internalTexture._rebuild();
+            try {
+                internalTexture._rebuild();
+            } catch (error) {
+                // The image of a texture may not be usable anymore (an ImageBitmap that was closed, for instance): the rest must still be restored
+                Logger.Error(`${this.name}: the texture ${internalTexture.label || internalTexture.url || internalTexture.uniqueId} cannot be restored: ${String(error)}`);
+            }
         }
     }
 
