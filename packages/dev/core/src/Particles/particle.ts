@@ -235,14 +235,21 @@ export class Particle {
             }
         }
 
-        const dist = this._properties.initialEndSpriteCellId - this._properties.initialStartSpriteCellId + 1;
+        const startCell = this._properties.initialStartSpriteCellId;
+        const endCell = this._properties.initialEndSpriteCellId;
+        const dist = endCell - startCell + 1;
         let ratio: number;
         if (this._properties.initialSpriteCellLoop) {
             ratio = Clamp(((offsetAge * changeSpeed) % this.lifeTime) / this.lifeTime);
         } else {
             ratio = Clamp((offsetAge * changeSpeed) / this.lifeTime);
         }
-        this.cellIndex = (this._properties.initialStartSpriteCellId + ratio * dist) | 0;
+        let cell = startCell + ratio * dist;
+        if (!this._properties.initialSpriteCellLoop) {
+            // dist counts the end cell, so without looping the cell can land (or be rounded) one past it
+            cell = ratio >= 1 ? endCell : Math.min(cell, Math.max(startCell, endCell));
+        }
+        this.cellIndex = cell | 0;
     }
 
     /**
