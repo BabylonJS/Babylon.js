@@ -3914,6 +3914,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (this._blockEntityCollection) {
             return;
         }
+
+        if (this.meshes.length > 0) {
+            for (const light of this.lights) {
+                light._resyncMissedChanges();
+            }
+        }
+
         this.lights.push(newLight);
         this.sortLightsByPriority();
 
@@ -3922,16 +3929,49 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Add light to all meshes (To support if the light is removed and then re-added)
+        const checkedSourceMeshes = new Set<AbstractMesh>();
         for (const mesh of this.meshes) {
-            if (mesh.lightSources.indexOf(newLight) === -1) {
-                mesh.lightSources.push(newLight);
-                mesh._resyncLightSources();
+            let litMesh = mesh;
+            if (mesh.isAnInstance) {
+                // Instances share the light sources of their source mesh, which is checked once for all of them
+                litMesh = (mesh as InstancedMesh).sourceMesh;
+                if (checkedSourceMeshes.has(litMesh)) {
+                    continue;
+                }
+                checkedSourceMeshes.add(litMesh);
+            }
+
+            const lightSources = litMesh.lightSources;
+            if (lightSources.indexOf(newLight) !== -1) {
+                continue;
+            }
+
+            if (newLight.isEnabled() && newLight.canAffectMesh(litMesh)) {
+                lightSources.push(newLight);
+            }
+
+            // The other lights did not change, so they are only checked again when the list is not in the order of the lights of the scene
+            if (this._areLightsInOrder(lightSources)) {
+                litMesh._markSubMeshesAsLightDirty();
+            } else {
+                litMesh._resyncLightSources();
             }
         }
 
         TimingTools.SetImmediate(() => {
             this.onNewLightAddedObservable.notifyObservers(newLight);
         });
+    }
+
+    private _areLightsInOrder(lights: Light[]): boolean {
+        // From the end, as this mostly finds a light that was just added at the first step
+        let remaining = lights.length;
+        for (let index = this.lights.length - 1; index >= 0 && remaining > 0; index--) {
+            if (this.lights[index] === lights[remaining - 1]) {
+                remaining--;
+            }
+        }
+        return remaining === 0;
     }
 
     /**

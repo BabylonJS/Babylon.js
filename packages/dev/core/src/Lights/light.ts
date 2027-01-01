@@ -257,8 +257,11 @@ export abstract class Light extends Node implements ISortableLight {
      */
     public set includedOnlyMeshes(value: AbstractMesh[]) {
         this._includedOnlyMeshes = value;
-        this._hookArrayForIncludedOnly(value);
+        this._hookArray(value);
     }
+
+    /** The length of both lists together, without the changes that did not update the meshes */
+    private _syncedListLength = 0;
 
     private _excludedMeshes: AbstractMesh[];
     /**
@@ -272,7 +275,7 @@ export abstract class Light extends Node implements ISortableLight {
      */
     public set excludedMeshes(value: AbstractMesh[]) {
         this._excludedMeshes = value;
-        this._hookArrayForExcluded(value);
+        this._hookArray(value);
     }
 
     @serialize("excludeWithLayerMask")
@@ -834,65 +837,67 @@ export abstract class Light extends Node implements ISortableLight {
         // Override in subclasses
     }
 
-    private _hookArrayForExcluded(array: AbstractMesh[]): void {
+    private _hookArray(array: AbstractMesh[]): void {
+        const update = (changedMeshes: AbstractMesh[], lengthChange: number) => {
+            this._syncedListLength += lengthChange;
+
+            // The light reaches every mesh when the included list is empty
+            const wasOrIsEmpty = array.length === 0 || array.length === lengthChange;
+            if (array === this._includedOnlyMeshes && (wasOrIsEmpty || this._getListLength() !== this._syncedListLength)) {
+                this._resyncMeshes();
+            } else if (!this._clusteredContainer) {
+                for (const mesh of changedMeshes) {
+                    // The list accepts missing meshes and other nodes, which have no light sources
+                    mesh?._resyncLightSource?.(this);
+                }
+            }
+        };
+
         const oldPush = array.push;
         array.push = (...items: AbstractMesh[]) => {
             const result = oldPush.apply(array, items);
-
-            if (this._clusteredContainer) {
-                return result;
-            }
-
-            for (const item of items) {
-                item._resyncLightSource(this);
-            }
-
+            update(items, items.length);
             return result;
         };
 
         const oldSplice = array.splice;
         array.splice = (index: number, deleteCount?: number) => {
             const deleted = oldSplice.call(array, index, deleteCount ?? array.length);
-
-            if (this._clusteredContainer) {
-                return deleted;
-            }
-
-            for (const item of deleted) {
-                item._resyncLightSource(this);
-            }
-
+            update(deleted, -deleted.length);
             return deleted;
         };
 
+        // These do not update the meshes: the next change of the included list or the next new light does
+        for (const name of ["pop", "shift", "unshift"] as const) {
+            const oldMethod: (...items: AbstractMesh[]) => any = array[name];
+            array[name] = (...items: AbstractMesh[]) => {
+                this._syncedListLength = NaN;
+                return oldMethod.apply(array, items);
+            };
+        }
+
         // Re-sync every mesh rather than just the ones in the new array: a mesh removed from the
-        // exclusion list would otherwise stay unlit. Mirrors _hookArrayForIncludedOnly.
+        // exclusion list would otherwise stay unlit.
         this._resyncMeshes();
     }
 
-    private _hookArrayForIncludedOnly(array: AbstractMesh[]): void {
-        const oldPush = array.push;
-        array.push = (...items: AbstractMesh[]) => {
-            const result = oldPush.apply(array, items);
+    private _getListLength(): number {
+        return (this._includedOnlyMeshes?.length ?? 0) + (this._excludedMeshes?.length ?? 0);
+    }
 
+    /**
+     * Updates the meshes if a list was changed in a way that does not update them (`pop`, `length = 0`)
+     * @internal
+     */
+    public _resyncMissedChanges(): void {
+        if (this._getListLength() !== this._syncedListLength) {
             this._resyncMeshes();
-
-            return result;
-        };
-
-        const oldSplice = array.splice;
-        array.splice = (index: number, deleteCount?: number) => {
-            const deleted = oldSplice.call(array, index, deleteCount ?? array.length);
-
-            this._resyncMeshes();
-
-            return deleted;
-        };
-
-        this._resyncMeshes();
+        }
     }
 
     private _resyncMeshes() {
+        this._syncedListLength = this._getListLength();
+
         if (this._clusteredContainer) {
             return;
         }
