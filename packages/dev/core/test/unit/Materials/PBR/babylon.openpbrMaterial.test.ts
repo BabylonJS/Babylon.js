@@ -641,12 +641,14 @@ describe("OpenPBRMaterial", () => {
             expect(rankOf("NORMAL")[0]).toBeGreaterThan(shadowRank);
         });
 
-        it("falls back to dropping the shadows before multiview", () => {
-            const { rankOf, definesAt } = fallbackRanksFor([true], true);
+        it("falls back to dropping the shadows, and never multiview", () => {
+            const { rankOf, ranks, definesAt } = fallbackRanksFor([true], true);
 
             const [shadowRank] = rankOf("SHADOW0");
+            expect(Math.min(...ranks)).toBe(shadowRank);
             expect(definesAt(shadowRank)).toEqual(["SHADOW0"]);
-            expect(rankOf("MULTIVIEW")[0]).toBeGreaterThan(shadowRank);
+            // A single-view program cannot draw into the two views of a multiview target.
+            expect(rankOf("MULTIVIEW")).toEqual([]);
         });
 
         it("falls back to dropping a cascaded shadow with its cascades", () => {

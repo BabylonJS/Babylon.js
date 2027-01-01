@@ -33,6 +33,7 @@ import {
     BindIBLParameters,
     BindIBLSamplers,
     HandleFallbacksForShadows,
+    _AddShadowFallbacksBeforeCPUSkinning,
     PrepareAttributesForBakedVertexAnimation,
     PrepareAttributesForBones,
     PrepareAttributesForInstances,
@@ -3874,29 +3875,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         // Fallbacks
         const fallbacks = new EffectFallbacks();
-        let fallbackRank = 0;
-
-        // HandleFallbacksForShadows only removes a light's shadow when SHADOWS is off, so a receiver whose shadow
-        // samplers take it past the fragment texture units would lose its secondary lights and never its shadows.
-        // Drop the shadows first and on their own, so the first retry keeps every light and every other feature. This also
-        // goes before switching a mesh skinned on the GPU to CPU skinning, which would leave the fragment samplers as they are.
-        let shadowFallbackRank = -1;
-        if (defines.SHADOWS) {
-            for (let lightIndex = 0; lightIndex < this._maxSimultaneousLights && defines["LIGHT" + lightIndex]; lightIndex++) {
-                if (defines["SHADOW" + lightIndex]) {
-                    shadowFallbackRank = fallbackRank;
-                    fallbacks.addFallbackBeforeCPUSkinning(shadowFallbackRank, "SHADOW" + lightIndex);
-                    // shadowsVertex writes a cascaded shadow's varyings under SHADOWCSM alone, and they are only
-                    // declared with SHADOW: drop both.
-                    if (defines["SHADOWCSM" + lightIndex]) {
-                        fallbacks.addFallbackBeforeCPUSkinning(shadowFallbackRank, "SHADOWCSM" + lightIndex);
-                    }
-                }
-            }
-        }
-        if (shadowFallbackRank >= 0) {
-            fallbackRank++;
-        }
+        // Drop the shadows first and on their own, so the first retry keeps every light and every other feature, and a mesh
+        // skinned on the GPU stays skinned on the GPU.
+        const shadowFallbackRank = _AddShadowFallbacksBeforeCPUSkinning(defines, fallbacks, this._maxSimultaneousLights, 0);
+        let fallbackRank = shadowFallbackRank + 1;
 
         if (defines.FOG) {
             fallbacks.addFallback(fallbackRank, "FOG");
@@ -3954,11 +3936,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         if (defines.MORPHTARGETS) {
             fallbacks.addFallback(fallbackRank++, "MORPHTARGETS");
-        }
-
-        if (defines.MULTIVIEW) {
-            // After the shadows, which a retry drops on their own.
-            fallbacks.addFallback(shadowFallbackRank + 1, "MULTIVIEW");
         }
 
         //Attributes

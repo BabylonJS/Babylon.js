@@ -12,6 +12,17 @@ test("OpenPBRMaterial receives every kind of shadow as PBRMaterial does", async 
 /** The last published version whose fallbacks switch a mesh skinned on the GPU to CPU skinning before they drop OpenPBR's shadows. */
 const LastPublishedVersionWithCPUSkinningBeforeShadowFallback = "9.40.0";
 
+/** The last published version whose PBRMaterial has no fallback that drops its shadows alone, before switching a mesh skinned on the GPU to CPU skinning. */
+const LastPublishedVersionWithoutPBRShadowFallback = "9.40.0";
+
+/** How the sampler-limit tests set up the floor and its shadow. */
+type SamplerLimitOptions = {
+    /** The material of the floor, OpenPBRMaterial by default. */
+    materialName?: "OpenPBRMaterial" | "PBRMaterial";
+    /** Whether a cascaded shadow tints each cascade, which the fallback must drop with the shadow. */
+    cascadeDebug?: boolean;
+};
+
 /** A single 1x1 pixel PNG, served in place of OpenPBR's blue noise texture so the test does not depend on the asset host. */
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
 
@@ -41,7 +52,7 @@ type UnreachedLimit = {
     samplersWithoutShadow: number;
 };
 
-/** An environment-lit OpenPBR floor whose shadow takes it past the fragment shader's texture units. */
+/** An environment-lit floor whose shadow takes it past the fragment shader's texture units. */
 type SamplerLimitResult = ShadowCompilation & {
     unreached?: undefined;
     /** The fragment shader's texture units. */
@@ -62,7 +73,7 @@ type SamplerLimitResult = ShadowCompilation & {
 };
 
 /**
- * Render an environment-lit OpenPBR floor under a box with a contact-hardening (PCSS) shadow, after giving the floor
+ * Render an environment-lit OpenPBR or PBR floor under a box with a contact-hardening (PCSS) shadow, after giving the floor
  * enough textures that its effect uses all but one of the fragment shader's texture units without the shadow. The
  * shadow's two samplers then take it past the limit. To exercise the fallback rather than the proactive shadow budget,
  * the test overrides the engine's reported limit while compiling with the shadow. The driver still enforces the real
@@ -70,9 +81,15 @@ type SamplerLimitResult = ShadowCompilation & {
  * @param page the page whose engine renders
  * @param cascaded whether the shadow is a cascaded one from a directional light, rather than one from a spot light
  * @param skinned whether a one-bone skeleton skins the floor on the GPU and places it: without the bone, the floor is out of view
+ * @param options the material of the floor, and whether a cascaded shadow tints its cascades
  * @returns what the floor's effect compiled to and how the floor renders, or how far the floor's textures got if they could not reach the limit
  */
-const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = false): Promise<SamplerLimitResult | UnreachedLimit> => {
+const renderSamplerLimitAsync = async (
+    page: Page,
+    cascaded: boolean,
+    skinned = false,
+    { materialName = "OpenPBRMaterial", cascadeDebug = false }: SamplerLimitOptions = {}
+): Promise<SamplerLimitResult | UnreachedLimit> => {
     const envData = fs.readFileSync(path.resolve(__dirname, "../../../playground/public/textures/environment.env")).toString("base64");
     // The material's readiness waits for its blue noise texture, which the floor does not sample: serve it locally.
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
@@ -80,13 +97,20 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
     await page.waitForSelector("#babylon-canvas");
     // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, skinned ? LastPublishedVersionWithCPUSkinningBeforeShadowFallback : LastPublishedVersionWithoutOpenPBRShadows);
+    await skipOnPublishedBuildsUpToAsync(
+        page,
+        materialName === "PBRMaterial"
+            ? LastPublishedVersionWithoutPBRShadowFallback
+            : skinned
+              ? LastPublishedVersionWithCPUSkinningBeforeShadowFallback
+              : LastPublishedVersionWithoutOpenPBRShadows
+    );
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName: "webgl2" });
 
     try {
         return await page.evaluate(
-            async ({ envData, cascaded, skinned }) => {
+            async ({ envData, cascaded, skinned, materialName, cascadeDebug }) => {
                 const B = window.BABYLON;
                 const engine = window.engine!;
                 const maxTextureUnits = engine.getCaps().maxTexturesImageUnits;
@@ -110,9 +134,81 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
 
                 const floor = B.MeshBuilder.CreateGround("floor", { width: 10, height: 10 }, scene);
                 floor.receiveShadows = true;
-                const material = new B.OpenPBRMaterial("floor", scene);
-                material.baseColor = new B.Color3(1, 1, 1);
-                material.specularWeight = 0;
+                // A white floor without specular reflection, and texture slots that leave its lighting unchanged: each multiplies
+                // a factor that is 1, or one that is 0 and stays 0. A slot that a zero weight leaves out of the shader adds no sampler.
+                let material: InstanceType<typeof B.OpenPBRMaterial> | InstanceType<typeof B.PBRMaterial>;
+                // A slot's name, and what puts a texture in it.
+                type Slot = [string, (texture: InstanceType<typeof B.BaseTexture>) => void];
+                let slots: Slot[];
+                if (materialName === "PBRMaterial") {
+                    const pbr = new B.PBRMaterial("floor", scene);
+                    pbr.albedoColor = new B.Color3(1, 1, 1);
+                    pbr.metallic = 0;
+                    pbr.roughness = 1;
+                    pbr.metallicF0Factor = 0;
+                    pbr.clearCoat.isEnabled = true;
+                    pbr.clearCoat.intensity = 0;
+                    pbr.clearCoat.useRoughnessFromMainTexture = false;
+                    pbr.sheen.isEnabled = true;
+                    pbr.sheen.intensity = 0;
+                    pbr.sheen.useRoughnessFromMainTexture = false;
+                    pbr.sheen.roughness = 1;
+                    pbr.anisotropy.isEnabled = true;
+                    pbr.anisotropy.intensity = 0;
+                    pbr.iridescence.isEnabled = true;
+                    pbr.iridescence.intensity = 0;
+                    const pbrSlots = [
+                        "albedoTexture",
+                        "baseWeightTexture",
+                        "baseDiffuseRoughnessTexture",
+                        "ambientTexture",
+                        "metallicTexture",
+                        "metallicReflectanceTexture",
+                        "emissiveTexture",
+                    ] as const;
+                    slots = [
+                        ...pbrSlots.map((slot): Slot => [slot, (texture) => (pbr[slot] = texture)]),
+                        ["clearCoat.texture", (texture) => (pbr.clearCoat.texture = texture)],
+                        ["clearCoat.textureRoughness", (texture) => (pbr.clearCoat.textureRoughness = texture)],
+                        ["sheen.texture", (texture) => (pbr.sheen.texture = texture)],
+                        ["sheen.textureRoughness", (texture) => (pbr.sheen.textureRoughness = texture)],
+                        ["iridescence.texture", (texture) => (pbr.iridescence.texture = texture)],
+                        ["iridescence.thicknessTexture", (texture) => (pbr.iridescence.thicknessTexture = texture)],
+                        ["anisotropy.texture", (texture) => (pbr.anisotropy.texture = texture)],
+                    ];
+                    material = pbr;
+                } else {
+                    const openpbr = new B.OpenPBRMaterial("floor", scene);
+                    openpbr.baseColor = new B.Color3(1, 1, 1);
+                    openpbr.specularWeight = 0;
+                    const openpbrSlots = [
+                        "baseColorTexture",
+                        "baseWeightTexture",
+                        "ambientOcclusionTexture",
+                        "baseDiffuseRoughnessTexture",
+                        "baseMetalnessTexture",
+                        "specularWeightTexture",
+                        "specularColorTexture",
+                        "specularRoughnessTexture",
+                        "specularRoughnessAnisotropyTexture",
+                        "coatWeightTexture",
+                        "coatColorTexture",
+                        "coatRoughnessTexture",
+                        "coatRoughnessAnisotropyTexture",
+                        "coatDarkeningTexture",
+                        "fuzzWeightTexture",
+                        "fuzzColorTexture",
+                        "fuzzRoughnessTexture",
+                        "emissionColorTexture",
+                        "thinFilmWeightTexture",
+                        "thinFilmThicknessTexture",
+                        "transmissionWeightTexture",
+                        "subsurfaceWeightTexture",
+                        "geometryThicknessTexture",
+                    ] as const;
+                    slots = openpbrSlots.map((slot): Slot => [slot, (texture) => (openpbr[slot] = texture)]);
+                    material = openpbr;
+                }
                 // Keep the environment's share of the floor's brightness low enough that the direct light shows: the floor's
                 // color is in gamma space, where a little linear light already reads bright.
                 material.environmentIntensity = 0.1;
@@ -159,6 +255,7 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
                     const cascadedGenerator = new B.CascadedShadowGenerator(512, light);
                     cascadedGenerator.numCascades = 2;
                     cascadedGenerator.shadowMaxZ = 20;
+                    cascadedGenerator.debug = cascadeDebug;
                     generator = cascadedGenerator;
                 } else {
                     light = new B.SpotLight("light", new B.Vector3(-3, 3, 0), new B.Vector3(1, -1, 0), Math.PI / 2, 1, scene);
@@ -208,6 +305,10 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
                     }
                     // The material's defines are those it created the effect with, before any fallback.
                     const requested = drawWrapper()!.defines!.toString().split("\n");
+                    // PBRMaterial adds this define to its effect when the material doesn't use a uniform buffer, as on some CI devices.
+                    if (material instanceof B.PBRMaterial && !material._uniformBuffer.useUbo) {
+                        requested.push("#define DISABLE_MATERIAL_UNIFORM_BUFFER");
+                    }
                     const current = effect()!;
                     const compiledDefines = current.defines.split("\n");
                     return {
@@ -228,36 +329,9 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
                     throw new Error("The floor did not compile without its shadow");
                 }
                 const white = () => B.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 255]), 1, 1, scene);
-                // Texture slots that leave the white floor's lighting unchanged: each multiplies a factor that is 1, or
-                // one that is 0 and stays 0. A slot that a zero weight leaves out of the shader adds no sampler.
-                const slots = [
-                    "baseColorTexture",
-                    "baseWeightTexture",
-                    "ambientOcclusionTexture",
-                    "baseDiffuseRoughnessTexture",
-                    "baseMetalnessTexture",
-                    "specularWeightTexture",
-                    "specularColorTexture",
-                    "specularRoughnessTexture",
-                    "specularRoughnessAnisotropyTexture",
-                    "coatWeightTexture",
-                    "coatColorTexture",
-                    "coatRoughnessTexture",
-                    "coatRoughnessAnisotropyTexture",
-                    "coatDarkeningTexture",
-                    "fuzzWeightTexture",
-                    "fuzzColorTexture",
-                    "fuzzRoughnessTexture",
-                    "emissionColorTexture",
-                    "thinFilmWeightTexture",
-                    "thinFilmThicknessTexture",
-                    "transmissionWeightTexture",
-                    "subsurfaceWeightTexture",
-                    "geometryThicknessTexture",
-                ] as const;
                 let samplersWithoutShadow = effect()!.getSamplers().length;
                 let control: ShadowCompilation | undefined;
-                for (const slot of slots) {
+                for (const [slot, setTexture] of slots) {
                     if (samplersWithoutShadow >= maxTextureUnits - 1) {
                         break;
                     }
@@ -269,7 +343,7 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
                             throw new Error("The floor did not compile again without its shadow");
                         }
                     }
-                    material[slot] = white();
+                    setTexture(white());
                     if (!(await compileAsync())) {
                         throw new Error(`The floor did not compile without its shadow, with ${slot}`);
                     }
@@ -329,7 +403,7 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
                 scene.dispose();
                 return result;
             },
-            { envData, cascaded, skinned }
+            { envData, cascaded, skinned, materialName, cascadeDebug }
         );
     } finally {
         await page.evaluate(evaluateDisposeEngine);
@@ -342,8 +416,9 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean, skinned = 
  * @param result what the floor's effect compiled to and how the floor renders
  * @param cascaded whether the shadow is a cascaded one
  * @param skinned whether a bone skins the floor on the GPU, which the retry must keep
+ * @param cascadeDebug whether the cascaded shadow tints its cascades, which the retry must drop with it
  */
-const expectSamplerLimitRecovery = (result: SamplerLimitResult | UnreachedLimit, cascaded: boolean, skinned = false) => {
+const expectSamplerLimitRecovery = (result: SamplerLimitResult | UnreachedLimit, cascaded: boolean, skinned = false, cascadeDebug = false) => {
     const summary = JSON.stringify(result);
     if (result.unreached) {
         // The floor's textures reach 15 of 16 units, the limit WebGL2 guarantees: a GPU with more is one the floor cannot fill.
@@ -363,7 +438,9 @@ const expectSamplerLimitRecovery = (result: SamplerLimitResult | UnreachedLimit,
     expect(compiled, `the floor's effect compiles once its shadow does not fit: ${summary}`).toBe(true);
     // The first fallback drops the shadow, and only the shadow: the light and every other feature stay.
     expect.soft(fallbacks, `fallbacks tried: ${summary}`).toBe(1);
-    expect.soft(removedDefines.sort(), `defines the fallback removed: ${summary}`).toEqual(shadowDefines);
+    // lightFragment reads the cascade debug color, which is declared with the shadow, so it goes with the shadow.
+    const removedShadowDefines = cascadeDebug ? [...shadowDefines, "#define SHADOWCSMDEBUG0"] : shadowDefines;
+    expect.soft(removedDefines.sort(), `defines the fallback removed: ${summary}`).toEqual(removedShadowDefines);
     expect.soft(addedDefines, `defines the compiled effect added: ${summary}`).toEqual([]);
     expect.soft(shadowSamplers, `shadow samplers left in the compiled effect: ${summary}`).toEqual([]);
     // The environment lights the floor, and the light still adds to it.
@@ -391,4 +468,16 @@ test("OpenPBRMaterial drops a cascaded PCSS shadow that takes it past the textur
 
 test("OpenPBRMaterial drops a PCSS shadow that takes a mesh skinned on the GPU past the texture units, and keeps it skinned on the GPU", async ({ page }) => {
     expectSamplerLimitRecovery(await renderSamplerLimitAsync(page, false, true), false, true);
+});
+
+test("PBRMaterial drops a PCSS shadow that takes it past the texture units, and keeps its light", async ({ page }) => {
+    expectSamplerLimitRecovery(await renderSamplerLimitAsync(page, false, false, { materialName: "PBRMaterial" }), false);
+});
+
+test("PBRMaterial drops a cascaded PCSS shadow that takes it past the texture units with its cascade debug colors, and keeps its light", async ({ page }) => {
+    expectSamplerLimitRecovery(await renderSamplerLimitAsync(page, true, false, { materialName: "PBRMaterial", cascadeDebug: true }), true, false, true);
+});
+
+test("PBRMaterial drops a PCSS shadow that takes a mesh skinned on the GPU past the texture units, and keeps it skinned on the GPU", async ({ page }) => {
+    expectSamplerLimitRecovery(await renderSamplerLimitAsync(page, false, true, { materialName: "PBRMaterial" }), false, true);
 });

@@ -23,6 +23,24 @@ import { pbrClusteredLightingFunctions as pbrClusteredLightingFunctionsGLSL } fr
 import { pbrClusteredLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrClusteredLightingFunctions";
 import { pbrDirectLightingFunctions as pbrDirectLightingFunctionsGLSL } from "core/Shaders/ShadersInclude/pbrDirectLightingFunctions";
 import { pbrDirectLightingFunctionsWGSL } from "core/ShadersWGSL/ShadersInclude/pbrDirectLightingFunctions";
+import { lightUboDeclaration as lightUboDeclarationGLSL } from "core/Shaders/ShadersInclude/lightUboDeclaration";
+import { lightUboDeclarationWGSL } from "core/ShadersWGSL/ShadersInclude/lightUboDeclaration";
+import { EffectFallbacks } from "core/Materials/effectFallbacks";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { PointLight } from "core/Lights/pointLight";
+import { DirectionalLight } from "core/Lights/directionalLight";
+import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
+import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGenerator";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { Skeleton } from "core/Bones/skeleton";
+import { Bone } from "core/Bones/bone";
+import { type Mesh } from "core/Meshes/mesh";
+// Load the shadow map shaders that ShadowGenerator imports on construction before the test environment is torn down.
+import "core/Shaders/shadowMap.fragment";
+import "core/Shaders/shadowMap.vertex";
+import "core/Shaders/depthBoxBlur.fragment";
+import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
 
 describe("PBRMaterial", () => {
     let subject: Engine;
@@ -378,6 +396,195 @@ describe("PBRMaterial", () => {
 
             expect(material.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(false);
             expect(bentReady).toHaveBeenCalledOnce();
+        });
+    });
+
+    describe("shadow fallbacks", () => {
+        afterEach(() => {
+            vi.restoreAllMocks();
+            scene.dispose();
+            subject.dispose();
+        });
+
+        type FallbackOptions = { shadows?: boolean; multiview?: boolean; skinned?: boolean; cascadeDebug?: boolean };
+
+        // Skins the mesh on the GPU with one bone.
+        const skin = (mesh: Mesh, target: Scene) => {
+            const vertexCount = mesh.getTotalVertices();
+            const weights = new Float32Array(vertexCount * 4);
+            for (let i = 0; i < vertexCount; i++) {
+                weights[i * 4] = 1;
+            }
+            mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(vertexCount * 4));
+            mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            mesh.skeleton = new Skeleton("skeleton", "skeleton", target);
+            new Bone("bone", mesh.skeleton);
+            mesh.numBoneInfluencers = 1;
+        };
+
+        // The fallbacks a PBR receiver gets in a scene of its own, lit by the given lights: a point light with or without a
+        // shadow, or a directional light with a cascaded shadow.
+        const fallbacksFor = (lights: (boolean | "cascaded")[], { shadows = true, multiview = false, skinned = false, cascadeDebug = false }: FallbackOptions = {}) => {
+            const target = new Scene(subject);
+            const caster = CreateBox("caster", {}, target);
+            const camera = new FreeCamera("camera", new Vector3(0, 5, -10), target);
+            if (multiview) {
+                // Only the view count of the camera's output target decides MULTIVIEW.
+                camera.outputRenderTarget = { getViewCount: () => 2 } as unknown as RenderTargetTexture;
+            }
+            lights.forEach((shadow, index) => {
+                if (shadow === "cascaded") {
+                    // NullEngine reports no CSM support and cannot allocate the depth texture CSM asks for.
+                    subject._features.supportCSM = true;
+                    vi.spyOn(subject, "_createDepthStencilTexture").mockImplementation(() => new InternalTexture(subject, InternalTextureSource.DepthStencil));
+                    const light = new DirectionalLight("light" + index, new Vector3(0, -1, 0), target);
+                    const generator = new CascadedShadowGenerator(64, light);
+                    generator.debug = cascadeDebug;
+                    generator.addShadowCaster(caster);
+                    light.shadowEnabled = shadows;
+                    return;
+                }
+                const light = new PointLight("light" + index, new Vector3(index, 2, 0), target);
+                if (shadow) {
+                    new ShadowGenerator(64, light).addShadowCaster(caster);
+                    light.shadowEnabled = shadows;
+                }
+            });
+
+            const material = new PBRMaterial("mat", target);
+            const mesh = CreateBox("receiver", {}, target);
+            if (skinned) {
+                skin(mesh, target);
+            }
+            mesh.receiveShadows = true;
+            mesh.material = material;
+
+            const addFallback = vi.spyOn(EffectFallbacks.prototype, "addFallback");
+            const addFallbackBeforeCPUSkinning = vi.spyOn(EffectFallbacks.prototype, "addFallbackBeforeCPUSkinning");
+            // The effect can compile on the null engine before the test reduces its fallbacks, which unbinds the mesh from them:
+            // keep it bound, as it is while a compilation fails.
+            vi.spyOn(EffectFallbacks.prototype, "unBindMesh").mockImplementation(() => {});
+            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+            const calls = addFallback.mock.calls.map(([rank, name]) => ({ rank, name }));
+            const fallbacks = addFallback.mock.contexts[0] as EffectFallbacks;
+            const beforeCPUSkinning = addFallbackBeforeCPUSkinning.mock.calls.map(([, name]) => name);
+            vi.restoreAllMocks();
+            return {
+                calls,
+                fallbacks,
+                beforeCPUSkinning,
+                mesh,
+                effect: mesh.subMeshes[0].effect!,
+                rankOf: (define: string) => calls.filter(({ name }) => name === define).map(({ rank }) => rank),
+                definesAt: (rank: number) => calls.filter((call) => call.rank === rank).map(({ name }) => name),
+                // The fallbacks other than the shadows', one rank lower for every rank the shadows take.
+                withoutShadows: (shadowRanks: number) => calls.filter(({ name }) => !name.startsWith("SHADOW")).map(({ rank, name }) => ({ rank: rank - shadowRanks, name })),
+            };
+        };
+
+        it("falls back to dropping every shadow first, and keeps its other fallbacks in their order after them", () => {
+            // Two shadowed lights around an unshadowed one.
+            const { calls, rankOf, definesAt, beforeCPUSkinning, withoutShadows } = fallbacksFor([true, false, true]);
+
+            // The first retry removes the shadows and nothing else, and it goes before CPU skinning.
+            expect(rankOf("SHADOW0")).toEqual([0]);
+            expect(Math.min(...calls.map(({ rank }) => rank))).toBe(0);
+            expect(definesAt(0).sort()).toEqual(["SHADOW0", "SHADOW2"]);
+            expect(beforeCPUSkinning.sort()).toEqual(["SHADOW0", "SHADOW2"]);
+            // The first light is never removed, and the others only after the shadows.
+            expect(rankOf("LIGHT0")).toEqual([]);
+            expect(rankOf("LIGHT1")[0]).toBeGreaterThan(0);
+            // Every other fallback has the rank it has without the shadows, plus one.
+            const unshadowed = fallbacksFor([true, false, true], { shadows: false });
+            expect(unshadowed.beforeCPUSkinning).toEqual([]);
+            expect(withoutShadows(1)).toEqual(unshadowed.calls);
+        });
+
+        it("falls back to dropping a single light's shadow on its own", () => {
+            const { rankOf, definesAt, withoutShadows } = fallbacksFor([true]);
+
+            expect(definesAt(0)).toEqual(["SHADOW0"]);
+            // HandleFallbacksForShadows returns 0 with a single light: what follows it still comes after the shadow,
+            // with the rank it has without the shadow, plus one.
+            expect(rankOf("SPECULARTERM")[0]).toBeGreaterThan(0);
+            expect(withoutShadows(1)).toEqual(fallbacksFor([true], { shadows: false }).calls);
+        });
+
+        it("falls back to dropping the shadows, and never multiview", () => {
+            const { effect, rankOf, definesAt } = fallbacksFor([true], { multiview: true });
+
+            expect(effect.defines).toContain("#define MULTIVIEW");
+            expect(definesAt(0)).toEqual(["SHADOW0"]);
+            // A single-view program cannot draw into the two views of a multiview target.
+            expect(rankOf("MULTIVIEW")).toEqual([]);
+            expect(fallbacksFor([true], { multiview: true, shadows: false }).rankOf("MULTIVIEW")).toEqual([]);
+        });
+
+        it.each([
+            ["GLSL", lightUboDeclarationGLSL.shader, lightFragmentGLSL.shader],
+            ["WGSL", lightUboDeclarationWGSL.shader, lightFragmentWGSL.shader],
+        ])("falls back to dropping a cascaded shadow with its cascades and its debug color in %s", (_language, declaration, lightFragment) => {
+            // The vertex shader writes the cascades' varyings under SHADOWCSM alone, so it goes with SHADOW.
+            const { rankOf } = fallbacksFor([false, "cascaded"]);
+            expect(rankOf("SHADOW1")).toEqual([0]);
+            expect(rankOf("SHADOWCSM1")).toEqual([0]);
+            expect(rankOf("SHADOWCSMDEBUG1")).toEqual([]);
+            expect(rankOf("SHADOW0")).toEqual([]);
+
+            // The shadow's code declares the cascade debug color, and lightFragment reads it under SHADOWCSMDEBUG alone, so it
+            // goes with SHADOW too.
+            expect(declaration.indexOf("#ifdef SHADOWCSMDEBUG{X}")).toBeGreaterThan(declaration.indexOf("#ifdef SHADOW{X}"));
+            expect(lightFragment).toMatch(/#ifdef SHADOWCSMDEBUG\{X\}\s*diffuseBase\+=info\.diffuse\*shadowDebug\{X\};/);
+            const debug = fallbacksFor([false, "cascaded"], { cascadeDebug: true });
+            expect(debug.definesAt(0).sort()).toEqual(["SHADOW1", "SHADOWCSM1", "SHADOWCSMDEBUG1"]);
+        });
+
+        it("adds no fallback before CPU skinning without a shadow", () => {
+            const { rankOf, beforeCPUSkinning } = fallbacksFor([true, false], { shadows: false });
+
+            expect(beforeCPUSkinning).toEqual([]);
+            expect(rankOf("SHADOW0")).toEqual([]);
+            // A mesh skinned on the GPU switches to CPU skinning first, as before.
+            const skinned = fallbacksFor([true, false], { shadows: false, skinned: true });
+            const reduced = skinned.fallbacks.reduce(skinned.effect.defines, skinned.effect);
+            expect(reduced).toContain("#define NUM_BONE_INFLUENCERS 0\n");
+            expect(skinned.mesh.computeBonesUsingShaders).toBe(false);
+        });
+
+        it("drops the shadow, then switches a receiver skinned on the GPU to CPU skinning, then removes the rest in its order", () => {
+            // A shadowed light and an unshadowed one.
+            const { fallbacks, effect, mesh, calls } = fallbacksFor([true, false], { skinned: true });
+            expect(fallbacks).toBeInstanceOf(EffectFallbacks);
+            expect(effect.defines).toContain("#define NUM_BONE_INFLUENCERS 1\n");
+            expect(effect.defines).toContain("#define SHADOW0\n");
+            expect(effect.defines).toContain("#define LIGHT1\n");
+
+            // Each retry, with the defines it removed, whether the mesh is still skinned on the GPU, and whether the effect forced CPU skinning.
+            const steps: { removed: string[]; gpuSkinning: boolean; forcedToCPU: boolean }[] = [];
+            let defines = effect.defines;
+            while (fallbacks.hasMoreFallbacks && steps.length < 20) {
+                const reduced = fallbacks.reduce(defines, effect);
+                const lines = reduced.split("\n");
+                steps.push({
+                    removed: defines.split("\n").filter((line) => line.trim() && !lines.includes(line)),
+                    gpuSkinning: mesh.computeBonesUsingShaders,
+                    forcedToCPU: effect._bonesComputationForcedToCPU,
+                });
+                defines = reduced;
+            }
+
+            // The first retry drops the shadow alone, and keeps the mesh skinned on the GPU.
+            expect(steps[0]).toEqual({ removed: ["#define SHADOW0"], gpuSkinning: true, forcedToCPU: false });
+            // CPU skinning stays a fallback for when dropping the shadow is not enough.
+            expect(steps[1]).toEqual({ removed: ["#define NUM_BONE_INFLUENCERS 1"], gpuSkinning: false, forcedToCPU: true });
+            expect(defines).toContain("#define NUM_BONE_INFLUENCERS 0\n");
+            // Then every other rank, in the order the material gave them, the second light's included. A rank without a fallback
+            // still takes a retry. The first light stays.
+            const maxRank = Math.max(...calls.map(({ rank }) => rank));
+            const expected = Array.from({ length: maxRank }, (_, index) => calls.filter(({ rank }) => rank === index + 1).map(({ name }) => name));
+            expect(steps.slice(2).map(({ removed }) => removed.map((line) => line.split(" ")[1]).sort())).toEqual(expected.map((names) => names.sort()));
+            expect(steps.slice(2).some(({ removed }) => removed.includes("#define LIGHT1"))).toBe(true);
+            expect(defines).toContain("#define LIGHT0\n");
         });
     });
 
