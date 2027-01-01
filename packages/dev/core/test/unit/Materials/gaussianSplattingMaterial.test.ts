@@ -323,7 +323,7 @@ describe("GaussianSplattingMaterial shared attributes", () => {
     });
 });
 
-describe("GaussianSplattingMaterial depth clip planes", () => {
+describe("GaussianSplattingMaterial depth clip planes and compensation", () => {
     let engine: NullEngine;
     let scene: Scene;
     let mesh: GaussianSplattingMesh;
@@ -394,6 +394,26 @@ describe("GaussianSplattingMaterial depth clip planes", () => {
         mesh.material!.clipPlane3 = null;
         material.isReady(mesh);
         expect(material._getDrawWrapper().effect!.defines).not.toContain("CLIPPLANE3");
+    });
+
+    it.each([
+        ["depth material in GLSL", makeDepthMaterial, ShaderLanguage.GLSL],
+        ["depth material in WGSL", makeDepthMaterial, ShaderLanguage.WGSL],
+        ["shadow depth material in GLSL", makeShadowDepthMaterial, ShaderLanguage.GLSL],
+        ["shadow depth material in WGSL", makeShadowDepthMaterial, ShaderLanguage.WGSL],
+    ])("compensates the opacity in the %s when the splat material does", (_name, makeMaterial, shaderLanguage) => {
+        const material = makeMaterial(shaderLanguage);
+        const isCompensated = () => {
+            material.isReady(mesh);
+            return material._getDrawWrapper().effect!.defines.split("\n").includes("#define COMPENSATION 1");
+        };
+        expect(isCompensated()).toBe(false);
+
+        (mesh.material as GaussianSplattingMaterial).compensation = true;
+        expect(isCompensated()).toBe(true);
+
+        (mesh.material as GaussianSplattingMaterial).compensation = false;
+        expect(isCompensated()).toBe(false);
     });
 });
 

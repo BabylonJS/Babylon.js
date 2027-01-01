@@ -169,6 +169,11 @@ class GaussianSplattingDepthMaterial extends ShaderMaterial {
             this.clipPlane5 = material.clipPlane5;
             this.clipPlane6 = material.clipPlane6;
         }
+        // The opacity decides what a splat covers: it must be the one of the main pass
+        const compensation = material instanceof GaussianSplattingMaterial && material.compensation;
+        if (compensation !== this.options.defines.includes("COMPENSATION 1")) {
+            this.setDefine("COMPENSATION", compensation && "1");
+        }
         if (mesh) {
             // The mesh can get its first part, or lose its last one, after this material was created
             const isCompound = !!GetSourceMesh(mesh).isCompound;
