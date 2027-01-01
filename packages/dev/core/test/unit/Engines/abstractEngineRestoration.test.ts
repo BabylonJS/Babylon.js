@@ -1,4 +1,6 @@
 import { EngineFunctionContext } from "core/Engines/abstractEngine.functions";
+import { Constants } from "core/Engines/constants";
+import "core/Engines/Extensions/engine.dynamicTexture";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type IEffectCreationOptions } from "core/Materials/effect";
 import { type IFileRequest } from "core/Misc/fileRequest";
@@ -167,5 +169,41 @@ describe("Engine context restoration", () => {
         expect(prepare.mock.calls[0][1]).toContain("gl_Position");
         expect(effect.getPipelineContext()).not.toBe(previousPipelineContext);
         expect(effect.isReady()).toBe(true);
+    });
+
+    it("restores the rest when the image of a texture was closed", async () => {
+        const engine = new NullEngine();
+        const logError = vi.spyOn(Logger, "Error").mockImplementation(() => {});
+        onTestFinished(() => {
+            logError.mockRestore();
+            engine.dispose();
+        });
+        // Like WebGPU, which cannot copy an image that was closed
+        const upload = vi.spyOn(engine, "updateDynamicTexture").mockImplementation((texture, source) => {
+            if (!source.width) {
+                throw new Error("The image source is detached");
+            }
+            texture!._dynamicTextureSource = source;
+            texture!.isReady = true;
+        });
+        const textures = [1, 2].map(() => engine.createDynamicTexture(16, 16, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE));
+        const images = textures.map(() => ({ width: 16, height: 16 }) as HTMLCanvasElement);
+        textures.forEach((texture, index) => engine.updateDynamicTexture(texture, images[index], false));
+        // What ImageBitmap.close() does
+        images[0].width = images[0].height = 0;
+        upload.mockClear();
+
+        for (let loss = 1; loss <= 2; loss++) {
+            await RestoreAfterContextLostAsync(engine);
+
+            expect(upload).toHaveBeenCalledTimes(2 * loss);
+            expect(textures.map((texture) => texture.isReady)).toEqual([false, true]);
+            expect(logError).toHaveBeenCalledTimes(loss);
+            expect(logError.mock.lastCall![0]).toContain("The image source is detached");
+        }
+
+        // The application can give the texture another image
+        engine.updateDynamicTexture(textures[0], { width: 16, height: 16 } as HTMLCanvasElement, false);
+        expect(textures[0].isReady).toBe(true);
     });
 });
