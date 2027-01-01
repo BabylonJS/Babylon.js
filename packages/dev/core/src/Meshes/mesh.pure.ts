@@ -410,9 +410,9 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
     }
 }
 
-// After a context loss, the buffers of thin instances whose matrices were given by parts (they do not keep their data) are created again by
-// their size only: gives them their matrices again, and the automatic previous matrices on the next draw (the matrices drawn in the last frame)
-function RestoreThinInstanceMatrices(storage: _ThinInstanceDataStorage): void {
+// After a context loss, the buffers of thin instances whose data were given by parts (they do not keep their data) are created again by
+// their size only: gives them their data again, and the automatic previous matrices on the next draw (the matrices drawn in the last frame)
+function RestoreThinInstanceBuffers(storage: _ThinInstanceDataStorage, userStorage: Mesh["_userThinInstanceBuffersStorage"] | undefined): void {
     const instancesCount = storage.instancesCount || undefined;
     if (storage.matrixData) {
         storage.matrixBuffer?.updateDirectly(storage.matrixData, 0, instancesCount);
@@ -422,6 +422,15 @@ function RestoreThinInstanceMatrices(storage: _ThinInstanceDataStorage): void {
     }
     storage.previousMatrixHistoryBuffer = null;
     storage.previousMatrixBufferUploadedCount = 0;
+    if (userStorage) {
+        for (const kind in userStorage.data) {
+            // The order of the splats is in the buffer of the matrices
+            const buffer = kind === "splatIndex" ? storage.matrixBuffer : userStorage.vertexBuffers[kind];
+            if (buffer && !buffer.getData()) {
+                buffer.updateDirectly(userStorage.data[kind], 0);
+            }
+        }
+    }
 }
 
 /**
@@ -3672,7 +3681,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._userInstancedBuffersStorage.vertexArrayObjects = {};
             }
         }
-        RestoreThinInstanceMatrices(this._thinInstanceDataStorage);
+        RestoreThinInstanceBuffers(this._thinInstanceDataStorage, this._userThinInstanceBuffersStorage);
         this._internalMeshDataInfo._effectiveMaterial = null;
         super._rebuild(dispose);
     }
