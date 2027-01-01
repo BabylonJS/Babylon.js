@@ -1,10 +1,19 @@
 import { AssetContainer } from "core/assetContainer";
+import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
+import { AnaglyphArcRotateCamera } from "core/Cameras/Stereoscopic/anaglyphArcRotateCamera";
+import { StereoscopicArcRotateCamera } from "core/Cameras/Stereoscopic/stereoscopicArcRotateCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { DirectionalLight } from "core/Lights/directionalLight";
+import { PointLight } from "core/Lights/pointLight";
+import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
+import { type ShadowLight } from "core/Lights/shadowLight";
+import { SpotLight } from "core/Lights/spotLight";
 import { Plane } from "core/Maths/math.plane";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
-import { type Effect, type IEffectCreationOptions } from "core/Materials/effect";
+import { Viewport } from "core/Maths/math.viewport";
+import { Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type Material } from "core/Materials/material";
@@ -13,8 +22,12 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import "core/Lights/Shadows/shadowGeneratorSceneComponent";
+import "core/Rendering/depthRendererSceneComponent";
 
 describe("GaussianSplattingMaterial", () => {
     let engine: NullEngine;
@@ -46,13 +59,20 @@ describe("GaussianSplattingMaterial", () => {
         engine.dispose();
     });
 
+    // Binds the material like the draw of a camera does: with the viewport and the matrices of the camera
+    const bindForCamera = (camera: Camera) => {
+        scene.activeCamera = camera;
+        engine.setViewport(camera.viewport);
+        scene.updateTransformMatrix();
+        GaussianSplattingMaterial.BindEffect({ material } as unknown as Mesh, effect, scene);
+    };
+
     it("derives each focal axis from the projection matrix in horizontal fixed-FOV mode", () => {
         const camera = new FreeCamera("camera", Vector3.Zero(), scene);
         camera.fov = 0.8;
         camera.fovMode = Camera.FOVMODE_HORIZONTAL_FIXED;
-        scene.activeCamera = camera;
 
-        GaussianSplattingMaterial.BindEffect({ material } as unknown as Mesh, effect, scene);
+        bindForCamera(camera);
 
         const projection = camera.getProjectionMatrix();
         const expectedFocal = engine.getRenderWidth() / 2 / Math.tan(camera.fov / 2);
@@ -74,9 +94,8 @@ describe("GaussianSplattingMaterial", () => {
         camera.orthoRight = 4;
         camera.orthoBottom = -2;
         camera.orthoTop = 2;
-        scene.activeCamera = camera;
 
-        GaussianSplattingMaterial.BindEffect({ material } as unknown as Mesh, effect, scene);
+        bindForCamera(camera);
 
         expect(setFloat2).toHaveBeenCalledWith("focal", 125, 125);
     });
@@ -95,8 +114,7 @@ describe("GaussianSplattingMaterial", () => {
         scene.activeCameras = [leftCamera, rightCamera];
 
         for (const camera of scene.activeCameras!) {
-            scene.activeCamera = camera;
-            GaussianSplattingMaterial.BindEffect({ material } as unknown as Mesh, effect, scene);
+            bindForCamera(camera);
         }
 
         const leftFocal = (engine.getRenderWidth() * leftCamera.viewport.width) / 2 / Math.tan(leftCamera.fov / 2);
@@ -115,14 +133,159 @@ describe("GaussianSplattingMaterial", () => {
         rigCamera.rigParent = rigParent;
         secondRigCamera.rigParent = rigParent;
         rigParent._rigCameras.push(rigCamera, secondRigCamera);
-        scene.activeCamera = rigCamera;
 
-        GaussianSplattingMaterial.BindEffect({ material } as unknown as Mesh, effect, scene);
+        bindForCamera(rigCamera);
 
         const eyeWidth = engine.getRenderWidth() * rigCamera.viewport.width;
         const expectedFocal = eyeWidth / 2 / Math.tan(rigCamera.fov / 2);
-        expect(setFloat2).toHaveBeenCalledWith("invViewport", 1 / (eyeWidth / 2), 1 / engine.getRenderHeight());
+        expect(setFloat2).toHaveBeenCalledWith("invViewport", 1 / eyeWidth, 1 / engine.getRenderHeight());
         expect(setFloat2).toHaveBeenCalledWith("focal", expect.closeTo(expectedFocal, 4), expect.closeTo(expectedFocal, 4));
+    });
+});
+
+describe("GaussianSplattingMaterial size in pixels", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let mesh: GaussianSplattingMesh;
+    let bound: { size: number[]; viewport: number[]; focal: number[]; projectionFocal: number[] }[];
+
+    beforeEach(() => {
+        engine = new NullEngine({ renderWidth: 640, renderHeight: 320, textureSize: 512, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        scene = new Scene(engine);
+        mesh = new GaussianSplattingMesh("splats", null, scene);
+        // No sort worker in Node.
+        mesh.disableDepthSort = true;
+        const splat = new ArrayBuffer(32);
+        new Float32Array(splat).fill(0.1, 3, 6);
+        new Uint8Array(splat).fill(255, 24);
+        mesh.updateData(splat);
+
+        // For each draw of the splats: the values that are bound, next to those of the viewport and the projection that are set
+        bound = [];
+        const setFloat2 = Effect.prototype.setFloat2;
+        vi.spyOn(Effect.prototype, "setFloat2").mockImplementation(function (this: Effect, name, x, y) {
+            const { width, height } = engine._getViewportInFragmentCoordinates();
+            if (name === "invViewport") {
+                const projection = Matrix.Invert(scene.getViewMatrix()).multiply(scene.getTransformMatrix());
+                bound.push({ size: [1 / x, 1 / y], viewport: [width, height], focal: [], projectionFocal: [(width * projection.m[0]) / 2, (height * projection.m[5]) / 2] });
+            } else if (name === "focal") {
+                bound[bound.length - 1].focal = [x, y];
+            }
+            return setFloat2.call(this, name, x, y);
+        });
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const createCamera = (viewport?: Viewport) => {
+        const camera = new ArcRotateCamera("camera", -Math.PI / 2, Math.PI / 2, 3, Vector3.Zero(), scene);
+        if (viewport) {
+            camera.viewport = viewport;
+        }
+        return camera;
+    };
+
+    // Renders a frame, and returns what each draw of the splats binds: the size, and the focal length as a multiple of the right one
+    const drawAsync = async () => {
+        await scene.whenReadyAsync();
+        scene.render();
+        bound.length = 0;
+        scene.render();
+        return bound.map(({ size, viewport, focal, projectionFocal }) => ({ viewport, size, focal: focal.map((value, axis) => value / projectionFocal[axis]) }));
+    };
+
+    // A draw that binds the size and the projection it is drawn with
+    const rightDraw = (width: number, height: number) => ({
+        viewport: [width, height],
+        size: [expect.closeTo(width, 4), expect.closeTo(height, 4)],
+        focal: [expect.closeTo(1, 4), expect.closeTo(1, 4)],
+    });
+
+    it("is the one of the viewport of a camera that draws to the canvas", async () => {
+        scene.activeCameras = [createCamera(new Viewport(0, 0, 0.5, 1)), createCamera(new Viewport(0.5, 0, 0.25, 0.5))];
+
+        expect(await drawAsync()).toEqual([rightDraw(320, 320), rightDraw(160, 160)]);
+    });
+
+    it.each([
+        ["as large as its viewport", true, 320],
+        ["as large as the canvas", false, 640],
+    ])("is the one of the texture that a post-process fills, %s", async (_name, adaptScaleToCurrentViewport, width) => {
+        const camera = createCamera(new Viewport(0.5, 0, 0.5, 1));
+        new PassPostProcess("pass", 1, camera).adaptScaleToCurrentViewport = adaptScaleToCurrentViewport;
+        scene.activeCamera = camera;
+
+        expect(await drawAsync()).toEqual([rightDraw(width, 320)]);
+    });
+
+    it("is the one of the depth map of a camera with a viewport", async () => {
+        const camera = createCamera(new Viewport(0, 0, 0.5, 1));
+        scene.activeCamera = camera;
+        scene.enableDepthRenderer(camera);
+
+        expect(await drawAsync()).toEqual([rightDraw(640, 320), rightDraw(320, 320)]);
+    });
+
+    it.each<[string, () => Camera, number, number]>([
+        ["side by side", () => new StereoscopicArcRotateCamera("stereo", 0, 1, 3, Vector3.Zero(), 0.05, true, scene), 320, 320],
+        ["over and under", () => new StereoscopicArcRotateCamera("stereo", 0, 1, 3, Vector3.Zero(), 0.05, false, scene), 640, 160],
+        ["in an anaglyph", () => new AnaglyphArcRotateCamera("stereo", 0, 1, 3, Vector3.Zero(), 0.05, scene), 640, 320],
+    ])("is the one of each eye of a stereo camera, %s", async (_name, createStereoCamera, width, height) => {
+        scene.activeCamera = createStereoCamera();
+
+        expect(await drawAsync()).toEqual([rightDraw(width, height), rightDraw(width, height)]);
+    });
+
+    it.each<[string, () => ShadowLight]>([
+        [
+            "directional",
+            () => {
+                const light = new DirectionalLight("light", Vector3.Forward(), scene);
+                light.shadowFrustumSize = 4;
+                return light;
+            },
+        ],
+        ["spot", () => new SpotLight("light", new Vector3(0, 0, -4), Vector3.Forward(), 1, 1, scene)],
+        ["point", () => new PointLight("light", new Vector3(0, 0, -4), scene)],
+    ])("comes from the shadow map and the %s light in a shadow map, whatever the camera is", async (_name, createLight) => {
+        const camera = createCamera();
+        scene.activeCamera = camera;
+        const light = createLight();
+        light.shadowMinZ = 1;
+        light.shadowMaxZ = 20;
+        const shadowGenerator = new ShadowGenerator(256, light);
+        shadowGenerator.setTransparencyShadow(true);
+        shadowGenerator.addShadowCaster(mesh);
+
+        expect(await drawAsync()).toEqual([rightDraw(256, 256), rightDraw(640, 320)]);
+        const shadowDraw = bound[0];
+
+        camera.fov = 0.4;
+        camera.viewport = new Viewport(0, 0, 0.5, 0.5);
+        expect(await drawAsync()).toEqual([rightDraw(256, 256), rightDraw(320, 160)]);
+        expect(bound[0]).toEqual(shadowDraw);
+    });
+
+    it("leaves the projection of the scene alone while a post-process is filled", async () => {
+        const camera = createCamera(new Viewport(0.5, 0, 0.5, 1));
+        new PassPostProcess("pass", 1, camera).adaptScaleToCurrentViewport = true;
+        scene.activeCamera = camera;
+        await scene.whenReadyAsync();
+        scene.render();
+
+        // Sprites and particles are drawn with this matrix after the splats
+        let before: number[] = [];
+        let after: number[] = [];
+        scene.onBeforeDrawPhaseObservable.add(() => (before = Array.from(scene.getProjectionMatrix().m)));
+        scene.onAfterDrawPhaseObservable.add(() => (after = Array.from(scene.getProjectionMatrix().m)));
+        scene.render();
+
+        expect(before.length).toBe(16);
+        expect(after).toEqual(before);
     });
 });
 

@@ -357,12 +357,20 @@ export class GaussianSplattingMaterial extends PushMaterial {
     private _partMotionHistory = new Map<number, IGaussianSplattingPartMotionHistory>();
     private _renderPassObserver: Nullable<Observer<number>> = null;
 
-    private static _BindViewportAndFocal(effect: Effect, camera: Camera | null, renderWidth: number, renderHeight: number, invViewportWidth = renderWidth): void {
-        effect.setFloat2("invViewport", 1 / invViewportWidth, 1 / renderHeight);
+    /**
+     * Binds the size in pixels of what the splats are drawn into, and the focal length in pixels of the projection they are drawn with.
+     * Both come from the draw and not from the active camera: a post-process, a depth map or a shadow map is filled whatever the viewport of
+     * the camera is, and a shadow map is drawn with the projection of the light.
+     * @param effect effect to bind the values to
+     * @param scene scene that is being rendered
+     */
+    private static _BindViewportAndFocal(effect: Effect, scene: Scene): void {
+        const { width, height } = scene.getEngine()._getViewportInFragmentCoordinates();
+        effect.setFloat2("invViewport", 1 / width, 1 / height);
 
-        if (camera) {
-            const projection = camera.getProjectionMatrix();
-            effect.setFloat2("focal", (renderWidth * projection.m[0]) / 2, (renderHeight * projection.m[5]) / 2);
+        if (scene.activeCamera) {
+            const projection = scene.getProjectionMatrix();
+            effect.setFloat2("focal", (width * projection.m[0]) / 2, (height * projection.m[5]) / 2);
         } else {
             effect.setFloat2("focal", 1000, 1000);
         }
@@ -583,12 +591,6 @@ export class GaussianSplattingMaterial extends PushMaterial {
      * @param scene scene that contains mesh and camera used for rendering
      */
     public static BindEffect(mesh: Mesh, effect: Effect, scene: Scene): void {
-        const engine = scene.getEngine();
-        const camera = scene.activeCamera;
-
-        const renderWidth = engine.getRenderWidth() * (camera?.viewport.width ?? 1);
-        const renderHeight = engine.getRenderHeight() * (camera?.viewport.height ?? 1);
-
         const material = mesh.material;
         const gsMaterial = material instanceof GaussianSplattingMaterial ? material : null;
         const gsMesh = gsMaterial?._sourceMesh ?? (mesh.reservedDataStore?._gaussianSplattingSourceMesh as GaussianSplattingMesh | undefined);
@@ -597,10 +599,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
             return;
         }
 
-        // check if rigcamera, get number of rigs
-        const numberOfRigs = camera?.rigParent?.rigCameras.length || 1;
-
-        GaussianSplattingMaterial._BindViewportAndFocal(effect, camera, renderWidth, renderHeight, renderWidth / numberOfRigs);
+        GaussianSplattingMaterial._BindViewportAndFocal(effect, scene);
         effect.setFloat("kernelSize", gsMaterial?.kernelSize || GaussianSplattingMaterial.KernelSize);
         effect.setFloat("minPixelSize", gsMaterial ? gsMaterial.minPixelSize : GaussianSplattingMaterial.MinPixelSize);
         effect.setFloat("alpha", (material?.alpha ?? 1) * gsMesh.opacityScale);
@@ -821,9 +820,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         shaderMaterial.bindView(effect);
         shaderMaterial.bindViewProjection(effect);
 
-        const renderWidth = engine.getRenderWidth() * camera.viewport.width;
-        const renderHeight = engine.getRenderHeight() * camera.viewport.height;
-        GaussianSplattingMaterial._BindViewportAndFocal(effect, camera, renderWidth, renderHeight);
+        GaussianSplattingMaterial._BindViewportAndFocal(effect, scene);
         const gsMaterial = material instanceof GaussianSplattingMaterial ? material : null;
         effect.setFloat("kernelSize", gsMaterial && gsMaterial.kernelSize ? gsMaterial.kernelSize : GaussianSplattingMaterial.KernelSize);
         effect.setFloat("minPixelSize", gsMaterial ? gsMaterial.minPixelSize : GaussianSplattingMaterial.MinPixelSize);

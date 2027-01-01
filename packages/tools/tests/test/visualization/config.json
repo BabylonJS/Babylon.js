@@ -294,6 +294,13 @@
             "dependsOn": ["Cameras", "GaussianSplatting", "Loaders", "SPLATLoader"]
         },
         {
+            "title": "Gaussian Splatting Size",
+            "playgroundId": "#327ZWX#0",
+            "referenceImage": "gsplat-size.png",
+            "errorRatio": 0.5,
+            "dependsOn": ["Cameras", "GaussianSplatting", "PostProcesses", "Shadows"]
+        },
+        {
             "title": "Gaussian Splatting Shadows",
             "playgroundId": "#R6MGUZ#0",
             "referenceImage": "gsplat-shadows.png",
