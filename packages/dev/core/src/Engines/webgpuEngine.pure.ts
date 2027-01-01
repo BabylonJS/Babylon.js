@@ -2605,13 +2605,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             depthStencilAttachment: mainDepthAttachment,
         };
 
-        // A resize can come in the middle of a frame (registered views of different sizes): the depth clear frame must not end its timestamp sample
+        // This is not a frame of the application, and it can come in the middle of one (registered views of different sizes): it is not counted,
+        // timed or announced, and it must not end the timestamp sample of the frame
         this._timestampQuery.framesSuspended = true;
         try {
             this.beginFrame();
             this._startMainRenderPass(true, null, true, false);
             this._endCurrentRenderPass();
-            this._frameId--; // We don't want to count the frame as a real frame, because it was only used to initialize the depth texture
             this.endFrame();
         } finally {
             this._timestampQuery.framesSuspended = false;
@@ -5377,15 +5377,22 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Begin a new frame
      */
     public override beginFrame(): void {
+        // The depth clear of a resize is not a frame of the application: the time since the last frame belongs to the next one
+        const isFrame = !this._timestampQuery.framesSuspended;
+
         this._timestampQuery.startFrame(this._uploadEncoder);
-        this._measureFps();
+        if (isFrame) {
+            this._measureFps();
+        }
         if (this._snapshotRecordAgain) {
             this._snapshotRecordAgain = false;
             if (this._snapshotRendering.enabled) {
                 this._snapshotRendering.reset();
             }
         }
-        super.beginFrame();
+        if (isFrame) {
+            super.beginFrame();
+        }
     }
 
     /**
@@ -5415,7 +5422,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         this.flushFramebuffer(true);
 
-        if (this.maxFramesInFlight > 0) {
+        const isFrame = !this._timestampQuery.framesSuspended;
+        if (isFrame && this.maxFramesInFlight > 0) {
             this._countFrameInFlight();
         }
 
@@ -5434,7 +5442,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._cacheRenderPipeline.endFrame();
         this._cacheBindGroups.endFrame();
 
-        super.endFrame();
+        if (isFrame) {
+            super.endFrame();
+        }
     }
 
     // The frame is on the GPU until the GPU has done all the work submitted so far: its intermediate flushes too
