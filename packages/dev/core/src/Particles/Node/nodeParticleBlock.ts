@@ -6,6 +6,8 @@ import { type NodeParticleBuildState } from "./nodeParticleBuildState";
 import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
 import { GetClass } from "core/Misc/typeStore";
+import { RegisterMathColor } from "core/Maths/math.color.pure";
+import { RegisterMathVector } from "core/Maths/math.vector.pure";
 
 /**
  * Defines a block that can be used inside a node based particle system
@@ -340,6 +342,10 @@ export class NodeParticleBlock {
      * @internal
      */
     public _deserialize(serializationObject: any) {
+        // Port and input block values are looked up by class name, so the math classes have to be registered.
+        RegisterMathVector();
+        RegisterMathColor();
+
         this._name = serializationObject.name;
         this.comments = serializationObject.comments;
         this.visibleOnFrame = !!serializationObject.visibleOnFrame;

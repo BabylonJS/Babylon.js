@@ -7,13 +7,13 @@ import { NodeMaterialBlockConnectionPointMode } from "../../Enums/nodeMaterialBl
 import { NodeMaterialSystemValues } from "../../Enums/nodeMaterialSystemValues";
 import { type Nullable } from "../../../../types";
 import { type Effect } from "../../../../Materials/effect.pure";
-import { Matrix, Vector2, Vector3, Vector4 } from "../../../../Maths/math.vector.pure";
+import { Matrix, RegisterMathVector, Vector2, Vector3, Vector4 } from "../../../../Maths/math.vector.pure";
 import { type Scene } from "../../../../scene.pure";
 import { type NodeMaterialConnectionPoint } from "../../nodeMaterialBlockConnectionPoint";
 import { type NodeMaterialBuildState } from "../../nodeMaterialBuildState";
 import { NodeMaterialBlockTargets } from "../../Enums/nodeMaterialBlockTargets";
 import { GetClass, RegisterClass } from "../../../../Misc/typeStore";
-import { Color3, Color4, TmpColors, TmpVectors } from "../../../../Maths/math";
+import { Color3, Color4, RegisterMathColor, TmpColors, TmpVectors } from "../../../../Maths/math";
 import { AnimatedInputBlockTypes } from "./animatedInputBlockTypes";
 import { Observable } from "../../../../Misc/observable.pure";
 import { type NodeMaterial } from "../../nodeMaterial.pure";
@@ -922,6 +922,10 @@ export class InputBlock extends NodeMaterialBlock {
      * @param rootUrl - defines the root URL
      */
     public override _deserialize(serializationObject: any, scene: Scene, rootUrl: string) {
+        // Input values are looked up by class name, so the math classes have to be registered.
+        RegisterMathVector();
+        RegisterMathColor();
+
         this._mode = serializationObject.mode;
         super._deserialize(serializationObject, scene, rootUrl);
 
