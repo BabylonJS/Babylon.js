@@ -128,6 +128,14 @@ export const SkyMaterialProperties: FunctionComponent<{ material: SkyMaterial }>
             />
             <BoundProperty
                 component={SwitchPropertyLine}
+                label="Use Real Sun Size"
+                description="Draw the sun at its real angular size (0.533° across) instead of the default disc, which is twice as wide."
+                target={material}
+                propertyKey="useRealSunSize"
+                docLink="https://doc.babylonjs.com/toolsAndResources/assetLibraries/materialsLibrary/skyMat/#configuring-the-sky-material"
+            />
+            <BoundProperty
+                component={SwitchPropertyLine}
                 label="Use Sun Pos"
                 description="Enable custom sun position."
                 target={material}
