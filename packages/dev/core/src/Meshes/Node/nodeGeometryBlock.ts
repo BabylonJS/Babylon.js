@@ -1,4 +1,6 @@
 import { GetClass } from "../../Misc/typeStore";
+import { RegisterMathColor } from "../../Maths/math.color.pure";
+import { RegisterMathVector } from "../../Maths/math.vector.pure";
 import { serialize } from "../../Misc/decorators";
 import { UniqueIdGenerator } from "../../Misc/uniqueIdGenerator";
 import { type NodeGeometryBlockConnectionPointTypes } from "./Enums/nodeGeometryConnectionPointTypes";
@@ -414,6 +416,10 @@ export class NodeGeometryBlock {
      * @internal
      */
     public _deserialize(serializationObject: any) {
+        // Port and input block values are looked up by class name, so the math classes have to be registered.
+        RegisterMathVector();
+        RegisterMathColor();
+
         this._name = serializationObject.name;
         this.comments = serializationObject.comments;
         this.visibleOnFrame = !!serializationObject.visibleOnFrame;
