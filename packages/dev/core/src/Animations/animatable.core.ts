@@ -604,7 +604,7 @@ function ProcessLateAnimationBindingsForQuaternions(
     refQuaternion: Quaternion
 ): Quaternion {
     if (holder.totalWeight === 0 && holder.totalAdditiveWeight === 0) {
-        return refQuaternion;
+        return refQuaternion.copyFrom(holder.originalValue);
     }
 
     const originalAnimation = holder.animations[0];
