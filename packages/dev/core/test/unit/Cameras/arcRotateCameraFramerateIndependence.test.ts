@@ -498,6 +498,61 @@ describe("ArcRotateCamera legacy inertialOffset back-compat", () => {
         // After two frames, 0.5 * 0.9 * 0.9 = 0.405
         expect(camera.inertialPanningX).toBeCloseTo(0.405, 4);
     });
+
+    // A drag of the target that is released after one frame
+    const startPanGlide = () => {
+        camera.beta = 1;
+        camera.getViewMatrix(true);
+        injectPanPixels(camera, 5, 5);
+        camera._checkInputs();
+        camera.movement.activeInput = false;
+    };
+
+    it("keeps panning after the drag, until the glide ends", () => {
+        startPanGlide();
+        const target = camera.target.clone();
+        simulateFrames(camera, 10);
+        expect(Vector3.Distance(camera.target, target)).toBeGreaterThan(1);
+    });
+
+    it.each<[string, () => void]>([
+        ["setting inertialPanningX = 0", () => (camera.inertialPanningX = 0)],
+        ["setting inertialPanningY = 0", () => (camera.inertialPanningY = 0)],
+        ["detachControl", () => camera.detachControl()],
+    ])("%s cancels the movement-system pan glide", (_name, stop) => {
+        camera.attachControl();
+        startPanGlide();
+        stop();
+        const target = camera.target.clone();
+        simulateFrames(camera, 10);
+        expect(camera.target.asArray()).toEqual(target.asArray());
+    });
+
+    it("restoreState during a pan glide brings the camera back to its stored target", () => {
+        camera.storeState();
+        startPanGlide();
+        camera.restoreState();
+        simulateFrames(camera, 300);
+        expect(Vector3.Distance(camera.target, Vector3.Zero())).toBeLessThan(0.001);
+    });
+
+    it("interpolateTo during a pan glide reaches its target", () => {
+        startPanGlide();
+        camera.interpolateTo(1, 1, 5, Vector3.Zero(), undefined, 0.2);
+        simulateFrames(camera, 300);
+        expect(camera.radius).toBeCloseTo(5, 3);
+        expect(Vector3.Distance(camera.target, Vector3.Zero())).toBeLessThan(0.001);
+    });
+
+    it("inertialPanningX and inertialPanningY getters reflect the movement-system pan, and return 0 when the camera is idle", () => {
+        camera._checkInputs();
+        expect([camera.inertialPanningX, camera.inertialPanningY]).toEqual([0, 0]);
+        injectPanPixels(camera, 5, -3);
+        expect([camera.inertialPanningX, camera.inertialPanningY]).toEqual([5, -3]);
+        camera._checkInputs();
+        expect(camera.inertialPanningX).toBeGreaterThan(0);
+        expect(camera.inertialPanningY).toBeLessThan(0);
+    });
 });
 
 // =================================================================================================
