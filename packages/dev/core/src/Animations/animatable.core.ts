@@ -650,6 +650,10 @@ function ProcessLateAnimationBindingsForQuaternions(
 
         for (let animIndex = 0; animIndex < holder.animations.length; animIndex++) {
             const runtimeAnimation = holder.animations[animIndex];
+            if (runtimeAnimation.weight === 0) {
+                // It adds nothing, and the mix below would divide by 0 if the first two weights were 0
+                continue;
+            }
             quaternions.push(runtimeAnimation.currentValue);
             weights.push(runtimeAnimation.weight / normalizer);
         }
@@ -659,6 +663,10 @@ function ProcessLateAnimationBindingsForQuaternions(
         let cumulativeAmount = 0;
         for (let index = 0; index < quaternions.length;) {
             if (!index) {
+                if (quaternions.length === 1) {
+                    refQuaternion.copyFrom(quaternions[0]);
+                    break;
+                }
                 Quaternion.SlerpToRef(quaternions[index], quaternions[index + 1], weights[index + 1] / (weights[index] + weights[index + 1]), refQuaternion);
                 cumulativeQuaternion = refQuaternion;
                 cumulativeAmount = weights[index] + weights[index + 1];
