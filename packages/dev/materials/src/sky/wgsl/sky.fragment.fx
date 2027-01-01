@@ -43,7 +43,16 @@ const rayleighZenithLength: f32 = 8.4E3;
 const mieZenithLength: f32 = 1.25E3;
 
 const EE: f32 = 1000.0;
+// Cosine of the angular radius of the sun disc, and the width of its soft edge (also in cosine).
+// The default disc has a radius of 0.533 degrees, twice the real one; SKY_REAL_SUN_SIZE draws the
+// real sun, 0.533 degrees across.
+#ifdef SKY_REAL_SUN_SIZE
 const sunAngularRadiusCos: f32 = 0.99998916921;
+const sunSoftEdge: f32 = 0.000005;
+#else
+const sunAngularRadiusCos: f32 = 0.999956676946448443553574619906976478926848692873900859324;
+const sunSoftEdge: f32 = 0.00002;
+#endif
 
 const cutoffAngle: f32 = pi / 1.95;
 const steepness: f32 = 1.5;
@@ -180,10 +189,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 		var cloudT: f32 = exp(-cloudTau);
 		var cloudG: f32 = CLOUD_G * cloudT;
 		var omegaSun: f32 = 2.0 * pi * (1.0 - sunAngularRadiusCos);
-		var sharpDisk: f32 = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
+		var sharpDisk: f32 = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + sunSoftEdge, cosTheta);
 		sundiskTerm = cloudT * sharpDisk + (1.0 - cloudT) * omegaSun * cloudPhase(cosTheta, cloudG);
 	} else {
-		sundiskTerm = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
+		sundiskTerm = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + sunSoftEdge, cosTheta);
 	}
 	L0 = L0 + (sunE * 19000.0 * Fex) * sundiskTerm;
 

@@ -38,6 +38,7 @@ class SkyMaterialDefines extends MaterialDefines {
     public DITHER = false;
     public LOGARITHMICDEPTH = false;
     public SKY_RAW_HDR_OUTPUT = false;
+    public SKY_REAL_SUN_SIZE = false;
 
     constructor() {
         super();
@@ -183,6 +184,14 @@ export class SkyMaterial extends PushMaterial {
     @serialize()
     public cloudiness: number = 0;
 
+    /**
+     * Defines if the sun should be drawn at its real angular size, 0.533 degrees across. When disabled
+     * (default), the sun disc is twice as wide. The soft edge of the disc follows its size, and so does
+     * the light that `cloudiness` spreads around the sun, which is about four times weaker at the real size.
+     */
+    @serialize()
+    public useRealSunSize: boolean = false;
+
     // Private members
     private _cameraPosition: Vector3 = Vector3.Zero();
     private _skyOrientation: Quaternion = new Quaternion();
@@ -285,6 +294,10 @@ export class SkyMaterial extends PushMaterial {
             defines.markAsMiscDirty();
         }
 
+        if (defines.SKY_REAL_SUN_SIZE !== this.useRealSunSize) {
+            defines.markAsMiscDirty();
+        }
+
         // Get correct effect
         if (defines.isDirty) {
             defines.markAsProcessed();
@@ -300,6 +313,7 @@ export class SkyMaterial extends PushMaterial {
             defines.IMAGEPROCESSINGPOSTPROCESS = scene.imageProcessingConfiguration.applyByPostProcess;
             defines.DITHER = this.dithering;
             defines.SKY_RAW_HDR_OUTPUT = this.rawHdrOutput;
+            defines.SKY_REAL_SUN_SIZE = this.useRealSunSize;
 
             //Attributes
             const attribs = [VertexBuffer.PositionKind];

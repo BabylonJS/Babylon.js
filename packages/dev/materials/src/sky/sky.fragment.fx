@@ -49,7 +49,16 @@ const float rayleighZenithLength = 8.4E3;
 const float mieZenithLength = 1.25E3;
 
 const float EE = 1000.0;
+// Cosine of the angular radius of the sun disc, and the width of its soft edge (also in cosine).
+// The default disc has a radius of 0.533 degrees, twice the real one; SKY_REAL_SUN_SIZE draws the
+// real sun, 0.533 degrees across.
+#ifdef SKY_REAL_SUN_SIZE
 const float sunAngularRadiusCos = 0.99998916921;
+const float sunSoftEdge = 0.000005;
+#else
+const float sunAngularRadiusCos = 0.999956676946448443553574619906976478926848692873900859324;
+const float sunSoftEdge = 0.00002;
+#endif
 
 const float cutoffAngle = pi/1.95;
 const float steepness = 1.5;
@@ -187,10 +196,10 @@ void main(void) {
 		float cloudT = exp(-cloudTau);
 		float cloudG = CLOUD_G * cloudT;
 		float omegaSun = 2.0 * pi * (1.0 - sunAngularRadiusCos);
-		float sharpDisk = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
+		float sharpDisk = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + sunSoftEdge, cosTheta);
 		sundiskTerm = cloudT * sharpDisk + (1.0 - cloudT) * omegaSun * cloudPhase(cosTheta, cloudG);
 	} else {
-		sundiskTerm = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + 0.000005, cosTheta);
+		sundiskTerm = smoothstep(sunAngularRadiusCos, sunAngularRadiusCos + sunSoftEdge, cosTheta);
 	}
 	L0 += (sunE * 19000.0 * Fex) * sundiskTerm;
 	
