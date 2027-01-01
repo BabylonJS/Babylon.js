@@ -1039,23 +1039,23 @@ export function _UpdateRGBDAsync(
     lodScale: number,
     lodOffset: number
 ): Promise<InternalTexture> {
-    const proxy = internalTexture
-        .getEngine()
-        .createRawCubeTexture(
-            null,
-            internalTexture.width,
-            internalTexture.format,
-            internalTexture.type,
-            internalTexture.generateMipMaps,
-            internalTexture.invertY,
-            internalTexture.samplingMode,
-            internalTexture._compression
-        );
-    // eslint-disable-next-line github/no-then
-    const proxyPromise = UploadRadianceLevelsAsync(proxy, data).then(() => internalTexture);
-    internalTexture.onRebuildCallback = (_internalTexture) => {
+    internalTexture.onRebuildCallback = () => {
+        // Created here and not before, because what is created before the context is lost is lost with it
+        const proxy = internalTexture
+            .getEngine()
+            .createRawCubeTexture(
+                null,
+                internalTexture.width,
+                internalTexture.format,
+                internalTexture.type,
+                internalTexture.generateMipMaps,
+                internalTexture.invertY,
+                internalTexture.samplingMode,
+                internalTexture._compression
+            );
         return {
-            proxy: proxyPromise,
+            // eslint-disable-next-line github/no-then
+            proxy: UploadRadianceLevelsAsync(proxy, data).then(() => proxy),
             isReady: true,
             isAsync: true,
         };

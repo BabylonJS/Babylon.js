@@ -36,7 +36,10 @@ export class RawCubeTexture extends CubeTexture {
     ) {
         super("", scene);
 
-        this._texture = scene.getEngine().createRawCubeTexture(data, size, format, type, generateMipMaps, invertY, samplingMode, compression);
+        const engine = scene.getEngine();
+        this._texture = engine.createRawCubeTexture(data, size, format, type, generateMipMaps, invertY, samplingMode, compression);
+        // The engine leaves this to the caller: without it, the texture is not created again when the context is restored
+        engine._internalTexturesCache.push(this._texture);
     }
 
     /**
