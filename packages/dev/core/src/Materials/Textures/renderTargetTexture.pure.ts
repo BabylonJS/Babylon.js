@@ -586,11 +586,11 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         return this._renderTarget;
     }
 
-    protected _onRatioRescale(): void {
-        if (this._sizeRatio) {
-            this.resize(this._initialSizeParameter);
-        }
-    }
+    /**
+     * Called when the size of the canvas changes. The texture keeps its size, also when it was created with a ratio: other code may hold
+     * its render target or its depth texture, which a resize replaces. MirrorTexture overrides this to follow the canvas.
+     */
+    protected _onRatioRescale(): void {}
 
     /**
      * Gets or sets the center of the bounding box associated with the texture (when in cube mode)
@@ -873,7 +873,9 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             }
         });
 
-        this._resizeObserver = engine.onResizeObservable.add(() => {});
+        this._resizeObserver = engine.onResizeObservable.add(() => {
+            this._onRatioRescale();
+        });
 
         this._generateMipMaps = generateMipMaps ? true : false;
         this._doNotChangeAspectRatio = doNotChangeAspectRatio;
@@ -947,6 +949,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 height: this._bestReflectionRenderTargetDimension(engine.getRenderHeight(), this._sizeRatio),
             };
         } else {
+            this._sizeRatio = null;
             this._size = <TextureSize>size;
         }
     }
@@ -962,6 +965,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     public set samples(value: number) {
         if (this._renderTarget) {
             this._samples = this._renderTarget.setSamples(value);
+            // For the render targets created later, like the one of a resize
+            this._renderTargetOptions.samples = this._samples;
         }
     }
 
@@ -1143,6 +1148,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      */
     public resize(size: TextureSize | { ratio: number }): void {
         const wasCube = this.isCube;
+        const gammaSpace = this._texture?._gammaSpace ?? null;
 
         this._disposeEyeTargets();
         this._renderTarget?.dispose();
@@ -1165,6 +1171,9 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             this._renderTarget = scene.getEngine().createRenderTargetTexture(this._size, this._renderTargetOptions);
         }
         this._texture = this._renderTarget.texture;
+        if (this._texture && gammaSpace !== null) {
+            this._texture._gammaSpace = gammaSpace;
+        }
 
         if (this._renderTargetOptions.samples !== undefined) {
             this.samples = this._renderTargetOptions.samples;
