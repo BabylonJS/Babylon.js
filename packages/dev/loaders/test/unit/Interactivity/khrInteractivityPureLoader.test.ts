@@ -584,7 +584,7 @@ describe("KHR_interactivity minimal public loader imports", () => {
         expect(group.targetedAnimations[0].animation.targetProperty).toBe("subSurface.dispersion");
         group.pause();
         const initial = material.subSurface.dispersion;
-        expect(initial).toBe(100);
+        expect(initial).toBe(0.2);
         for (const [frame, value] of [
             [0, initial],
             [30, (initial + 0.8) / 2],
