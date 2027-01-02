@@ -1,0 +1,10 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "noEmit": true
+    },
+    // The tests import core, glTF loader and snippet loader sources through the root path mappings, so tsc checks those
+    // sources too. Including their whole trees gives them the ambient declarations and module augmentations their own
+    // builds see.
+    "include": ["../../dev/core/src/**/*", "../../dev/loaders/src/glTF/**/*", "../snippetLoader/src/**/*", "../testTools/src/window.d.ts", "./test/playwright/**/*.ts"]
+}
