@@ -291,7 +291,8 @@ export class PBRSubSurfaceConfiguration extends MaterialPluginBase {
     public tintColorAtDistance = 1;
 
     /**
-     * Defines the Abbe number for the volume.
+     * Defines the strength of the dispersion, as in KHR_materials_dispersion: 20 divided by the Abbe number.
+     * 0 means no dispersion, and higher values separate the colors more.
      */
     @serialize()
     public dispersion = 0;

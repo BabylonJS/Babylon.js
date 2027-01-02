@@ -251,6 +251,15 @@ describe("PBRMaterialLoadingAdapter.finalizeAsync volumetric scatter", () => {
         expect(adapter.subsurfaceWeight).toBe(0.3);
     });
 
+    // The PBR shader multiplies the spread of the indices of refraction by this value, so it must not be inverted.
+    it("sets the dispersion to the glTF value", () => {
+        const { material, adapter } = createTransmissiveAdapter("mat");
+        adapter.transmissionDispersionScale = 0.5;
+
+        expect(material.subSurface.isDispersionEnabled).toBe(true);
+        expect(material.subSurface.dispersion).toBe(0.5);
+    });
+
     /**
      * Imports a single-triangle glTF whose only material uses transmission and volume plus the given scatter extension.
      * @param name The material name

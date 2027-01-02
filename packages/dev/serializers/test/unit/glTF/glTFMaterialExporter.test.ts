@@ -333,6 +333,18 @@ describe("glTF Exporter - material properties", () => {
         expect(material.doubleSided).toBe(true);
     });
 
+    it("round trips the dispersion", async () => {
+        const material = await roundTripMaterial({
+            extensions: {
+                KHR_materials_transmission: { transmissionFactor: 1 },
+                KHR_materials_volume: { thicknessFactor: 1 },
+                KHR_materials_dispersion: { dispersion: 0.5 },
+            },
+        });
+
+        expect(material.extensions?.KHR_materials_dispersion).toEqual({ dispersion: 0.5 });
+    });
+
     it("round trips the alpha modes", async () => {
         const blend = await roundTripMaterial({ alphaMode: "BLEND" as IMaterial["alphaMode"], pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 0.5] } });
         const mask = await roundTripMaterial({ alphaMode: "MASK" as IMaterial["alphaMode"], alphaCutoff: 0.3, pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1] } });

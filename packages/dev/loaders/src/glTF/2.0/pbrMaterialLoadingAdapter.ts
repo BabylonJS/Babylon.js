@@ -1145,7 +1145,7 @@ export class PBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     public set transmissionDispersionScale(value: number) {
         if (value > 0) {
             this._material.subSurface.isDispersionEnabled = true;
-            this._material.subSurface.dispersion = 20.0 / value;
+            this._material.subSurface.dispersion = value;
         } else {
             this._material.subSurface.isDispersionEnabled = false;
             this._material.subSurface.dispersion = 0;
