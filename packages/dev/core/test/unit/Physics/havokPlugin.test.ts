@@ -7,6 +7,7 @@ import { type TransformNode } from "core/Meshes/transformNode";
 import {
     type IBasePhysicsCollisionEvent,
     type IPhysicsCollisionEvent,
+    PhysicsConstraintAxis,
     PhysicsEventType,
     PhysicsMotionType,
     PhysicsPrestepType,
@@ -15,6 +16,7 @@ import {
 } from "core/Physics/v2/IPhysicsEnginePlugin";
 import { HavokPlugin } from "core/Physics/v2/Plugins/havokPlugin";
 import { PhysicsBody } from "core/Physics/v2/physicsBody";
+import { type PhysicsConstraint } from "core/Physics/v2/physicsConstraint";
 import { PhysicsRaycastResult } from "core/Physics/physicsRaycastResult";
 import { ProximityCastResult } from "core/Physics/proximityCastResult";
 import { ShapeCastResult } from "core/Physics/shapeCastResult";
@@ -487,6 +489,24 @@ describe("HavokPlugin setShape", () => {
     it("does nothing for a body that holds no Havok body", () => {
         expect(setShape(createBody(0, undefined, []))).toEqual([]);
         expect(setShape(createBody(2, null, []))).toEqual([]);
+    });
+});
+
+describe("HavokPlugin constraint motors", () => {
+    it("reads back the motor target that was set", () => {
+        // One Havok joint per pair of bodies, each with its own [id]
+        const constraint = { _pluginData: [[5n], [6n]] } as unknown as PhysicsConstraint;
+        const targets = new Map<unknown, number>();
+        const hknp = {
+            ConstraintAxis: { ANGULAR_X: 3 },
+            HP_Constraint_SetAxisMotorTarget: (jointId: bigint[], _axis: number, target: number) => targets.set(jointId[0], target),
+            HP_Constraint_GetAxisMotorTarget: (jointId: bigint[]) => [0, targets.get(jointId[0])],
+        };
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), { _hknp: hknp }) as HavokPlugin;
+
+        plugin.setAxisMotorTarget(constraint, PhysicsConstraintAxis.ANGULAR_X, 7);
+
+        expect(plugin.getAxisMotorTarget(constraint, PhysicsConstraintAxis.ANGULAR_X)).toBe(7);
     });
 });
 

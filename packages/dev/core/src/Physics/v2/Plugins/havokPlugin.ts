@@ -2535,7 +2535,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
     public getAxisMotorTarget(constraint: PhysicsConstraint, axis: PhysicsConstraintAxis): Nullable<number> {
         const firstId = constraint._pluginData && constraint._pluginData[0];
         if (firstId) {
-            return this._hknp.HP_Constraint_GetAxisMotorTarget(constraint._pluginData, this._constraintAxisToNative(axis))[1];
+            return this._hknp.HP_Constraint_GetAxisMotorTarget(firstId, this._constraintAxisToNative(axis))[1];
         }
         return null;
     }
