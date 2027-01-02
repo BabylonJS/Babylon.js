@@ -1,3 +1,4 @@
+import { IsNavigatorAvailable } from "../../../Misc/domManagement";
 import { Logger } from "../../../Misc/logger";
 import { type Nullable } from "../../../types";
 import { type IAudioParameterRampOptions, AudioParameterRampShape } from "../../audioParameter";
@@ -11,6 +12,12 @@ import { type _WebAudioEngine } from "../webAudioEngine";
  * there is no perceptual difference for such short durations, so a ramp is not needed.
  */
 const MinRampDuration = 0.000001;
+
+/**
+ * Chromium drops ramps that end while nothing is playing through the node, so the final value needs its own event there.
+ * Other browsers keep the final value, and Firefox can round the time of an extra event into the ramp.
+ */
+const IsChromium = IsNavigatorAvailable() && !!navigator.userAgent && navigator.userAgent.indexOf("Chrome") !== -1;
 
 let Warn = true;
 
@@ -87,6 +94,14 @@ export class _WebAudioParameterComponent {
         try {
             this._param.setValueCurveAtTime(_GetAudioParamCurveValues(shape, Number.isFinite(this._param.value) ? this._param.value : 0, value), startTime, duration);
             this._rampEndTime = startTime + duration;
+            if (IsChromium) {
+                try {
+                    this._param.setValueAtTime(value, startTime + duration);
+                } catch {
+                    // The curve started later than `startTime`, and events are not allowed before it ends. Only the ramp is scheduled then,
+                    // because setting the value at a later time could replace a value that was set without using this component.
+                }
+            }
         } catch (e) {
             if (Warn) {
                 Logger.Warn(`Audio parameter ramping failed: ${(e as Error).message}`);
