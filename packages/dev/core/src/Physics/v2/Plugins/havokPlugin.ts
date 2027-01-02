@@ -971,7 +971,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             // firstBodyShape[0] might be 0 in the case where thin instances data is set (with thinInstancesSetBuffer call) after body creation
             // in that case, use the shape provided at body creation.
             if (!firstBodyShape[0]) {
-                firstBodyShape[0] = body.shape?._pluginData[0];
+                firstBodyShape[0] = body.shape?._pluginData[0] ?? BigInt(0);
             }
             for (let i = pluginInstancesCount; i < instancesCount; i++) {
                 this._hknp.HP_Body_SetShape(body._pluginDataInstances[i].hpBodyId, firstBodyShape);
@@ -1117,7 +1117,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
      * will set the shape for each instance of the mesh.
      */
     public setShape(body: PhysicsBody, shape: Nullable<PhysicsShape>): void {
-        const shapeHandle = shape && shape._pluginData ? shape._pluginData : BigInt(0);
+        const shapeHandle = shape && shape._pluginData ? shape._pluginData : [BigInt(0)];
         const updateShape = (pluginData: BodyPluginData) => {
             this._hknp.HP_Body_SetShape(pluginData.hpBodyId, shapeHandle);
             this._internalUpdateMassProperties(pluginData);
