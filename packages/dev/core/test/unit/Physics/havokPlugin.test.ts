@@ -98,7 +98,7 @@ function makeDisposable(plugin: HavokPlugin, body: PhysicsBody): PhysicsBody {
         _physicsEngine: { removeBody: vi.fn() },
         _physicsPlugin: plugin,
         transformNode: {},
-        shape: null,
+        _shape: null,
     });
 }
 
@@ -456,10 +456,10 @@ describe("HavokPlugin setShape", () => {
         return { transformNode, _pluginData: pluginData, _pluginDataInstances: pluginDataInstances } as any;
     }
 
-    function setShape(body: PhysicsBody) {
+    function setShape(body: PhysicsBody, newShape: any = shape) {
         const hknp = { HP_Body_SetShape: vi.fn() };
         const plugin = Object.assign(Object.create(HavokPlugin.prototype), { _hknp: hknp, _internalUpdateMassProperties: vi.fn() }) as HavokPlugin;
-        plugin.setShape(body, shape);
+        plugin.setShape(body, newShape);
         return hknp.HP_Body_SetShape.mock.calls;
     }
 
@@ -482,6 +482,26 @@ describe("HavokPlugin setShape", () => {
         }) as HavokPlugin;
         plugin.setShape(createBody(0, { hpBodyId: BigInt(1) }, [{ hpBodyId: BigInt(2) }, { hpBodyId: BigInt(3) }]), shape);
         expect(calls).toEqual(["shape 1", "mass 1", "shape 2", "mass 2", "shape 3", "mass 3"]);
+    });
+
+    it("removes the shape with an empty shape id, which Havok takes as a tuple", () => {
+        expect(setShape(createBody(0, { hpBodyId: [1n] }, []), null)).toEqual([[[1n], [0n]]]);
+    });
+
+    it("adds instances to a body without a shape", () => {
+        const hknp = { HP_Body_GetShape: () => [0, [0n]], HP_Body_SetShape: vi.fn() };
+        const body = createBody(2, undefined, [{ hpBodyId: [1n] }]);
+        const plugin = Object.assign(Object.create(HavokPlugin.prototype), {
+            _hknp: hknp,
+            _bodies: new Map(),
+            _internalUpdateMassProperties: vi.fn(),
+            _createOrUpdateBodyInstances: () => body._pluginDataInstances.push({ hpBodyId: [2n] }),
+            getMotionType: () => PhysicsMotionType.DYNAMIC,
+        }) as HavokPlugin;
+
+        plugin.updateBodyInstances(body, body.transformNode as Mesh);
+
+        expect(hknp.HP_Body_SetShape.mock.calls).toEqual([[[2n], [0n]]]);
     });
 
     it("does nothing for a body that holds no Havok body", () => {

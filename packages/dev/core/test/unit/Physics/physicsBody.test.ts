@@ -88,6 +88,16 @@ describe("PhysicsBody", () => {
         expect(round(body.getObjectCenterWorld())).toEqual([-12, 1, 2]);
     });
 
+    it("removes its shape from the plugin when the shape is set to null", () => {
+        const body = createBody();
+        const setShape = vi.mocked(body["_physicsPlugin"].setShape).mockClear();
+
+        body.shape = null;
+
+        expect(body.shape).toBeNull();
+        expect(setShape).toHaveBeenCalledExactlyOnceWith(body, null);
+    });
+
     it("applies the scaling of the node to its bounding box only once", () => {
         expect(getBounds(createBody())).toEqual({ minimum: [9, -1, -1], maximum: [11, 3, 5] });
     });

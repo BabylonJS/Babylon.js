@@ -195,16 +195,14 @@ export class PhysicsBody {
 
     /**
      * Sets the shape of the physics body.
-     * @param shape - The shape of the physics body.
+     * @param shape - The shape of the physics body, or null to remove it. A body without a shape doesn't collide.
      *
      * This method is useful for setting the shape of the physics body, which is necessary for the physics engine to accurately simulate the body's behavior.
      * The shape is used to calculate the body's mass, inertia, and other properties.
      */
     public set shape(shape: Nullable<PhysicsShape>) {
         this._shape = shape;
-        if (shape) {
-            this._physicsPlugin.setShape(this, shape);
-        }
+        this._physicsPlugin.setShape(this, shape);
     }
 
     /**
@@ -731,6 +729,6 @@ export class PhysicsBody {
         this._pluginData = null;
         this._pluginDataInstances.length = 0;
         this._isDisposed = true;
-        this.shape = null;
+        this._shape = null;
     }
 }
